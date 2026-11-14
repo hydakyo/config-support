@@ -1,0 +1,19 @@
+config system dns
+    set primary 192.0.2.53
+    set secondary 198.51.100.53
+    set protocol cleartext
+end
+
+config system ntp
+    set type custom
+    set ntpsync enable
+    set server-mode disable
+    config ntpserver
+        edit 1
+            set server "ntp1.example.test"
+        next
+        edit 2
+            set server "192.0.2.123"
+        next
+    end
+end

@@ -1,0 +1,18 @@
+config system interface
+    edit "lag-lab"
+        set vdom "root"
+        set type aggregate
+        set member "port10" "port11"
+        set lacp-mode active
+        set alias "Lab trunk"
+    next
+    edit "lab-vlan100"
+        set vdom "root"
+        set type vlan
+        set interface "lag-lab"
+        set vlanid 100
+        set alias "Lab VLAN"
+        set mode static
+        set ip 198.51.100.1 255.255.255.0
+    next
+end

@@ -1,0 +1,7 @@
+config system interface
+    edit "port9"
+        set alias "Lab uplink"
+        set mode static
+        set ip 192.0.2.1 255.255.255.0
+    next
+end

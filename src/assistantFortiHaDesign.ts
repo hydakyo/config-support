@@ -1,9 +1,10 @@
 import type { AssistantPlan, AssistantWorkspacePatch } from './assistantContract.ts';
-import { localClauseReader } from './assistantLocalClauses.ts';
+import { foldLocalText, localClauseReader } from './assistantLocalClauses.ts';
 import { fgcpPriorityDefaults } from './fortigateHa.ts';
 import { fgcpSelectedHardware } from './fgcpHardware.ts';
 import type { DeviceCatalogEntry, ProjectInput } from './model.ts';
 import { integerInRange, parseCidr, validHostname } from './validator.ts';
+import { resolveAssistantDevice } from './assistantIntent.ts';
 
 // This grammar consumes the entire network portion. Keep unrelated instructions
 // together for the hosted planner instead of silently compiling a partial design.
@@ -11,6 +12,45 @@ export function splitFortiHaDesign(first: string) {
   const offset = first.search(/\b(?:(?:port|cổng)\s+(?:WAN|HA)|LACP\s+(?:tên|ten|name))\b/iu);
   if (offset < 0) return;
   return { header: first.slice(0, offset).trim(), network: first.slice(offset) };
+}
+
+// An explicitly named complete new-device request is a job boundary, not a
+// reply to an earlier unresolved request for a different SKU. Keep all replies
+// after that boundary; never drop earlier requirements for the same target.
+export function scopeFortiHaTurns(turns: string[]): string[] {
+  for (let i = turns.length - 1; i > 0; i--) {
+    const split = splitFortiHaDesign(turns[i]);
+    if (!split || !/^(?:tao|cau hinh|baseline)\b/i.test(foldLocalText(split.header)) ||
+      !/\bhostname\s*[:=]?\s+[a-z0-9][a-z0-9-]*\b/i.test(split.header)) continue;
+    const next = resolveAssistantDevice([split.header]).entry;
+    const prior = resolveAssistantDevice(turns.slice(0, i)).entry;
+    if (next?.fortios && prior && prior.model !== next.model) return turns.slice(i);
+  }
+  return turns;
+}
+
+type HaOption = { key: string; value: string | boolean };
+type ClauseReader = ReturnType<typeof localClauseReader>;
+// A typed, reusable option reader for both a new design and a follow-up edit.
+// Shorthand ID is accepted only in HA context after a group name is established.
+// Natural-language delegation never supplies missing addresses or observations.
+function readHaOption(reader: ClauseReader, groupKnown: boolean): HaOption | undefined {
+  const { take } = reader;
+  take(/^(?:doi|sua|dat|cap nhat)\b/i);
+  let hit: RegExpExecArray | undefined;
+  if ((hit = take(/^(?:hostname\s+(?:node\s+)?b|node\s+b|peer\s+hostname)\s*[:=]?\s*(?:thanh\s+|la\s+)?([a-z0-9][a-z0-9-]*)/id,[1]))) return {key:'peerHostname',value:hit[1]};
+  if ((hit = take(/^(?:group[- ]id|id\s+ha)\s*[:=]?\s*(?:thanh\s+|la\s+)?(\d+)/i)) ||
+      (groupKnown && (hit = take(/^id\s*[:=]?\s*(?:thanh\s+|la\s+)?(\d+)/i)))) return {key:'groupId',value:hit[1]};
+  if ((hit = take(/^(?:group[- ]name|ten (?:cum|group)|group(?=\s*(?:la\b|[:=])))\s*[:=]?\s*(?:thanh\s+|la\s+)?([a-z0-9][a-z0-9_.-]*)/id,[1]))) return {key:'groupName',value:hit[1]};
+  if ((hit = take(/^(?:lacp(?:[- ]mode)?\s+(?:chay\s+|la\s+|thanh\s+)?|chay\s+)(active|passive)/i))) return {key:'mode',value:hit[1].toLowerCase()};
+  if ((hit = take(/^lacp(?:[- ]ha)?[- ]secondary\s*[:=]?\s*(?:la\s+)?(enable|disable|bat|tat)/i))) return {key:'lacpSecondary',value:/enable|bat/i.test(hit[1])?'enable':'disable'};
+  if ((hit = take(/^priority\s+(?:node\s+)?([ab])\s*[:=]?\s*(?:thanh\s+|la\s+)?(\d+)/i))) return {key:hit[1].toLowerCase()==='a'?'priorityA':'priorityB',value:hit[2]};
+  if ((hit = take(/^heartbeat\s*([12])\s+priority\s*[:=]?\s*(?:thanh\s+|la\s+)?(\d+)/i))) return {key:'heartbeatPriority'+hit[1],value:hit[2]};
+  if ((hit = take(/^(?:session[- ]?pickup\s+(enable|disable|bat|tat)|(bat|tat)\s+session[- ]?pickup)/i))) return {key:'sessionPickup',value:/enable|bat/i.test(hit[1]||hit[2])};
+  if (take(/^giu\s+nguyen\s+(?:hai\s+)?wan/i)) return {key:'keepWan',value:true};
+  // Match entire bounded phrases; never strip unrecognised requirements after them.
+  if (take(/^(?:con\s+lai\s+)?(?:cu\s+tao|tu\s+chon|tu\s+quyet\s+dinh|dung\s+mac\s+dinh|tu\s+lam|tiep\s+tuc)(?:\s+(?:chua\s+co\s+toi\s+dien\s+sau|thieu\s+thi\s+de\s+trong|phan\s+thieu\s+toi\s+bo\s+sung\s+sau))?/i) ||
+      take(/^(?:chua\s+co\s+toi\s+dien\s+sau|thieu\s+thi\s+de\s+trong)/i)) return {key:'delegate',value:true};
 }
 
 // Proposal only, not a reservation or proof of uniqueness. The existing HA
@@ -27,8 +67,6 @@ function suggestedPeer(hostname: string) {
 
 export function planFortiHaDesign(network: string, replies: readonly string[], device: DeviceCatalogEntry,
   patch: AssistantWorkspacePatch, existing?: ProjectInput): AssistantPlan | undefined {
-  const reader = localClauseReader([network, ...replies].join(', '));
-  const { take } = reader;
   const port = (value: string) => /^\d+$/.test(value) ? 'port' + value : value.toLowerCase().replace(/\s+/g, '');
   const ask = (question: string): AssistantPlan => ({ workspacePatch: {}, clarifications: [question], assumptions: [], message: '' });
   let wan: string[] | undefined, heartbeat: string[] | undefined, members: string[] | undefined;
@@ -39,7 +77,12 @@ export function planFortiHaDesign(network: string, replies: readonly string[], d
   const wanIps = new Map<string, string>(), vlanIps = new Map<number, string>();
   const vlanList: { id: number; name: string }[] = [];
   let problem = '';
-  while (reader.rest) {
+  const options: Record<string,string|boolean> = {};
+  for (const clause of [network, ...replies]) {
+    const reader = localClauseReader(clause);
+    const { take } = reader;
+    const supplied = new Map<string,string|boolean>();
+    while (reader.rest) {
     let hit: RegExpExecArray | undefined;
     if (!wan && (hit = take(/^(?:port|cong)\s+wan\s+(?:la\s+)?((?:port\s*)?\d+)\s*(?:va|,|&)\s*((?:port\s*)?\d+)/i))) {
       wan = [port(hit[1]), port(hit[2])];
@@ -57,25 +100,29 @@ export function planFortiHaDesign(network: string, replies: readonly string[], d
       while ((hit = take(/^(\d{1,4})\s+(?:ten\s+)?([A-Z0-9_-]+)/id, [2]))) vlanList.push({ id: Number(hit[1]), name: hit[2] });
     } else if (!sample && (hit = take(/^(?:voi\s+)?(?:ip\s+(?:range\s+)?)?(?:moi\s+)?vlan[\s,]+(?:vi\s+du\s+)?(?:vlan\s*)?(\d+)\s+(?:la\s+)?([\d.]+\/\d+)\s*[,;]?\s*tuong\s+tu\s+(?:voi\s+)?(?:cac\s+)?vlan\s+(\d+)\s*(?:-|–|den)\s*(\d+)/i))) {
       sample = { id: Number(hit[1]), cidr: hit[2], from: Number(hit[3]), to: Number(hit[4]) };
-    } else if (!peer && (hit = take(/^(?:hostname\s+(?:node\s+)?b|node\s+b|peer\s+hostname)\s+([a-z0-9-]+)/id, [1]))) peer = hit[1];
-    else if (!group && (hit = take(/^(?:group[- ]name|ten (?:cum|group))\s+([a-z0-9_.-]*[a-z0-9_-])/id, [1]))) group = hit[1];
-    else if (!groupId && (hit = take(/^group[- ]id\s+(\d+)/i))) groupId = hit[1];
-    else if (!mode && (hit = take(/^lacp(?:[- ]mode)?\s+(active|passive)/i))) mode = hit[1].toLowerCase();
-    else if (!secondary && (hit = take(/^lacp(?:[- ]ha)?[- ]secondary\s+(enable|disable|bat|tat)/i))) secondary = /enable|bat/i.test(hit[1]) ? 'enable' : 'disable';
-    else if (!priorityA && (hit = take(/^priority\s+(?:node\s+)?a\s+(\d+)/i))) priorityA = hit[1];
-    else if (!priorityB && (hit = take(/^priority\s+(?:node\s+)?b\s+(\d+)/i))) priorityB = hit[1];
-    else if (!heartbeatPriority1 && (hit = take(/^heartbeat\s*1\s+priority\s+(\d+)/i))) heartbeatPriority1 = hit[1];
-    else if (!heartbeatPriority2 && (hit = take(/^heartbeat\s*2\s+priority\s+(\d+)/i))) heartbeatPriority2 = hit[1];
-    else if (sessionPickup === undefined && (hit = take(/^(?:session[- ]?pickup\s+(enable|disable|bat|tat)|(bat|tat)\s+session[- ]?pickup)/i))) sessionPickup = /enable|bat/i.test(hit[1] || hit[2]);
-    else if (!keepWan && take(/^giu\s+nguyen\s+(?:hai\s+)?wan/i)) keepWan = true;
+    }
     else if ((hit = take(/^(port\d+)\s+(?:IP\s+)?([\d.]+\/\d+)/i))) {
       if (wanIps.has(port(hit[1]))) problem = 'Khai báo CIDR WAN trùng. Xác nhận lại địa chỉ của ' + port(hit[1]) + '.';
       wanIps.set(port(hit[1]), hit[2]);
     } else if ((hit = take(/^vlan\s*(\d+)\s+IP\s+([\d.]+\/\d+)/i))) {
       if (vlanIps.has(Number(hit[1]))) problem = 'Khai báo CIDR VLAN trùng. Xác nhận lại địa chỉ VLAN ' + hit[1] + '.';
       vlanIps.set(Number(hit[1]), hit[2]);
-    } else return;
+    } else {
+      const option = readHaOption(reader, Boolean(options.groupName));
+      if (!option) return;
+      if (supplied.has(option.key) && supplied.get(option.key) !== option.value) return ask('Có hai giá trị cho ' + option.key + ' trong cùng lượt. Xác nhận lại.');
+      supplied.set(option.key, option.value);
+      options[option.key] = option.value;
+    }
+    }
   }
+  const str = (key: string) => typeof options[key] === 'string' ? String(options[key]) : '';
+  peer = str('peerHostname'); group = str('groupName'); groupId = str('groupId');
+  mode = str('mode'); secondary = str('lacpSecondary');
+  priorityA = str('priorityA'); priorityB = str('priorityB');
+  heartbeatPriority1 = str('heartbeatPriority1'); heartbeatPriority2 = str('heartbeatPriority2');
+  sessionPickup = typeof options.sessionPickup === 'boolean' ? options.sessionPickup : undefined;
+  keepWan = options.keepWan === true;
   if (!wan || !heartbeat || !members || !aggregate || !parent) return;
   if (problem) return ask(problem);
   const hardware = fgcpSelectedHardware(device, { heartbeat1: heartbeat[0], heartbeat2: heartbeat[1] });
@@ -146,6 +193,7 @@ export function planFortiHaDesign(network: string, replies: readonly string[], d
     'LACP ' + aggregate + ' (' + members.join(', ') + ')', ...vlans.map(v => v.name + ' ' + v.cidr)].join(' · ');
   const pendingWan = wan.filter(name => !wanIps.has(name) && !existing?.physical.some(p => p.port === name && p.cidr));
   const notes = [
+    ...(options.delegate ? ['Các dữ kiện còn thiếu sẽ được bổ sung sau; không tự gán IP, route hoặc trạng thái thiết bị.'] : []),
     'FGCP active/passive, priority A/B ' + priorityA + '/' + priorityB + ', heartbeat priority ' + heartbeatPriority1 + '/' + heartbeatPriority2 + ', session pickup ' + (sessionPickup ? 'bật' : 'tắt') + '.',
     ...(chosen.length ? ['Tự chọn cho bản nháp mới: ' + chosen.join('; ') + '.'] : []),
     ...(keepWan ? ['Giữ nguyên cấu hình IP hai cổng WAN.'] : pendingWan.length ? ['WAN ' + pendingWan.join(', ') + ': chưa có IP/phương thức cấp IP; chỉ ghi nhận cổng dự kiến, không sinh lệnh WAN, route hay policy. Có thể bổ sung sau.'] : []),
@@ -171,22 +219,22 @@ export function planFortiHaEdit(turns: readonly string[], existing: ProjectInput
   const { take } = reader;
   const deployment: NonNullable<AssistantWorkspacePatch['deployment']> = { kind: 'fortigate-ha' };
   const changed: string[] = [];
+  const aggregates: NonNullable<AssistantWorkspacePatch['aggregates']> = [];
+  const seen = new Map<string,string|boolean>();
   while (reader.rest) {
-    take(/^(?:doi|sua|dat|cap nhat)\b/i);
-    let hit: RegExpExecArray | undefined;
-    let key: string, value: string | boolean;
-    if ((hit = take(/^group[- ]id\s+(?:thanh\s+|la\s+)?(\d+)/i))) { key = 'groupId'; value = hit[1]; }
-    else if ((hit = take(/^group[- ]name\s+(?:thanh\s+|la\s+)?([a-z0-9_.-]+)/id, [1]))) { key = 'groupName'; value = hit[1]; }
-    else if ((hit = take(/^(?:hostname\s+(?:node\s+)?b|node\s+b|peer\s+hostname)\s+(?:thanh\s+|la\s+)?([a-z0-9-]+)/id, [1]))) { key = 'peerHostname'; value = hit[1]; }
-    else if ((hit = take(/^priority\s+(?:node\s+)?([ab])\s+(?:thanh\s+|la\s+)?(\d+)/i))) { key = hit[1].toLowerCase() === 'a' ? 'priorityA' : 'priorityB'; value = hit[2]; }
-    else if ((hit = take(/^heartbeat\s*([12])\s+priority\s+(?:thanh\s+|la\s+)?(\d+)/i))) { key = 'heartbeatPriority' + hit[1]; value = hit[2]; }
-    else if ((hit = take(/^(?:session[- ]?pickup\s+(enable|disable|bat|tat)|(bat|tat)\s+session[- ]?pickup)/i))) { key = 'sessionPickup'; value = /enable|bat/i.test(hit[1] || hit[2]); }
-    else if ((hit = take(/^lacp(?:[- ]ha)?[- ]secondary\s+(enable|disable|bat|tat)/i))) { key = 'lacpSecondary'; value = /enable|bat/i.test(hit[1]) ? 'enable' : 'disable'; }
-    else return;
-    if (Object.hasOwn(deployment, key)) return { workspacePatch: {}, assumptions: [], message: '', clarifications: ['Có hai giá trị cho ' + key + '. Xác nhận giá trị cần giữ.'] };
-    deployment[key] = value;
+    const option = readHaOption(reader, Boolean(deployment.groupName || existing.deployment.groupName));
+    if (!option) return;
+    const {key,value} = option;
+    if (key === 'delegate' || key === 'keepWan') continue;
+    if (seen.has(key) && seen.get(key) !== value) return { workspacePatch: {}, assumptions: [], message: '', clarifications: ['Có hai giá trị cho ' + key + '. Xác nhận giá trị cần giữ.'] };
+    if (seen.has(key)) continue;
+    seen.set(key,value);
+    if (key === 'mode') {
+      if (existing.aggregates.length !== 1 || typeof value !== 'string') return { workspacePatch: {}, assumptions: [], message: '', clarifications: ['Chỉ rõ tên aggregate cần đổi mode LACP.'] };
+      aggregates.push({...existing.aggregates[0],mode:value});
+    } else deployment[key] = value;
     changed.push(key + ' = ' + (typeof value === 'boolean' ? (value ? 'enable' : 'disable') : value));
   }
   if (!changed.length) return;
-  return { workspacePatch: { deployment }, message: 'Đã cập nhật bản nháp HA: ' + changed.join('; ') + '. Các thiết lập khác giữ nguyên; cần đối chiếu lại các điều kiện triển khai.', assumptions: [], clarifications: [] };
+  return { workspacePatch: { deployment, ...(aggregates.length ? {aggregates} : {}) }, message: 'Đã cập nhật bản nháp HA: ' + changed.join('; ') + '. Các thiết lập khác, gồm toàn bộ VLAN và gateway, giữ nguyên; cần đối chiếu lại các điều kiện triển khai.', assumptions: [], clarifications: [] };
 }

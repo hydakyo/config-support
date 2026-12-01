@@ -4,6 +4,7 @@ import { localCatalogBaselinePlan } from './assistantCatalogBaseline.ts';
 import { checkFortiBaselineProposal, describeFortiRequirements, readFortiRequirements, verifyFortiBaseline } from './assistantFortiRequirements.ts';
 import { evaluateWorkspace } from './evaluateWorkspace.ts';
 import { localFortiGatePlan } from './assistantLocal.ts';
+import { scopeFortiHaTurns } from './assistantFortiHaDesign.ts';
 import { localSwitchIntent } from './assistantSwitchIntent.ts';
 import { checkPlanTarget, normalizeRequest, requestedScope, resolveAssistantDevice } from './assistantIntent.ts';
 import { readAssistantPlan, containsConfigurationText } from './assistantPlanValidation.ts';
@@ -78,7 +79,7 @@ function normalizeNetworkPatch(input: AssistantWorkspacePatch, portNames: readon
 
 export async function runAssistantDesignTurn(input: DesignTurn, requestPlan: RequestPlan = hostedPlan): Promise<AssistantTurnResult> {
   const { workspace, batch, text, target, progress, localOnly } = input;
-  let turns = input.turns;
+  let turns = scopeFortiHaTurns(input.turns);
   // A user can explicitly narrow an earlier blocked compound request to a supported subset.
   if (/^(?:chi|chi can|only)\s+/i.test(normalizeRequest(text))) turns = [text.replace(/^(?:chỉ cần|chỉ|chi can|chi|only)\s+/iu, '')];
   const steps: AssistantToolStep[] = ['identify_device', 'get_capabilities'];
@@ -97,7 +98,7 @@ export async function runAssistantDesignTurn(input: DesignTurn, requestPlan: Req
   const unsupported = unsupportedAssistantFeatures(turns.join(' '));
   if (unsupported.length) return stop('Lượt này chưa thể biên dịch ' + unsupported.join(', ') +
     '. Với FortiOS 7.6.7 vật lý standalone, dùng mẫu Route và policy, SD-WAN hoặc VPN IKEv2 theo phạm vi. Để tạo riêng phần còn lại, nhắn “Chỉ …” kèm yêu cầu và thiết bị.');
-  const scope = requestedScope(text);
+  const scope = requestedScope(text) ?? turns.map(requestedScope).filter(Boolean).at(-1);
   const canUseLocal = localOnly || (scope !== 'switch-batch' && (target === 'device' || scope === 'device' || /(?:fortigate|\bfg-\d)/i.test(text)));
   steps.push('resolve_baseline', 'plan_intent');
   let plan = canUseLocal ? localFortiGatePlan(turns, workspace, progress.deviceIdentified, input.lastQuestion) : undefined;
@@ -113,7 +114,12 @@ export async function runAssistantDesignTurn(input: DesignTurn, requestPlan: Req
   if (!plan) {
     if (localOnly) return stop('Baseline vừa nhập dành cho FortiGate. Cho biết model FortiGate, firmware và hostname để xử lý trên máy.');
     if (input.offline) return stop('Yêu cầu này cần trợ lý trực tuyến hoặc thêm dữ liệu thiết kế. Bản offline hỗ trợ baseline theo catalog, VLAN FortiGate và VLAN, access, trunk, LACP trên switch standalone tương thích.');
-    const messages = input.requestMessages.filter(message => !message.localOnly);
+    let scopedMessages = input.requestMessages;
+    if (turns.length < input.turns.length) {
+      const index = scopedMessages.findLastIndex(message => message.role === 'user' && message.content === turns[0]);
+      if (index >= 0) scopedMessages = scopedMessages.slice(index);
+    }
+    const messages = scopedMessages.filter(message => !message.localOnly);
     const localTexts = new Set(input.requestMessages.filter(message => message.localOnly).map(message => message.content));
     if (localTexts.has(text) || messages.at(-1)?.content !== text) return stop('Yêu cầu có nguồn cục bộ. Hãy dùng trình xử lý tệp trên máy.');
     const publicTurns = turns.filter(turn => !localTexts.has(turn));

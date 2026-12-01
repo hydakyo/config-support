@@ -397,7 +397,7 @@ export default function AssistantView({ fromEditor, workspace, setWorkspace, bat
     </header>
     <main className="assistant-workspace">
       <div className="assistant-heading">
-        <div><h1>Thiết kế mạng, nhận CLI ngay</h1>
+        <div><h1>Thiết kế mạng, nhận CLI ngay · ACE-INTENT-03</h1>
           <p>{delivery?.title ?? (hasDesign ? selectedTargetName : 'Nhập yêu cầu để bắt đầu một bản cấu hình')}</p></div>
         <div className="assistant-heading-actions">
           <label className="assistant-session-label" htmlFor="assistant-session">Cuộc trò chuyện</label>

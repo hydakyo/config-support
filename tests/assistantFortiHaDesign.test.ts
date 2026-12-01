@@ -13,9 +13,9 @@ const start: WorkspaceDraft = {
     baseline: {}, profile: 'standard', physical: [], aggregates: [], vlans: []
   }, values: {}
 };
-function run(turns: string[], offline = false, workspace = start, bound = false) {
+function run(turns: string[], offline = false, workspace = start, bound = false, target: 'device' | 'switch-batch' = 'device') {
   return runAssistantDesignTurn({
-    workspace, batch: emptySwitchBatch(), target: 'device', progress: { deviceIdentified: bound }, localOnly: false, hold: 'start', offline,
+    workspace, batch: emptySwitchBatch(), target, progress: { deviceIdentified: bound }, localOnly: false, hold: 'start', offline,
     text: turns.at(-1)!, turns, requestMessages: turns.map((content, i) => ({ id: String(i), role: 'user', createdAt: 0, content }))
   },
     async () => { throw Error('provider invoked'); });
@@ -146,4 +146,71 @@ test('short HA edits preserve the accepted draft and reject invalid overrides', 
   const invalid = await run(['Đổi group ID thành 1024'], true, updated.workspace, true);
   assert.equal(invalid.progress.pendingFrom, 'start');
   assert.deepEqual(invalid.workspace, updated.workspace);
+});
+
+const naturalReply = 'hostname node B là FW-LAB-B\nGroup là HA , id là 10\nchạy Active còn lại cứ tạo chưa có tôi điền sau';
+const priorSwitch = 'Tạo hai switch C1000-24T-4G-L 15.2(7)E14, VLAN 20 USERS, cổng 1-12 access VLAN 20. SW-01 192.0.2.11/24, SW-02 192.0.2.12/24.';
+function assertRecovered(result: Awaited<ReturnType<typeof run>>, groupId = '10') {
+  assert.equal(result.progress.pendingFrom, undefined, result.message);
+  assert.ok(result.steps.includes('generate_configuration'));
+  const project = result.workspace.project;
+  assert.equal(project.deployment?.kind, 'fortigate-ha');
+  if (project.deployment?.kind !== 'fortigate-ha') throw Error('expected HA');
+  assert.equal(project.device.hostname, 'FW-LAB');
+  assert.equal(project.deployment.peerHostname, 'FW-LAB-B');
+  assert.equal(project.deployment.groupName, 'HA');
+  assert.equal(project.deployment.groupId, groupId);
+  assert.equal(project.aggregates[0].mode, 'active');
+  assert.deepEqual(project.physical, []);
+  assert.deepEqual(project.vlans.map(v => [v.vlanId,v.cidr]), [10,20,30,40,50,60].map(id=>[String(id),'192.168.'+id+'.1/24']));
+  const output = evaluateWorkspace(result.workspace).result;
+  assert.equal(output.previewBlocks.length,4);
+  assert.ok(!output.files.some(f => f.name.endsWith('.cli')));
+  const cli = output.previewBlocks.map(b=>b.cli).join('\n');
+  assert.match(cli,/set hbdev "ha" 150 "port16" 100/);
+  assert.match(cli,new RegExp('set group-id '+groupId+'\\b'));
+  assert.match(cli,/set group-name "HA"/);
+  for(const v of project.vlans) assert.ok(cli.includes('set ip '+v.cidr.split('/')[0]+' 255.255.255.0'));
+}
+test('the exact natural-language reply from production recovers an unfinished HA design', async () => {
+  assertRecovered(await run([request,naturalReply]));
+});
+test('a complete HA work order isolates an unrelated pending switch request and can resume after reload', async () => {
+  assertRecovered(await run([priorSwitch,request,naturalReply],false,start,false,'switch-batch'));
+  assertRecovered(await run([priorSwitch,request,naturalReply,'Tiếp tục'],false,start,false,'switch-batch'));
+});
+test('the same follow-up updates an accepted design without repeating the original request', async () => {
+  const first = await run([request]);
+  assertRecovered(await run([naturalReply],false,first.workspace,true));
+});
+test('HA field assignments accept natural variants and explicit later corrections', async () => {
+  assertRecovered(await run([request,'Peer hostname: FW-LAB-B\nGroup name: HA\nGroup ID: 10\nLACP chạy active\nCòn lại tự quyết định, thiếu thì để trống']));
+  assertRecovered(await run([request,naturalReply,'Đổi group ID thành 17']),'17');
+});
+test('delegation does not override conflicting assignments or ambiguous address plans', async () => {
+  const conflict = await run([request,'Group ID 10, group ID 17']);
+  assert.equal(conflict.progress.pendingFrom,'start');
+  assert.match(conflict.message,/hai giá trị/);
+  const ambiguous = await run([request.replace('192.168.10.1/24','10.10.10.1/24'),naturalReply]);
+  assert.equal(ambiguous.progress.pendingFrom,'start');
+  assert.match(ambiguous.message,/CIDR/);
+});
+test('an abbreviated LACP edit must not select arbitrarily between multiple aggregates',async()=>{
+  const first = await run([request]);
+  const existing = structuredClone(first.workspace);
+  existing.project.aggregates.push({name:'TO-OTHER',members:['port5','port6'],mode:'active',alias:'',cidr:''});
+  const result = await run([naturalReply],false,existing,true);
+  assert.equal(result.progress.pendingFrom,'start');
+  assert.match(result.message,/aggregate/);
+  assert.deepEqual(result.workspace,existing);
+});
+test('permission to choose defaults does not silently discard an unsupported extra feature',async()=>{
+  try {
+    const result=await run([request,naturalReply+' và tạo BGP 65000']);
+    assert.equal(result.progress.pendingFrom,'start');
+    assert.match(result.message,/BGP/i);
+    assert.ok(!result.steps.includes('generate_configuration'));
+  } catch(error) {
+    if (!(error instanceof Error) || error.message!=='provider invoked') throw error;
+  }
 });

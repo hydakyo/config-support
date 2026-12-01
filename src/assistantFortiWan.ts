@@ -76,7 +76,8 @@ function compileSdwan(entry: DeviceCatalogEntry, hostname: string, rows: Row[]) 
       rules.push({ id, name, src, dst, order, line });
     } else invalid(line, 'Dòng chưa ánh xạ vào thiết kế SD-WAN. Gói đang chờ toàn bộ yêu cầu.');
   }
-  if (!zone || !members.size || !rules.length) invalid(1, 'Thiếu zone, member hoặc rule xác định workload.');
+  if (!zone || !members.size) invalid(1, 'Thiếu zone hoặc member SD-WAN.');
+  if (addresses.size && !rules.length) invalid(1, 'Đã khai báo address. Cần rule xác định workload và thứ tự member.');
   for (const [index, rule] of rules.entries()) {
     const src = addresses.get(rule.src), dst = addresses.get(rule.dst);
     if (!src || !dst || rule.order.some(id => !members.has(id))) invalid(rule.line, 'Rule phải tham chiếu đúng các address và member đã khai báo.');
@@ -89,23 +90,27 @@ function compileSdwan(entry: DeviceCatalogEntry, hostname: string, rows: Row[]) 
     '            set zone "' + zone + '"', '            set gateway ' + m.gateway, '        next']);
   const ruleCli = rules.flatMap(r => ['        edit ' + r.id, '            set name "' + r.name + '"', '            set mode manual',
     '            set src "' + r.src + '"', '            set dst "' + r.dst + '"', '            set priority-members ' + r.order.join(' '), '        next']);
-  const config = ['config firewall address', ...addressCli, 'end', 'config system sdwan', '    set status enable', '    config zone',
+  const config = [...(addressCli.length ? ['config firewall address', ...addressCli, 'end'] : []), 'config system sdwan', '    set status enable', '    config zone',
     '        edit "' + zone + '"', '        next', '    end', '    config members', ...memberCli, '    end',
-    '    config service', ...ruleCli, '    end', 'end', ''].join('\n');
-  const scope = 'FortiOS 7.6.7 · thiết bị vật lý mới · standalone · root VDOM · IPv4 tĩnh · chiến lược manual theo thứ tự rule của yêu cầu.';
+    ...(ruleCli.length ? ['    config service', ...ruleCli, '    end'] : []), 'end', ''].join('\n');
+  const scope = 'FortiOS 7.6.7 · thiết bị vật lý mới · standalone · root VDOM · IPv4 tĩnh · ' + (rules.length ? 'chiến lược manual theo thứ tự rule của yêu cầu.' : 'chỉ tạo zone và member theo yêu cầu. Route, policy và chiến lược điều phối lưu lượng cần thiết kế riêng.');
   return {
     title: 'SD-WAN · ' + hostname,
-    summary: `Đã lập zone ${zone}, ${members.size} member và ${rules.length} rule manual, kèm đối chiếu các điều kiện định tuyến, policy và địa chỉ cổng.`,
+    summary: rules.length
+      ? `Đã lập zone ${zone}, ${members.size} member và ${rules.length} rule manual, kèm đối chiếu các điều kiện định tuyến, policy và địa chỉ cổng.`
+      : `Đã lập zone ${zone} và ${members.size} member. Đối chiếu IP underlay và cổng trước khi nạp. Route và policy cần được xác định theo thiết kế lưu lượng.`,
     files: [
       { name: '00-Precheck.md', text: [scope, 'Sao lưu cấu hình và giữ đường console. Dừng nếu SD-WAN đang phục vụ traffic, tên/ID đã tồn tại, cổng còn tham chiếu hoặc IP underlay khác thiết kế.',
         ...rows.filter(r => /wan member /i.test(r.body)).map(r => r.body),
         'IP cổng là điều kiện đầu vào. Xác nhận underlay, bảng định tuyến đủ đường qua từng member và policy dự kiến theo zone. Việc bật SD-WAN thay đổi lựa chọn đường đi.'].join('\n') },
       { name: hostname + '-sdwan.cli', text: config },
-      { name: '05-Verification.md', text: 'Đối chiếu member, gateway, thứ tự rule và đường đi bằng lưu lượng thử nghiệm đã duyệt.\n\nshow system sdwan\nget router info routing-table all\ndiagnose sys sdwan service4' },
+      { name: '05-Verification.md', text: [rules.length ? 'Đối chiếu member, gateway, thứ tự rule và đường đi bằng lưu lượng thử nghiệm đã duyệt.' :
+        'Đối chiếu đúng zone, từng ID member, interface và gateway với yêu cầu. Kiểm tra underlay và các route đang hoạt động.',
+        '', 'show system sdwan', 'get router info routing-table all', ...(rules.length ? ['diagnose sys sdwan service4'] : [])].join('\n') },
       { name: '06-Rollback.md', text: ['Dừng luồng thử nghiệm. Khi xác nhận tất cả đối tượng mới, tháo route và policy mới phụ thuộc zone nếu đã tạo ngoài gói, rồi gỡ theo thứ tự dưới đây. Nếu có tham chiếu mới, dừng và đối chiếu backup.',
-        'config system sdwan', '    config service', ...rules.toReversed().map(r => '        delete ' + r.id), '    end', '    config members',
+        'config system sdwan', ...(rules.length ? ['    config service', ...rules.toReversed().map(r => '        delete ' + r.id), '    end'] : []), '    config members',
         ...[...members.keys()].reverse().map(id => '        delete ' + id), '    end', '    config zone', '        delete "' + zone + '"', '    end', 'end',
-        'config firewall address', ...[...addresses.keys()].reverse().map(name => '    delete "' + name + '"'), 'end',
+        ...(addressCli.length ? ['config firewall address', ...[...addresses.keys()].reverse().map(name => '    delete "' + name + '"'), 'end'] : []),
         'Phục hồi trạng thái bật/tắt SD-WAN theo backup trước thay đổi qua console. Đối chiếu bảng định tuyến và traffic.'].join('\n') },
       { name: '07-Validation.md', text: validationReport(rows, [reference + '#page=1961', guide + '87794', guide + '818746/sd-wan-related-diagnose-commands'], scope) },
     ],

@@ -1,5 +1,7 @@
 import { devices } from './catalog.ts';
 import { normalizeRequest } from './assistantIntent.ts';
+import { compileFortiWan } from './assistantFortiWan.ts';
+import { missingRoutingFields, readRoutingFields, type RoutingFields, type RoutingProtocol } from './assistantRoutingFields.ts';
 import type { DeviceCatalogEntry, ExportFile } from './model.ts';
 import { integerInRange, isUnicastIpv4, parseCidr, validHostname } from './validator.ts';
 
@@ -26,24 +28,22 @@ interface RoutingPackage {
 }
 function reject(message: string): never { throw new Error(message); }
 
-function bgpRequest(body: string, device: DeviceCatalogEntry, original: string): RoutingPackage {
-  const parsed = /^(?:ebgp|bgp)\s+local\s+as\s+(\d+)\s+(?:(?:va|and)\s+)?(?:neighbor|peer)\s+([\d.]+)\s+remote\s+as\s+(\d+),?\s+router[- ]id\s+([\d.]+)(?:,?\s+(?:tren|on)\s+([a-z\d/-]+)\s+([\d./]+)\s+vrf\s+(\d+))?$/.exec(body);
-  if (!parsed) reject('Cần một BGP local AS, một neighbor IPv4, remote AS và router-id. Khai báo riêng cổng data, IPv4/CIDR và VRF 0 để xuất gói greenfield.');
-  const [, localAs, peer, remoteAs, routerId, suppliedPort, cidr, vrf] = parsed;
+function bgpRequest(fields: RoutingFields, device: DeviceCatalogEntry): RoutingPackage {
+  const localAs = fields.localAs!, remoteAs = fields.remoteAs!, peer = fields.peer!, routerId = fields.routerId!;
+  const { port: suppliedPort, cidr, vrf } = fields;
   const asn = (value:string) => integerInRange(value, 1, 4_294_967_294) && !['23456','65535'].includes(value);
   if (!asn(localAs) || !asn(remoteAs) || localAs === remoteAs) reject('eBGP cần hai ASN hợp lệ khác nhau.');
   if (!isUnicastIpv4(peer) || !isUnicastIpv4(routerId) || routerId === peer) reject('Neighbor và router-id cần hai địa chỉ IPv4 unicast khác nhau.');
-  const port = suppliedPort && device.ports.find(p => p.name.toLowerCase() === suppliedPort && p.physical && p.cliNameVerified !== false)?.name;
+  const port = suppliedPort && device.ports.find(p => p.name.toLowerCase() === suppliedPort && p.physical && p.vlan && p.cliNameVerified !== false && !/^(?:mgmt|ha)\d*$/.test(p.name))?.name;
   const address = cidr ? parseCidr(cidr) : undefined;
   if (suppliedPort) {
-    if (!original.toLowerCase().split(/[\s,]+/).includes(suppliedPort)) reject('Tên cổng cần dùng đúng định danh CLI của model.');
     if (vrf !== '0' || !port || !address) reject('Cần đúng cổng data theo SKU, địa chỉ host IPv4/CIDR và VRF 0.');
-    const remote = parseCidr(peer + '/' + cidr.split('/')[1]);
+    const remote = parseCidr(peer + '/' + cidr!.split('/')[1]);
     if (!remote || remote.first !== address.first || remote.last !== address.last || remote.address === address.address) reject('Neighbor eBGP cần là địa chỉ host riêng trên cùng subnet trực tiếp.');
   }
   const needs = port ? [] : ['Bổ sung cổng, IPv4/CIDR local và VRF. Ví dụ phần cuối là “trên port9 192.0.2.1/24 VRF 0”.'];
   return {
-    protocol: 'bgp', needs, values: { localAs, peer, remoteAs, routerId, ...(port && {port,cidr,vrf}) },
+    protocol: 'bgp', needs, values: { localAs, peer, remoteAs, routerId, ...(port && {port, cidr: cidr!, vrf: vrf!}) },
     cli: ['config router bgp', '    set as ' + localAs, '    set router-id ' + routerId, '    config neighbor', '        edit "' + peer + '"',
       '            set remote-as ' + remoteAs, ...(port ? ['            set interface "' + port + '"'] : []),
       '            set activate enable', '            set activate6 disable', '            set activate-evpn disable',
@@ -59,10 +59,10 @@ function bgpRequest(body: string, device: DeviceCatalogEntry, original: string):
   };
 }
 
-function ospfRequest(body: string): RoutingPackage {
-  const parsed = /^ospf(?:v2)?\s+process\s+(\d+)\s+area\s+([\d.]+)\s+(?:tren|on)\s+(?:svi\s+)?vlan\s*(\d+)\s+([\d./]+),?\s+router[- ]id\s+([\d.]+)(?:,?\s+vrf\s+(default))?$/.exec(body);
-  if (!parsed) reject('Cần OSPF process, area, VLAN/SVI, IPv4/CIDR và router-id. Adapter này xử lý một SVI trong VRF default.');
-  const [, process, area, vlan, cidr, routerId] = parsed, address = parseCidr(cidr);
+function ospfRequest(fields: RoutingFields): RoutingPackage {
+  const process = fields.process!, area = fields.area!, vlan = fields.vlan!, cidr = fields.cidr!, routerId = fields.routerId!;
+  const address = parseCidr(cidr);
+  if (fields.vrf && fields.vrf !== 'default') reject('Adapter OSPFv2 này xử lý một SVI trong VRF default.');
   const areaValid = integerInRange(area, 0, 4_294_967_295) ||
     (area.split('.').length === 4 && area.split('.').every(octet => integerInRange(octet,0,255)));
   if (!integerInRange(process,1,65535) || !areaValid || !integerInRange(vlan,2,4094) || (Number(vlan)>=1002 && Number(vlan)<=1005) ||
@@ -85,23 +85,74 @@ function ospfRequest(body: string): RoutingPackage {
   };
 }
 
+function protocolFor(name: string): RoutingProtocol {
+  if (name.startsWith('ospf')) return 'ospf';
+  return name.startsWith('sd') ? 'sdwan' : 'bgp';
+}
+
+/** A clarification supplies new named fields to the original bound work order. */
+export function routingFollowup(previous: string, reply: string): string | undefined {
+  const protocol = /[,;\n]\s*(?:(?:cau hinh|tao|thiet lap|configure)\s+)?(e?bgp|ospf(?:v2)?|sd[- ]?wan)\b/.exec(normalizeRequest(previous))?.[1];
+  if (!protocol) return;
+  const revision = /^(?:revision|rev)\s*([1-9]\d*)[.!]?$/i.exec(reply.trim());
+  if (revision && !/\brev(?:ision)?\s*\d/i.test(previous))
+    return previous.replace(/\s+(?=hostname\s|tên máy\s)/iu, ' Rev' + revision[1] + ' ');
+  const scope = /^(?:(?:đúng|xác nhận)[, ]+)?(?:đây là )?(?:thiết bị mới|greenfield)\b[., ]*/iu.exec(reply.trim());
+  const addition = reply.trim().slice(scope?.[0].length ?? 0).replace(/[.!?]$/, '').trim();
+  if (!scope && !addition) return;
+  if (addition) {
+    try {
+      const extra = readRoutingFields(protocolFor(protocol), addition);
+      if (!Object.keys(extra).length) return;
+    } catch { return; }
+  }
+  const prefix = scope && !/^(?:thiết bị mới|greenfield)\s/iu.test(previous) ? 'Thiết bị mới ' : '';
+  return prefix + previous.trim().replace(/[.!?]$/, '') + (addition ? ', ' + addition : '');
+}
+
 export function runRoutingIntent(text: string): {title:string;summary:string;files:ExportFile[]}|undefined {
   const source = text.trim().normalize('NFC'), folded = normalizeRequest(source);
-  const head = /^(?:(greenfield|thiet bi moi)\s+)?(?:tren\s+)?([a-z0-9-]+)\s+(?:(?:fortios|ios xe|firmware)\s+)?(\d+\.\d+\.\d+)(?:\s+build\s+(\d+))?\s+hostname\s+([a-z0-9-]+)\s*[,\n]\s*(?:(?:tao|cau hinh|configure)\s+)?((?:e?bgp|ospf(?:v2)?)\b[\s\S]*)$/d.exec(folded);
+  const head = /^(?:(greenfield|thiet bi moi)\s+)?(?:tren\s+)?(?:(?:cisco\s+)?catalyst\s+|fortinet\s+)?(fortigate\s+\d+[a-z]+|[a-z0-9-]+)[,;]?\s+(?:chay\s+)?(?:(?:fortios|ios xe|firmware)\s+)?(\d+\.\d+\.\d+)(?:\s+build\s+(\d+))?(?:\s+rev(?:ision)?\s*(\d+))?[,;]?\s+(?:hostname|ten may)\s+([a-z0-9-]+)\s*[,;\n]\s*(?:(?:tao|cau hinh|thiet lap|configure)\s+)?((?:e?bgp|ospf(?:v2)?|sd[- ]?wan)\b[\s\S]*)$/d.exec(folded);
   if (!head) return;
-  const [,day0,model,version,build,host,raw] = head;
+  const [,day0,model,version,build,revision,host,raw] = head;
   const sku = head.indices![2];
   if (source.slice(...sku).toLowerCase() !== model) reject('Cần nguyên mã SKU trong catalog.');
-  const indexes = head.indices![5];
+  const indexes = head.indices![6];
   const hostname = source.slice(...indexes);
   if (folded.length !== source.length || hostname.toLowerCase() !== host || !validHostname(hostname)) reject('Hostname phải đúng định danh ASCII của thiết bị.');
-  const protocol = raw.startsWith('ospf') ? 'ospf' : 'bgp';
-  const device = devices.find(d => d.model.toLowerCase() === model && d.version === version && (build === undefined || d.build === build));
-  if (!device || (protocol === 'bgp' ? device.model !== 'FG-201G' || version !== '7.6.7' : device.model !== 'C9300-24T' || version !== '17.15.6')) {
-    reject('Adapter routing hiện hỗ trợ một eBGP IPv4 trên FG-201G 7.6.7 hoặc một OSPFv2 SVI trên C9300-24T 17.15.6.');
+  const protocol = protocolFor(raw);
+  // A table entered as one SD-WAN clause per line is owned by the existing WAN compiler.
+  if (protocol === 'sdwan' && raw.includes('\n')) return;
+  const canonicalModel = model.replace(/^fortigate\s+/, 'fg-');
+  const matches = devices.filter(d => d.model.toLowerCase() === canonicalModel && d.version === version &&
+    (build === undefined || d.build === build) && (revision === undefined || d.hardwareRevision === 'Rev' + revision));
+  if (!matches.length) reject('SKU, firmware, build hoặc revision chưa khớp catalog.');
+  if (matches.length > 1) {
+    const variants = matches.map(d => [d.hardwareRevision, d.build && 'build ' + d.build].filter(Boolean).join(' '));
+    const summary = 'Xác nhận revision/build của ' + hostname + ' theo nhãn thiết bị: ' + variants.join(', ') + '.';
+    return {title: 'Nhận diện thiết bị · ' + hostname, summary, files: [{name: '01-Routing-Review.md', text: summary}]};
   }
-  const body = raw.replace(/[.!?]$/, '').trim();
-  const plan = protocol === 'bgp' ? bgpRequest(body,device,source) : ospfRequest(body);
+  const device = matches[0];
+  if (protocol === 'bgp' && (device.model !== 'FG-201G' || version !== '7.6.7')) reject('Adapter eBGP IPv4 hiện hỗ trợ FG-201G 7.6.7.');
+  if (protocol === 'ospf' && (device.model !== 'C9300-24T' || version !== '17.15.6')) reject('Adapter OSPFv2 hiện hỗ trợ một SVI trên C9300-24T 17.15.6.');
+  if (protocol === 'sdwan' && (!device.fortios || device.cloudProvider || device.hypervisor || version !== '7.6.7' || device.build !== '3704')) {
+    reject('Adapter SD-WAN cần FortiGate vật lý 7.6.7 build 3704.');
+  }
+  const body = source.slice(...head.indices![7]).replace(/^(?:e?bgp|ospf(?:v2)?|sd[- ]?wan)\b\s*/i, '').replace(/[.!?]$/, '').trim();
+  const fields = readRoutingFields(protocol, body);
+  const missing = missingRoutingFields(protocol, fields);
+  if (protocol === 'sdwan' && fields.vrf && fields.vrf !== '0') reject('SD-WAN tĩnh hỗ trợ root VDOM, VRF 0.');
+  if (missing.length || (protocol === 'sdwan' && !day0)) {
+    const title = ({ bgp: 'eBGP IPv4', ospf: 'OSPFv2', sdwan: 'SD-WAN member' })[protocol] + ' · ' + hostname;
+    const summary = [missing.length ? 'Bổ sung ' + missing.join(', ') + ' cho ' + hostname + '.' : '',
+      day0 ? '' : 'Xác nhận phạm vi thiết bị mới hoặc cung cấp running-config nếu đang vận hành.',
+      'Có thể trả lời ngay trong lượt tiếp theo.'].filter(Boolean).join(' ');
+    return { title, summary, files: [{ name: '01-Routing-Review.md', text: [title, summary, ...Object.entries(fields).map(([key, value]) => key + ' = ' + value)].join('\n') }] };
+  }
+  if (protocol === 'sdwan') {
+    return compileFortiWan(device, hostname, 'SD-WAN zone ' + fields.zone + '\nSD-WAN member ' + fields.member + ' ' + fields.port + ' ' + fields.cidr + ' gateway ' + fields.gateway);
+  }
+  const plan = protocol === 'bgp' ? bgpRequest(fields, device) : ospfRequest(fields);
   if (!day0) plan.needs.unshift('Xác định đây là thiết bị mới. Với hệ thống đang vận hành, đối chiếu running-config và các peer hiện có trước khi lập delta.');
   const ready = !plan.needs.length, title = plan.protocol === 'bgp' ? 'eBGP IPv4' : 'OSPFv2';
   const identity = `${hostname} · ${device.model} · ${device.os} ${version}${device.build ? ' build ' + device.build : ''}`;

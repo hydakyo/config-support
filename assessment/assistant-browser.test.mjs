@@ -318,3 +318,51 @@ test('A11 | Local file | Rechecking current topology must preserve an accepted a
   assert.deepEqual(JSON.parse(rechecked['intent.json']), JSON.parse(edited['intent.json']), 'Rechecking silently changed the active design. ' + reply);
   assert.equal(rechecked['devices/LEAF-B/02-interfaces.cli'], edited['devices/LEAF-B/02-interfaces.cli']);
 });
+
+test('C01 | Branch | One chat request connects access port, gateway, policy and rollback in the downloaded ZIP', async t => {
+  const app = await session(t);
+  const planning = [
+    'Topology', 'Node SW-BR C9300-24T 17.15.6', 'Node FW-BR FG-201G 7.6.7 3704',
+    'VLAN 90 SERVERS', 'VLAN 10 USERS', 'Link T1 SW-BR Gi1/0/1 FW-BR port9 trunk 10,90 90',
+    'IP FW-BR 90 198.51.100.1/24', 'Access SW-BR Gi1/0/11 90', 'Baseline FW-BR standard',
+  ].join('\n');
+  await app.attach('branch-planning.txt', planning);
+  const reply = await app.send('Thêm VLAN 240 tên CCTV từ SW-BR đến FW-BR, cổng access Gi1/0/12 trên SW-BR, gateway 10.24.0.1/24 trên FW-BR, chỉ cho phép HTTPS tới máy chủ 198.51.100.41');
+  const files = await app.currentZip();
+  assert.match(files['devices/SW-BR/02-interfaces.cli'], /interface Gi1\/0\/12\s+switchport\s+switchport mode access\s+switchport access vlan 240/, reply);
+  assert.match(files['devices/FW-BR/02-interfaces.cli'], /set vlanid 240\s+set mode static\s+set ip 10\.24\.0\.1 255\.255\.255\.0/);
+  const cli = files['devices/FW-BR/service/FW-BR-services.cli'];
+  const policy = tableLines(cli, 'firewall policy', '240');
+  for (const line of ['set srcintf "CCTV"', 'set dstintf "port9"', 'set service "HTTPS"', 'set nat disable']) assert.ok(policy.includes(line), line);
+  assert.ok(tableLines(cli, 'firewall address', '"DST_V240"').includes('set subnet 198.51.100.41 255.255.255.255'));
+  assert.ok(files['devices/FW-BR/01-baseline.cli']);
+  assert.match(files['devices/FW-BR/service/06-Rollback.md'], /delete 240/);
+  await app.send('Kiểm tra cấu hình này');
+  const reviewed = await app.currentZip();
+  assert.equal(reviewed['devices/FW-BR/service/FW-BR-services.cli'], cli);
+  assert.equal(app.calls(), 0);
+});
+
+test('C02 | WAN | A specific clarification in chat completes the original single-member request', async t => {
+  const app = await session(t);
+  const reply = await app.send('FG-201G FortiOS 7.6.7 hostname EDGE-2, cấu hình SD-WAN zone WAN, member 1 port19 gateway 192.0.2.1.');
+  assert.match(reply, /IPv4\/CIDR local/);
+  assert.equal(cliFiles(await app.currentZip()).length, 0);
+  await app.send('Xác nhận thiết bị mới, IP local 192.0.2.2/30.');
+  const cli = changeCli(await app.currentZip());
+  assert.match(cli, /config members\s+edit 1\s+set interface "port19"\s+set zone "WAN"\s+set gateway 192\.0\.2\.1/);
+  assert.doesNotMatch(cli, /config (?:service|firewall policy|router static)|edit 2\b/);
+  assert.equal(app.calls(), 0);
+});
+
+test('C03 | Routing | Correction of one policy after a routing conflict preserves both requested routes', async t => {
+  const app = await session(t);
+  const conflict = await app.send(serviceOrder('port9'));
+  assert.match(conflict, /52.*port11.*port9/);
+  assert.equal(cliFiles(await app.currentZip()).length, 0);
+  const reply = await app.send('Đổi cổng ra của policy 77 thành port11.');
+  const files = await app.currentZip();
+  assert.deepEqual(egressEvidence(files, 'port11'), { viaPort11: true, policyMatches: true }, reply);
+  assert.ok(tableLines(changeCli(files), 'router static', '51').includes('set device "port9"'));
+  assert.equal(app.calls(), 0);
+});

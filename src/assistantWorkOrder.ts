@@ -1,15 +1,16 @@
+import { ForwardingConflict } from './assistantForwarding.ts';
 import { resolveNetworkWorkOrder } from './assistantNetworkRequest.ts';
 import { triageAssistantWorkOrder } from './assistantTriage.ts';
 import type { AssistantAttachment } from './assistantAttachments.ts';
 import { normalizeRequest, resolveAssistantDevice } from './assistantIntent.ts';
 import { runAssistantNetwork, isAssistantNetworkInput, updateAssistantNetwork } from './assistantNetwork.ts';
-import { runAssistantChange } from './assistantChange.ts';
+import { runAssistantChange, verifyChangeSnapshot, type ChangeVerification } from './assistantChange.ts';
 import { changePlatform, parseChangeAsIs, parseChangeTarget, type ChangeFacts, type ChangeValues, type ChangeKey } from './assistantChangeParser.ts';
 import { createChangeBaseline, listChangeBaselines, resolveChangeBaselines, saveChangeBaseline } from './assistantChangeRegistry.ts';
 import type { BaselineLevel } from './assistantChangeRegistry.ts';
-import { runRoutingIntent } from './assistantRoutingIntent.ts';
+import { runRoutingIntent, routingFollowup } from './assistantRoutingIntent.ts';
 import { compileFortiWan, isFortiWanIntent } from './assistantFortiWan.ts';
-import { compileFortiServices, isFortiServiceIntent } from './assistantFortiServices.ts';
+import { amendPolicyEgress, compileFortiServices, isFortiServiceIntent } from './assistantFortiServices.ts';
 import { applyAssistantWorkspacePatch, assistantHasBlockingErrors } from './assistantPatch.ts';
 import { evaluateWorkspace } from './evaluateWorkspace.ts';
 import type { NetworkFactoryReview, NetworkHaCapture } from './assistantNetwork.ts';
@@ -24,7 +25,9 @@ export interface LocalWorkResult {
   topology?: string;
   continuation?: string;
   previousTarget?: ChangeValues;
+  verification?: ChangeVerification;
   routingReview?: string;
+  routingOrder?: string;
   serviceOrder?: string;
   factoryReviewHosts?: string[];
 }
@@ -32,7 +35,13 @@ const describe = (message: string): LocalWorkResult => ({ title: 'Dữ liệu ch
 const sourceName = /(?:as[-_ ]?is|running|startup|backup|current|hien[-_ ]?trang)/;
 const targetName = /(?:baseline|target|to[-_ ]?be|hardening)/;
 export const changeExample = 'Brownfield FG-201G FortiOS 7.6.7 hostname FW-HQ\nĐổi timeout 10 phút';
-const reviewOnly = /^(?:(?:tao|sinh|gen|kiem tra|doi chieu|doc|lap|xuat|phan tich)\s+)?(?:goi |cau hinh |topology |thiet ke |lld |planning |theo |tu |trong |cac |du lieu |tep |file |bang |dinh kem|nay|mang|cho toi|va|\s|[.!])+$/;
+const reviewOnly = /^(?:(?:tao|sinh|gen|kiem tra|xac minh|ra soat|doi chieu|doc|lap|xuat|phan tich)(?: lai)?\s+)?(?:(?:goi|cau hinh|topology|thiet ke|lld|planning|theo|tu|trong|cac|du lieu|tep|file|bang|dinh kem|nay|mang|cho toi|va|hien tai|dang sua)(?:\s+|(?=[.!]?$)))+[.!]?$/;
+const reloadTopology = /^(?:nap lai|tai lai|thay the)\s+(?:topology|thiet ke|cau hinh)(?: hien tai)?\s+(?:tu|bang)\s+(?:cac )?(?:file|tep|bang)(?: (?:planning|dinh kem|goc|moi))*[.!]?$/;
+const verificationRequest = /^(?:kiem tra|doi chieu|xac minh|verify)(?: lai)?(?: cau hinh| ket qua)?\s+(?:sau|post)\s+(thay doi|trien khai|khoi phuc|hoan tac|rollback)[.!]?$/;
+const observationName = (phase: 'after' | 'rollback', name: string) => (phase === 'after'
+  ? /(?:^|[_. -])(?:after|post[-_ ]?change)(?=[_. -]|$)/i
+  : /(?:^|[_. -])(?:post[-_ ]?rollback|after[-_ ]?rollback)(?=[_. -]|$)/i).test(name);
+
 
 function followNetwork(source: string, instructions: string, review?: NetworkFactoryReview, captures: NetworkHaCapture[] = []) {
   const active = instructions ? resolveNetworkWorkOrder(source, instructions) ?? updateAssistantNetwork(source, instructions) : source;
@@ -134,9 +143,9 @@ function runMigration(text: string, attachments: readonly AssistantAttachment[])
     provenance.push(label + ' · ' + old.device.hostname + ' dòng ' + fact.line + ' → ' + next.device.hostname);
   }
   // Validate source scope/dependencies using the same readback checks as a change on the original system.
-  const check = runAssistantChange({ device: old.device, asIs: from[0].text, target: targets.join('\n'), mode: 'compliance' });
+  const check = runAssistantChange({ device: old.device, asIs: from[0].text, source: { name: from[0].name, sha256: from[0].sha256 }, target: targets.join('\n'), mode: 'compliance' });
   if (check.status !== 'noop') throw Error(check.messages.join('\n'));
-  const result = runAssistantChange({ device: next.device, asIs: to[0].text, target: targets.join('\n'), mode: 'brownfield' });
+  const result = runAssistantChange({ device: next.device, asIs: to[0].text, source: { name: to[0].name, sha256: to[0].sha256 }, target: targets.join('\n'), mode: 'brownfield' });
   const files = result.files.map(f => ({ name: f.name, text: f.content }));
   if (files.length) files.push({ name: '08-Migration-mapping.md', text: provenance.join('\n') + '\nChỉ các trường được nêu trong yêu cầu thuộc phạm vi di trú. Đối chiếu lại danh tính và hai bản chụp ngay trước khi áp dụng.' });
   return { title: 'Di trú · ' + old.device.hostname + ' → ' + next.device.hostname, summary: result.messages.join('\n'), files };
@@ -146,6 +155,8 @@ function runMigration(text: string, attachments: readonly AssistantAttachment[])
 export function continueLocalOrder(raw: string, previous?: LocalWorkResult) {
   if (!previous) return raw;
   if (previous.routingReview) {
+    const amended = routingFollowup(previous.routingReview, raw);
+    if (amended) return amended;
     const scope = /^(?:(?:đúng|xác nhận)[, ]+)?(?:đây là )?(?:thiết bị mới|greenfield)[. ]*(?:,\s*)?(.*)$/iu.exec(raw.trim());
     const dependency = /^(?:trên|on)\s+\S+\s+[\d./]+\s+VRF\s+\d+[.!]?$/iu;
     const extra = scope ? scope[1].trim() : raw.trim();
@@ -156,6 +167,9 @@ export function continueLocalOrder(raw: string, previous?: LocalWorkResult) {
     }
   }
   if (previous.serviceOrder) {
+    if (reviewOnly.test(normalizeRequest(raw.trim()))) return previous.serviceOrder;
+    const amended = amendPolicyEgress(previous.serviceOrder, raw);
+    if (amended) return amended;
     const change = /^(Thêm|Đổi|Cập nhật)\s+((?:Policy|Address|Interface|Static route|SD-WAN (?:member|rule|address))\s+(\S+).*)$/iu.exec(raw.trim());
     if (change) {
       const rows = previous.serviceOrder.split('\n');
@@ -170,8 +184,44 @@ export function continueLocalOrder(raw: string, previous?: LocalWorkResult) {
   return raw;
 }
 
-export function runLocalWorkOrder(input: string, attachments: readonly AssistantAttachment[], draft: WorkspaceDraft, bound: boolean, previousTopology?: string, review?: NetworkFactoryReview, previousTarget?: ChangeValues): LocalWorkResult | undefined {
+// A front-end turn can be a new job, an amendment or a read-only observation.
+export function runLocalConversationTurn(raw: string, attachments: readonly AssistantAttachment[], draft: WorkspaceDraft, bound: boolean, previous?: LocalWorkResult): LocalWorkResult | undefined {
+  const folded = normalizeRequest(raw.trim());
+  const verify = verificationRequest.test(folded);
+  const readCurrent = reviewOnly.test(folded);
+  const fresh = !verify && !readCurrent && (/^(?:brownfield|compliance|doi chieu|greenfield|thiet bi moi|luu baseline|danh sach baseline|topology|migration|di tru)\b/.test(folded)
+    || Boolean(triageAssistantWorkOrder(raw, attachments)));
+  const prior = fresh ? undefined : previous;
+  try {
+    if (verify) {
+      const result = runLocalWorkOrder(raw, attachments, draft, bound, undefined, undefined, undefined, prior?.verification)!;
+      return { ...result, continuation: prior?.continuation, previousTarget: prior?.previousTarget };
+    }
+    const scoped = prior?.continuation ? prior.continuation + (readCurrent ? '' : '\n' + raw)
+      : (readCurrent ? prior?.serviceOrder ?? prior?.routingOrder ?? prior?.routingReview ?? raw : raw);
+    return runLocalWorkOrder(continueLocalOrder(scoped, previous), attachments, draft, bound, prior?.topology,
+      undefined, prior?.previousTarget, prior?.verification);
+  } catch (error) {
+    return { ...prior, title: 'Cần bổ sung dữ liệu', summary: error instanceof Error ? error.message : 'Chưa thể hoàn tất yêu cầu cục bộ.', files: [] };
+  }
+}
+
+export function runLocalWorkOrder(input: string, attachments: readonly AssistantAttachment[], draft: WorkspaceDraft, bound: boolean, previousTopology?: string, review?: NetworkFactoryReview, previousTarget?: ChangeValues, verification?: ChangeVerification): LocalWorkResult | undefined {
   const text = (triageAssistantWorkOrder(input, attachments) ?? input).trim(), folded = normalizeRequest(text);
+  const check = verificationRequest.exec(folded);
+  if (check) {
+    if (!verification) throw Error('Chưa có yêu cầu brownfield đã đối chiếu trong tác vụ này.');
+    const phase = ['khoi phuc', 'hoan tac', 'rollback'].includes(check[1]) ? 'rollback' : 'after';
+    const sources = attachments.filter(file => observationName(phase, file.name) &&
+      (phase === 'rollback' || !observationName('rollback', file.name)));
+    if (sources.length !== 1) throw Error('Đính kèm một bản trích running-config vừa thu với tên ' + (phase === 'after' ? 'after.cfg' : 'post-rollback.cfg') + '.');
+    const source = sources[0];
+    const result = verifyChangeSnapshot(verification, phase, source.text, { name: source.name, sha256: source.sha256 });
+    return { title: 'Kiểm chứng · ' + verification.device.hostname, ...result, verification };
+  }
+  if (attachments.some(file => observationName('after', file.name) || observationName('rollback', file.name))) {
+    throw Error('Tệp hậu kiểm đã được đính kèm. Nhắn “Kiểm tra sau thay đổi” hoặc “Kiểm tra sau rollback”. Gỡ tệp hậu kiểm trước khi sửa thiết kế.');
+  }
   if (/^(?:migration|di tru)(?:[\s,:]|$)/.test(folded)) return runMigration(text, attachments);
   if (/^(?:danh sach baseline|baseline da luu|liet ke baseline)[.!?]?$/.test(folded)) {
     const rows = listChangeBaselines();
@@ -184,22 +234,25 @@ export function runLocalWorkOrder(input: string, attachments: readonly Assistant
     if (name) captures.push({ host: name[1], phase: name[2].toLowerCase() as 'prep' | 'primary', text: f.text });
   }
   const inlineTopology = isAssistantNetworkInput(text);
-  const editTopology = /^(?:them|bo sung|add|cap nhat)\s+vlan\b/.test(folded);
-  if (inlineTopology || topologyFiles.length || captures.length || (previousTopology && editTopology)) {
+  const reload = reloadTopology.test(folded);
+  if (inlineTopology || topologyFiles.length || captures.length || previousTopology || reload) {
     if (topologyFiles.length + captures.length !== attachments.length) throw Error('Tệp đi kèm topology chưa được ánh xạ. Dùng bảng IP/Link hoặc HOST.prep.txt/HOST.primary.txt.');
     if (topologyFiles.length > 1 && topologyFiles.some(f => f.text.startsWith('{'))) throw Error('Mỗi lần chỉ đọc một topology JSON. Nhiều bảng văn bản có thể được ghép theo hostname và mã link.');
     if (inlineTopology && topologyFiles.length && !review) throw Error('Có hai nguồn topology. Giữ manifest trong chat hoặc trong tệp đính kèm.');
-    const supplied = topologyFiles.map((f, i) => i ? f.text.split(/\r?\n/).slice(1).join('\n') : f.text).join('\n');
-    const source = inlineTopology ? text : editTopology ? previousTopology || supplied : supplied || previousTopology;
+    const supplied = topologyFiles.map((f, i) => i ? f.text.trim().split(/\r?\n/).slice(1).join('\n') : f.text.trim()).join('\n');
+    if (reload && !supplied) throw Error('Đính kèm planning muốn dùng để thay thế thiết kế hiện tại.');
+    const source = inlineTopology ? text : (reload ? supplied : previousTopology || supplied);
     if (!source) throw Error('Cần bảng topology của cụm để đối chiếu capture.');
-    const instructions = inlineTopology || reviewOnly.test(folded) || !text ? '' : text;
-    return followNetwork(source, instructions, review ? { ...review, captures } : undefined, captures);
+    const instructions = inlineTopology || reload || reviewOnly.test(folded) ? '' : text;
+    const next = followNetwork(source, instructions, review ? { ...review, captures } : undefined, captures);
+    if (!next.topology && previousTopology) next.topology = previousTopology;
+    return next;
   }
   if (!attachments.length && !previousTopology && !(bound && draft.project.deployment)) {
     const routing = runRoutingIntent(text);
-    if (routing) return { ...routing, routingReview: routing.files.some(f => f.name === '01-Routing-Review.md') ? text : undefined };
+    if (routing) return routing.files.some(f => f.name === '01-Routing-Review.md')
+      ? { ...routing, routingReview: text } : { ...routing, routingOrder: text };
   }
-  if (previousTopology) throw Error('Tác vụ đang gắn với topology. Nêu VLAN và các link hoặc hai hostname cần cập nhật, hoặc chọn Kết thúc tác vụ cục bộ để thiết kế riêng.');
   if (!attachments.length && /\b(?:brownfield|running[- ]config|thiet bi dang (?:chay|van hanh)|he thong (?:hien tai|dang van hanh)|cau hinh dang van hanh)\b/.test(folded))
     throw Error('Đính kèm running-config của đúng thiết bị để tạo delta và rollback theo hiện trạng.');
   const relevant = attachments.length || /(?:^|\n)(?:brownfield|greenfield|compliance|doi chieu|migration|di tru|luu baseline|dung baseline|ap dung baseline|thiet bi moi)\b/.test(folded) || isFortiServiceIntent(text) || isFortiWanIntent(text);
@@ -247,12 +300,15 @@ export function runLocalWorkOrder(input: string, attachments: readonly Assistant
   }
   if (brown) {
     if (!asIs.length) throw Error('Đính kèm running-config có hostname hiện tại và các trường cần đối chiếu. Tệp được xử lý trên máy.');
+    const continuation = [order.mode === 'compliance' || order.mode === 'doi chieu' ? 'Compliance' : 'Brownfield',
+      device.model, device.version, device.build ? 'build ' + device.build : '', device.hardwareRevision ?? '', 'hostname', device.hostname].filter(Boolean).join(' ') +
+      (project ? '\nDự án ' + project : '') + order.selected.map(spec => '\nDùng baseline ' + spec).join('');
     let desired: ChangeValues = { ...previousTarget };
     let facts: ChangeFacts = {};
     try {
       if (target.trim()) facts = parseChangeTarget(device, target);
     } catch (error) {
-      return describe(error instanceof Error ? error.message : 'Chưa thể ánh xạ toàn bộ Target.');
+      return { ...describe(error instanceof Error ? error.message : 'Chưa thể ánh xạ toàn bộ Target.'), continuation, previousTarget, verification };
     }
     desired = { ...desired, ...Object.fromEntries(Object.entries(facts).map(([key, fact]) => [key, fact.value])) };
     if (previousTarget && Object.keys(previousTarget).length) {
@@ -264,13 +320,24 @@ export function runLocalWorkOrder(input: string, attachments: readonly Assistant
         target = retained.join('\n');
       }
     }
-    const result = runAssistantChange({ device, asIs: asIs[0].text, target, mode: order.mode === 'compliance' || order.mode === 'doi chieu' ? 'compliance' : 'brownfield', baselines, project });
-    return { title: 'Hiện trạng và thay đổi · ' + device.hostname, summary: result.messages.join('\n'), previousTarget: result.status === 'blocked' ? previousTarget : desired, continuation: [order.mode === 'compliance' || order.mode === 'doi chieu' ? 'Compliance' : 'Brownfield', device.model, device.version, device.build ? 'build ' + device.build : '', device.hardwareRevision ?? '', 'hostname', device.hostname].filter(Boolean).join(' ') + (project ? '\nDự án ' + project : '') + order.selected.map(spec => '\nDùng baseline ' + spec).join(''), files: result.files.map(f => ({ name: f.name, text: f.content })) };
+    const source = { name: asIs[0].name, sha256: asIs[0].sha256 };
+    const result = runAssistantChange({ device, asIs: asIs[0].text, source, target,
+      mode: order.mode === 'compliance' || order.mode === 'doi chieu' ? 'compliance' : 'brownfield', baselines, project });
+    return { title: 'Hiện trạng và thay đổi · ' + device.hostname, summary: result.messages.join('\n'),
+      previousTarget: result.status === 'blocked' ? previousTarget : desired, continuation,
+      verification: result.verification,
+      files: result.files.map(f => ({ name: f.name, text: f.content })) };
   }
   if (isFortiServiceIntent(target) || isFortiWanIntent(target)) {
     if (!['greenfield', 'thiet bi moi'].includes(order.mode) || baselines.length) throw Error('Dùng dòng đầu “Thiết bị mới MODEL FortiOS VERSION hostname NAME” để tạo riêng gói route và policy.');
-    const result = isFortiWanIntent(target) ? compileFortiWan(entry, device.hostname, target) : compileFortiServices(entry, device.hostname, target);
-    return { ...result, serviceOrder: ['Thiết bị mới ' + entry.model + ' ' + entry.version + ' build ' + entry.build + (entry.hardwareRevision ? ' ' + entry.hardwareRevision : '') + ' hostname ' + device.hostname, target].join('\n') };
+    const serviceOrder = ['Thiết bị mới ' + entry.model + ' ' + entry.version + ' build ' + entry.build + (entry.hardwareRevision ? ' ' + entry.hardwareRevision : '') + ' hostname ' + device.hostname, target].join('\n');
+    try {
+      const result = isFortiWanIntent(target) ? compileFortiWan(entry, device.hostname, target) : compileFortiServices(entry, device.hostname, target);
+      return { ...result, serviceOrder };
+    } catch (error) {
+      if (!(error instanceof ForwardingConflict)) throw error;
+      return { title: 'Đối chiếu route và policy · ' + device.hostname, summary: error.message, files: [], serviceOrder };
+    }
   }
   const standardOnly = !baselines.length && !targets.length && /^(?:baseline(?: khuyen nghi| mac dinh| standard)?|)$/i.test(normalizeRequest(target)) && ['greenfield', 'thiet bi moi'].includes(order.mode);
   const settings = standardOnly ? {} : resolveChangeBaselines(device, project, baselines, target);

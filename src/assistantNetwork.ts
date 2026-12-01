@@ -1,4 +1,5 @@
 import { applyNetworkBaseline } from './assistantNetworkBaseline.ts';
+import { compileNetworkServices } from './assistantNetworkService.ts';
 import type { ChangeBaseline } from './assistantChangeRegistry.ts';
 import { devices } from './catalog.ts';
 import { generate } from './generate.ts';
@@ -18,6 +19,7 @@ interface ResolvedNode {
   project: ProjectInput;
   ports: Set<string>;
   vlanIds: Set<number>;
+  accessPorts: Map<string, number>;
 }
 
 export interface NetworkResult {
@@ -50,7 +52,7 @@ function identifyNodes(intent: NetworkIntent) {
     const { vendor, model, version, build, hardwareRevision } = device;
     const project: ProjectInput = { device: { vendor, model, version, build, hardwareRevision, hostname: node.hostname },
       profile: 'standard', baseline: {}, physical: [], aggregates: [], vlans: [] };
-    result.set(node.hostname, { node, device, project, ports: new Set(), vlanIds: new Set() });
+    result.set(node.hostname, { node, device, project, ports: new Set(), vlanIds: new Set(), accessPorts: new Map() });
   }
   return result;
 }
@@ -127,6 +129,18 @@ function resolveLinkEndpoints(intent: NetworkIntent, nodes: Map<string, Resolved
       }
     }
   }
+  for (const access of intent.accessPorts ?? []) {
+    const target = nodes.get(access.host);
+    if (!target || target.device.fortios || !target.vlanIds.has(access.vlan))
+      fail(`Cổng access của ${access.host} cần switch đã khai báo và VLAN ${access.vlan} có đường uplink trong topology.`);
+    const selected = resolvePortSelection(access.ports, portNameMap(target.device.ports), target.device.os);
+    if (typeof selected === 'string') fail(`Cổng access ${access.host} ${access.ports}: ${selected}`);
+    for (const port of selected.names) {
+      if (target.ports.has(port)) fail(`Cổng ${access.host} ${port} đã gán cho link hoặc nhóm access khác.`);
+      target.ports.add(port);
+      target.accessPorts.set(port, access.vlan);
+    }
+  }
 }
 
 function validateAddresses(intent: NetworkIntent, nodes: Map<string, ResolvedNode>) {
@@ -174,6 +188,11 @@ function configureNode(target: ResolvedNode, intent: NetworkIntent, reviewed: bo
     }
   }
   if (format && !device.fortios) {
+    for (const [port, id] of target.accessPorts) {
+      const line = switchPortLine(format, port, 'access', vlans.get(id), [], false);
+      if (!line) fail(`Chưa thể tạo cổng access ${node.hostname} ${port} trên VLAN ${id}.`);
+      ports.push(line);
+    }
     project.platform = { vlans: [...vlans.values()].map(v => switchVlanLine(format, v)).join('\n'), ports: ports.join('\n'),
       ...(reviewed && { factoryReviewed: 'yes' }) };
     for (const [vlan, cidr] of cidrs) {
@@ -192,6 +211,12 @@ function linkDescription(link: NetworkLink) {
 
 function compile(intent: NetworkIntent, review: NetworkFactoryReview | undefined, captures: readonly NetworkHaCapture[], baselines?: readonly ChangeBaseline[]): NetworkResult {
   const nodes = identifyNodes(intent);
+  for (const flow of intent.services ?? []) {
+    if (!nodes.get(flow.firewall)?.device.fortios || intent.ha.length)
+      fail('PermitOnly cần topology greenfield với gateway FortiGate standalone đã khai báo. Kiểm tra hostname và phạm vi HA.');
+    if (intent.addresses.some(a => a.vlan === flow.sourceVlan && a.host !== flow.firewall && nodes.get(a.host)?.device.fortios))
+      fail(`VLAN ${flow.sourceVlan} có địa chỉ trên nhiều firewall. Cần xác minh gateway và đường đi trước khi kết luận chỉ cho phép một dịch vụ.`);
+  }
   resolveLinkEndpoints(intent, nodes);
   validateHaPairs(intent, nodes);
   if (captures.some(item => !intent.ha.some(pair => pair.a === item.host || pair.b === item.host))) fail('Có transcript gắn với hostname ngoài các cặp FGCP của topology.');
@@ -199,6 +224,7 @@ function compile(intent: NetworkIntent, review: NetworkFactoryReview | undefined
   const routes = validateConnectivity(intent, nodes);
   const blockers: string[] = [], factoryReviewHosts: string[] = [], files: ExportFile[] = [], warnings: string[] = [];
   const haPending: string[] = [], haReviews: string[] = [];
+  const serviceChecks: string[] = [];
   const baselineSources: Record<string, ReturnType<typeof applyNetworkBaseline>> = Object.create(null);
   let reviewOnly = true;
   for (const target of nodes.values()) {
@@ -228,21 +254,38 @@ function compile(intent: NetworkIntent, review: NetworkFactoryReview | undefined
       file.name === '00-preflight-readonly.txt' || file.name === 'review-checklist.md') {
       files.push({ name: 'devices/' + node.hostname + '/' + file.name, text: file.text });
     }
+    const flows = intent.services?.filter(s => s.firewall === node.hostname);
+    if (flows?.length && !blocking.length) {
+      const services = compileNetworkServices(intent, target.device, project, flows, result.files.find(f => f.name === '02-interfaces.cli')?.text ?? '');
+      files.push(...services.files);
+      serviceChecks.push(...services.checks);
+    }
   }
   if (blockers.length) return { ready: false, summary: blockers.join('\n'), files: [], factoryReviewHosts: reviewOnly ? factoryReviewHosts : [] };
   const links = intent.links.map(l => '- ' + linkDescription(l));
+  for (const target of nodes.values()) for (const [port, id] of target.accessPorts)
+    links.push(`- ${target.node.hostname} ${port} · access VLAN ${id}.`);
   const addresses = intent.addresses.map(a => `- ${a.host} · VLAN ${a.vlan} · ${a.cidr}.`);
   const file = (name: string, lines: string[]) => files.push({ name, text: lineReport(lines) });
   file('00-Precheck.md', ['# Kiểm tra trước khi áp dụng', '',
     'Phạm vi thiết bị mới theo topology. Lưu cấu hình đầy đủ của từng node và kiểm tra truy cập console/OOB trước khi chỉnh cổng.',
     'Chạy tệp 00-preflight-readonly.txt trong từng thư mục devices. Đối chiếu SKU, firmware, cổng, transceiver, VLAN và mọi phụ thuộc đang dùng.',
     'Dừng nếu có tải thật, khác port mapping, bất đồng native VLAN hoặc phát hiện thêm link có thể tạo vòng. Kiểm tra cấu hình đang chạy trước khi lập delta brownfield.',
+    ...(serviceChecks.length ? ['Trước khi nối mạng, xác nhận VDOM root, VRF 0, bảng policy dành cho thiết kế mới, không có rule khác cho phép từ VLAN nguồn, PBR, SD-WAN, central NAT hoặc VIP làm thay đổi luồng. Dừng nếu khác điều kiện này.',
+      'ID policy lấy theo VLAN nguồn. Đối chiếu tên object và ID còn trống, cả hai endpoint dùng đúng gateway trong planning và hai VLAN chỉ định tuyến qua firewall này.'] : []),
     '', ...links]);
+  if (serviceChecks.length) file('03-Implementation.md', ['# Trình tự cấu hình chi nhánh', '',
+    '1. Hoàn tất 00-Precheck.md và lưu bản sao của từng thiết bị. Giữ các cổng kết nối người dùng cô lập trong khi cấu hình.',
+    '2. Áp dụng baseline đã yêu cầu và CLI interfaces trên đúng hostname. Xác minh tagging cả hai đầu và hai connected route trên firewall.',
+    '3. Nạp tệp services.cli (tên có tiền tố hostname) trong thư mục service của firewall. Đối chiếu thứ tự policy, sau đó mới đưa các cổng người dùng vào hoạt động.',
+    '4. Kiểm tra dịch vụ được phép và một dịch vụ ngoài yêu cầu từ VLAN nguồn. Tra session/log theo policy ID. Những luồng IPv4 chuyển tiếp còn lại từ VLAN nguồn dựa vào implicit deny của bảng policy mới.',
+    '', ...serviceChecks]);
   file('05-Verification.md', ['# Kiểm chứng sau thay đổi', '', 'Đối chiếu từng cặp cổng và VLAN với trạng thái đọc thực tế của thiết bị.',
     'Kiểm tra trạng thái chuyển tiếp ở hai đầu, allowed/native VLAN, bảng MAC và kết nối từ hai đầu từng đường đã nêu. Một số adapter chuẩn bị cổng ở trạng thái shutdown, cần kiểm tra trạng thái vận hành trước khi kiểm thử lưu lượng.',
-    '', ...links, ...addresses, ...routes]);
+    '', ...links, ...addresses, ...routes, ...serviceChecks]);
   file('06-Rollback.md', ['# Khôi phục theo backup', '',
     'Ghi nhận kết quả precheck và lưu backup có thể khôi phục của từng hostname ngay trước khi thay đổi.',
+    ...(serviceChecks.length ? ['Cô lập các cổng vừa kích hoạt. Rà lại phụ thuộc và hoàn tác policy/object theo devices/HOST/service/06-Rollback.md trước khi khôi phục interfaces và baseline.'] : []),
     'Khi mất đường quản trị, sai VLAN hoặc xuất hiện loop, dừng các bước tiếp theo và cô lập link mới theo sơ đồ cáp. Dùng console/OOB và quy trình restore của đúng nền tảng để khôi phục từng node đã thay đổi, theo thứ tự ngược với nhật ký thực hiện.',
     'Đối chiếu running-config, trạng thái cổng và kết nối với bản ghi precheck trước khi đưa link trở lại. Gói greenfield này không chứa ảnh backup thực tế hoặc CLI đảo tự động.']);
   file('07-Validation-Report.md', ['# Kết quả kiểm tra thiết kế', '',
@@ -250,10 +293,11 @@ function compile(intent: NetworkIntent, review: NetworkFactoryReview | undefined
     'Đối chiếu trạng thái hiện trường, vai trò Primary, LAG, STP hội tụ và kết quả chuyển tiếp thực tế theo bằng chứng của từng nền tảng.',
     ...intent.ha.map(pair => `- Cụm FGCP A/P ${pair.a}/${pair.b}, group ${pair.groupName}, heartbeat ${pair.heartbeat1}/${pair.heartbeat2}. Hai nhánh data khớp cổng và VLAN.`), ...haPending,
     '', ...[...nodes.values()].map(t => `- ${t.node.hostname} · ${t.device.model} · ${t.device.os} ${t.device.version}${t.device.build ? ' build ' + t.device.build : ''}.`),
-    '', ...links, ...addresses, ...routes, ...warnings]);
+    '', ...links, ...addresses, ...routes, ...serviceChecks, ...warnings]);
   file('intent.json', [JSON.stringify(intent, null, 2)]);
   file('manifest.json', [JSON.stringify({ kind: 'network-topology-delivery', version: 1,
     stage: haPending.length ? 'ha-preparation' : 'complete', project: intent.project, baselineSources, clusters: intent.ha, pending: haPending,
+    ...(intent.services && { services: intent.services }),
     devices: [...nodes.values()].map(({ node, device, ports, vlanIds }) => ({ hostname: node.hostname, model: device.model,
       firmware: device.version, build: device.build, revision: device.hardwareRevision, baseline: node.baseline,
       linkIds: intent.links.filter(l => l.a.host === node.hostname || l.b.host === node.hostname).map(l => l.id),
@@ -261,7 +305,7 @@ function compile(intent: NetworkIntent, review: NetworkFactoryReview | undefined
       files: files.filter(f => f.name.startsWith('devices/' + node.hostname + '/')).map(f => f.name), sources: device.sources })) }, null, 2)]);
   if (haPending.length) return { ready: false, stage: 'ha-preparation', stageFiles: files, files: [], factoryReviewHosts: haReviews,
     summary: ['Gói chuẩn bị HA đã có precheck và cấu hình các node đủ điều kiện. CLI dùng chung của cụm đang chờ bằng chứng.', ...haPending].join('\n') };
-  return { ready: true, summary: `Đã biên dịch và kiểm tra ${nodes.size} thiết bị, ${intent.links.length} link, ${intent.vlans.length} VLAN và ${routes.length} đường truyền yêu cầu. Gói review có CLI theo hostname, precheck, verification và phương án khôi phục từ backup.`, files, factoryReviewHosts: [] };
+  return { ready: true, summary: `Đã biên dịch và kiểm tra ${nodes.size} thiết bị, ${intent.links.length} link, ${intent.vlans.length} VLAN và ${routes.length} đường truyền yêu cầu. ${serviceChecks.length ? 'Gói có ' + serviceChecks.length + ' policy liên VLAN, điều kiện đường về và thứ tự áp dụng. ' : ''}Gói review có CLI theo hostname, precheck, verification và phương án khôi phục từ backup.`, files, factoryReviewHosts: [] };
 }
 
 export function runAssistantNetwork(input: string, review?: NetworkFactoryReview, captures: readonly NetworkHaCapture[] = [], baselines?: readonly ChangeBaseline[]): NetworkResult {
@@ -269,12 +313,11 @@ export function runAssistantNetwork(input: string, review?: NetworkFactoryReview
   catch (error) { return { ready: false, files: [], factoryReviewHosts: [], summary: error instanceof Error ? error.message : 'Thiết kế topology chưa hợp lệ.' }; }
 }
 
-export function updateAssistantNetwork(previous: string, instruction: string, baselines?: readonly ChangeBaseline[]): string {
-  const intent = readNetworkIntent(previous);
+function addNetworkVlan(intent: NetworkIntent, instruction: string) {
   // Read literal names/IDs from the original text, using the accent-folded copy only to match instructions.
   const source = instruction.trim().normalize('NFC').replace(/(?:,\s*|\s+)(?:giữ nguyên (?:toàn bộ )?(?:cấu hình|phần) còn lại(?: và cập nhật rollback)?|cập nhật rollback)[.!?]?$/iu, '').replace(/[.!?]$/, '');
   const folded = source.normalize('NFD').replace(/[\u0300-\u036f]/g, '').replace(/đ/gi, 'd');
-  const target = /^(?:them|bo sung|add)\s+vlan\s+(\d+)\s+(?:(?:ten|named)\s+)?([a-z0-9_.-]+)\s+(.+)$/id.exec(folded);
+  const target = /^(?:them|tao|bo sung|add)\s+vlan\s+(\d+)\s+(?:(?:ten|named)\s+)?([a-z0-9_.-]+)\s+(.+)$/id.exec(folded);
   if (!target || folded.length !== source.length) fail('Nêu ID, tên VLAN và hai đầu đường truyền hoặc mã link.');
   const literal = (span: [number, number]) => {
     if (source.slice(...span) !== folded.slice(...span)) fail('Tên VLAN, hostname và mã link cần dùng nguyên ký tự ASCII.');
@@ -324,9 +367,60 @@ export function updateAssistantNetwork(previous: string, instruction: string, ba
     if (!link || link.mode !== 'trunk') fail(`${key} phải là trunk đã có trong port mapping.`);
     if (!link.vlans.includes(id)) link.vlans.push(id);
   }
+  return id;
+}
+
+function assignAccess(intent: NetworkIntent, host: string, ports: string, vlan: number) {
+  const node = intent.nodes.find(n => n.hostname.toLowerCase() === host.toLowerCase());
+  if (!node) fail('Switch ' + host + ' chưa có trong topology.');
+  const entries = intent.accessPorts ??= [];
+  if (!entries.some(a => a.host === node.hostname && a.ports === ports && a.vlan === vlan))
+    entries.push({ host: node.hostname, ports, vlan });
+}
+
+export function updateAssistantNetwork(previous: string, instruction: string, baselines?: readonly ChangeBaseline[]): string {
+  const intent = readNetworkIntent(previous);
+  const text = instruction.trim().normalize('NFC').replace(/[.!?]$/u, '');
+  const access = /^(?:gán|đặt)\s+cổng\s+(?:access\s+)?(\S+)\s+(?:trên|tại)\s+([\w-]+)\s+(?:vào|thuộc)\s+VLAN\s+(\d+)$/iu.exec(text);
+  const replace = /^(?:đổi|thay|cập nhật)\s+(?:policy|dịch vụ)\s+(?:của\s+)?VLAN\s+(\d+)\s+thành\s+(?:chỉ\s+cho\s+phép\s+)?(HTTPS|HTTP|SSH|DNS|PING)\s+(?:tới|đến)\s+(?:(?:máy chủ|server)\s+)?([\d.]+)$/iu.exec(text);
+  const flow = /^(?:(.+?)[,;]\s*(?:với\s+)?gateway\s+([\d./]+)\s+(?:trên|tại)\s+([\w-]+)\s*[,;]\s*)?chỉ\s+cho\s+phép\s+(HTTPS|HTTP|SSH|DNS|PING)(?:\s+từ\s+VLAN\s+(\d+))?\s+(?:tới|đến)\s+(?:(?:máy chủ|server)\s+)?([\d.]+)$/iu.exec(text);
+  if (replace) {
+    const existing = intent.services?.filter(s => s.sourceVlan === Number(replace[1])) ?? [];
+    if (existing.length !== 1) fail('Cần đúng một policy đã khai báo cho VLAN ' + replace[1] + ' trong thiết kế hiện tại.');
+    existing[0].service = replace[2].toUpperCase() as typeof existing[number]['service'];
+    existing[0].destination = replace[3];
+  } else if (access) {
+    assignAccess(intent, access[2], access[1], Number(access[3]));
+  } else if (!flow) {
+    if (/chỉ\s+cho\s+phép/iu.test(text)) fail('Cần dịch vụ, VLAN nguồn và IPv4 máy chủ. Ví dụ “Chỉ cho phép HTTPS từ VLAN 230 tới máy chủ 198.51.100.25”. Với VLAN mới, ghi cả đường trunk và gateway IP/CIDR trên firewall.');
+    addNetworkVlan(intent, text);
+  } else {
+    const [, addition, gateway, specifiedHost, service, vlan, destination] = flow;
+    const accessClause = addition && /^(.+)[,;]\s*cổng\s+access\s+(\S+)\s+(?:trên|tại)\s+([\w-]+)$/iu.exec(addition);
+    const id = addition ? addNetworkVlan(intent, accessClause ? accessClause[1] : addition) : Number(vlan);
+    if (!id || (vlan && Number(vlan) !== id)) fail('Cần xác định một VLAN nguồn nhất quán cho yêu cầu dịch vụ.');
+    if (accessClause) assignAccess(intent, accessClause[3], accessClause[2], id);
+    const nodes = identifyNodes(intent);
+    const firewalls = [...nodes.values()].filter(n => n.device.fortios && (specifiedHost
+      ? n.node.hostname.toLowerCase() === specifiedHost.toLowerCase()
+      : intent.addresses.some(a => a.host === n.node.hostname && a.vlan === id)));
+    if (firewalls.length !== 1) fail('Cần gateway FortiGate duy nhất cho VLAN ' + id + '. Đối chiếu hostname, VLAN và IP gateway trong planning.');
+    const firewall = firewalls[0].node.hostname;
+    if (gateway) {
+      const old = intent.addresses.find(a => a.host === firewall && a.vlan === id);
+      if (old && old.cidr !== gateway) fail('Gateway đã khai báo là ' + old.cidr + ' trên ' + firewall + '. Yêu cầu dịch vụ mâu thuẫn với IP planning.');
+      if (!old) intent.addresses.push({host: firewall, vlan: id, cidr: gateway});
+    }
+    const services = intent.services ??= [];
+    if (!services.some(s => s.sourceVlan === id && s.firewall === firewall && s.destination === destination && s.service === service.toUpperCase())) {
+      // Re-parse JSON below through the same schema and per-platform validations as uploads.
+      services.push({ firewall, sourceVlan: id, destination, service: service.toUpperCase() as typeof services[number]['service'] });
+    }
+  }
   // Validate the proposed design before returning a replacement. Pending human reviews may be collected again.
-  const next = JSON.stringify(intent, null, 2);
-  const checked = runAssistantNetwork(next, undefined, [], baselines);
+  const canonical = readNetworkIntent(JSON.stringify(intent));
+  const next = JSON.stringify(canonical, null, 2);
+  const checked = compile(canonical, undefined, [], baselines);
   if (!checked.ready && !checked.stage && !checked.factoryReviewHosts.length) fail(checked.summary);
   return next;
 }

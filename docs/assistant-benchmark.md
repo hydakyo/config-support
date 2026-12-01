@@ -14,7 +14,8 @@ Chạy `node scripts/benchmark-assistant.mjs` từ thư mục gốc bằng Node 
 | Quy trình cục bộ | 20/20 | Kiểm tra đầu ra cụ thể của từng yêu cầu, gồm CLI, bản thiết kế chờ review hoặc báo cáo |
 | Tình huống cần chặn | 13/13 | Thiếu hoặc sai hiện trạng, SKU mơ hồ, yêu cầu ghép có phần chưa hỗ trợ, đường truyền sai hoặc giá trị nhạy cảm |
 | Phản hồi planner giả lập | 3/3 | Chuẩn hóa cách ghi cổng và netmask có căn cứ, chặn cổng hoặc IP do planner tự thêm |
-| Các yêu cầu mở rộng viết tự do | 0/4 | OSPF trên Catalyst và BGP trên FortiGate trả bản review khi thiếu phạm vi hoặc dữ liệu. Yêu cầu thêm một SD-WAN member bằng văn xuôi và VXLAN VNI trên Nexus chưa tạo được CLI |
+| Hoàn tất sau khi bổ sung đúng dữ kiện còn thiếu | 3/3 | OSPF, eBGP và một SD-WAN member được biên dịch sau lượt trả lời xác định phạm vi hoặc địa chỉ cục bộ |
+| Các yêu cầu mở rộng viết tự do ở lượt đầu | 0/4 | OSPF trên Catalyst và BGP trên FortiGate trả bản review khi thiếu phạm vi hoặc dữ liệu. Yêu cầu một SD-WAN member cần xác nhận greenfield và IP/CIDR cục bộ. Câu VXLAN VNI trên Nexus chưa có bộ sinh trong luồng chat này |
 
 Trong 20 ca quy trình cục bộ, ca access/trunk và LACP đối chiếu preview, ca VPN IKEv2 đối chiếu template, ca compliance đối chiếu báo cáo và ca idempotence xác nhận bộ sinh bỏ qua thay đổi khi giá trị đã khớp. Các ca còn lại kiểm tra baseline, route/firewall policy/SNAT, OSPFv2 trên SVI và phiên eBGP kết nối trực tiếp, SD-WAN có khai báo ưu tiên đầy đủ, rollback từ As-is, baseline dự án lưu theo phiên bản, di trú timeout console có ánh xạ dòng nguồn và đích, giao việc một câu có baseline lưu sẵn và hai đầu của trunk khác hãng. Dữ liệu mẫu số nhỏ và dùng cách diễn đạt đã biết. Kết quả riêng cho bốn câu mở rộng giúp theo dõi khoảng cách với giao việc bằng tiếng Việt tự do.
 
@@ -31,3 +32,5 @@ Tệp runner cố định danh sách kịch bản trước khi thực thi, tách
 Độ ổn định của nhà cung cấp AI với câu hỏi độc lập, độ tương thích trên firmware và tác động khi nạp trên thiết bị thực cần được đo trong môi trường tương ứng. Các mục tiêu 95% yêu cầu thực tế và 100% truy vết toàn bộ CLI vẫn cần tập nghiệm thu độc lập với thiết kế của runner.
 
 [Đánh giá trên commit 98530d2](assistant-assessment-98530d2.md) bổ sung 19 ca kiểm tra từ hội thoại đến ZIP và từ snapshot đến delta/rollback, kèm đầu vào, kết quả và lệnh chạy lại.
+
+Bộ nghiệm thu hoạt động hiện tại có 22 ca. Nó chạy lại toàn bộ 19 ca của lần đánh giá, cộng thêm ba ca từ trình duyệt đến ZIP gồm tạo dịch vụ chi nhánh, bổ sung dữ kiện SD-WAN và sửa cổng ra policy sau xung đột route. Chạy `npm run build` rồi `npm run test:assessment` với Chromium cục bộ. Các test đều sử dụng assertion bắt buộc.

@@ -1,7 +1,7 @@
 import { planningTableText } from './assistantPlanningTable.ts';
 import { strFromU8, unzipSync } from 'fflate';
 
-export interface AssistantAttachment { name: string; text: string }
+export interface AssistantAttachment { name: string; text: string; sha256?: string }
 const maxFile = 2 * 1024 * 1024;
 const maxText = 512 * 1024;
 
@@ -90,5 +90,11 @@ export async function readAssistantAttachment(file: File): Promise<AssistantAtta
   const value = ['docx', 'xlsx'].includes(extension) ? officeText(bytes, extension) : new TextDecoder('utf-8', { fatal: true }).decode(bytes);
   if (!value.trim() || value.length > maxText || /[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/.test(value))
     throw new Error('Nội dung trống, chứa ký tự điều khiển hoặc vượt 512 Ki ký tự.');
-  return { name: file.name, text: ['tsv', 'docx', 'txt', 'md'].includes(extension) && value.includes('\t') ? planningTableText(value.split(/\r?\n/)).trim() : value.trim() };
+  const digest = globalThis.crypto?.subtle && await globalThis.crypto.subtle.digest('SHA-256', bytes);
+  const sha256 = digest ? Array.from(new Uint8Array(digest), byte => byte.toString(16).padStart(2, '0')).join('') : undefined;
+  const table = ['tsv', 'docx', 'txt', 'md'].includes(extension) && value.includes('\t')
+    ? planningTableText(value.split(/\r?\n/)) : undefined;
+  // Keep the original indentation and line positions when this is a console capture.
+  const text = table && /^Topology(?:\n|$)/i.test(table) ? table.trim() : value;
+  return { name: file.name, sha256, text };
 }

@@ -33,7 +33,7 @@ export function assistantCapabilities(entry: DeviceCatalogEntry) {
     interfaces: entry.fortios ? ['Cổng Layer 3', ...(!entry.cloudProvider ? ['VLAN', 'LACP'] : [])] :
       fields.filter(field => field.section === 'interfaces').map(field => field.label),
     workOrders: [
-      ...(entry.fortios && !entry.cloudProvider && !entry.hypervisor && entry.version==='7.6.7' ? ['Static route IPv4, address, firewall policy/SNAT, SD-WAN manual, bản review IKEv2'] : []),
+      ...(entry.fortios && !entry.cloudProvider && !entry.hypervisor && entry.version==='7.6.7' ? ['Chi nhánh greenfield: cổng access, trunk và policy liên VLAN theo planning', 'Static route IPv4, address, firewall policy/SNAT, SD-WAN manual, bản review IKEv2'] : []),
       ...(entry.model==='C9300-24T' && entry.version==='17.15.6' ? ['OSPFv2 cho một SVI'] : []),
       ...(entry.model==='FG-201G' && entry.version==='7.6.7' ? ['eBGP IPv4 với một neighbor trực tiếp'] : []),
     ],

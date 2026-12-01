@@ -1,5 +1,6 @@
 import type { AssistantPlan, AssistantWorkspacePatch } from './assistantContract.ts';
 import type { WorkspaceDraft } from './draft.ts';
+import { normalizeRequest } from './assistantIntent.ts';
 import { evaluateWorkspace } from './evaluateWorkspace.ts';
 import { readInterfaceEntries, readAssistantSwitchRows } from './interfaceEntryDraft.ts';
 import type { DeviceInput } from './model.ts';
@@ -202,10 +203,10 @@ export function checkAssistantNetworkIntent(plan: AssistantPlan, turns: readonly
 
 // Verify semantic objects from the compiled candidate. A port ID, group ID or IP
 // octet cannot satisfy a missing VLAN with the same number.
-export function checkCompiledVlanCoverage(turns: readonly string[], workspace: WorkspaceDraft): string | undefined {
+export function checkCompiledVlanCoverage(turns: readonly string[], workspace: WorkspaceDraft, evaluated?: ReturnType<typeof evaluateWorkspace>): string | undefined {
   const wanted = new Set(turns.flatMap(text => [...text.matchAll(/\bVLAN\s*(\d{1,4})(?![.\d])/gi)].map(hit => hit[1])));
   if (!wanted.size) return;
-  const { resolved, result } = evaluateWorkspace(workspace);
+  const { resolved, result } = evaluated ?? evaluateWorkspace(workspace);
   const present = new Set([...resolved.vlans.map(row => row.vlanId), ...(result.switching?.vlans ?? []).map(row => row.id)]);
   const edits = readInterfaceEntries(workspace.values);
   for (const row of edits['switch-rows'] ?? []) if (row.type === 'vlan') present.add(row.id);
@@ -217,4 +218,40 @@ export function checkCompiledVlanCoverage(turns: readonly string[], workspace: W
   const text = [...result.previewBlocks.map(block => block.cli), ...result.files.filter(file => file.name.endsWith('.cli')).map(file => file.text)].join('\n');
   for (const hit of text.matchAll(/^\s*(?:vlan\s+|set vlanid\s+|encapsulation dot1[qQ]\s+|set vlans \S+ vlan-id\s+)(\d+)\s*(?:$|\n)/gim)) present.add(hit[1]);
   for (const id of wanted) if (!present.has(id)) return 'Kế hoạch chưa ánh xạ VLAN ' + id + ' vào cấu hình đã biên dịch. Bạn cho biết tên và cổng hoặc đối tượng cần gán.';
+}
+
+// Match only an explicit FortiGate interface/address assignment. A parent
+// named inside a VLAN clause is not itself being assigned the VLAN's address.
+const rowAddress = String.raw`(\d+(?:\.\d+){3}/\d{1,2})(?![\w/]|\.\d)`;
+const addressLabel = String.raw`\s*[,=:]?\s*(?:(?:co|voi|with)\s+)?(?:(?:dia chi(?: ip)?|ip(?:v4)?|gateway|address)\s*)?(?:(?:la|thanh|to|is)\s+|[:=]\s*)?`;
+const vlanAddress = new RegExp(String.raw`\bvlan\s*(\d{1,4})\b(?:\s+(?:ten\s+|name\s+)?[\w-]+)?(?:\s+(?:tren|on|parent)\s+(?:cong\s+)?[\w./-]+)?${addressLabel}${rowAddress}`, 'gi');
+const physicalAddress = new RegExp(String.raw`\b((?:port|wan|lan|internal)\d+)\b${addressLabel}${rowAddress}`, 'gi');
+
+export function checkFortiRowAssignments(turns: readonly string[], project: WorkspaceDraft['project']) {
+  const expected = new Map<string, string>();
+  const ambiguous = new Set<string>();
+  for (const turn of turns) {
+    const seen = new Set<string>();
+    const record = (key: string, cidr: string) => {
+      if (!seen.has(key)) ambiguous.delete(key);
+      else if (expected.get(key) !== cidr) ambiguous.add(key);
+      expected.set(key, cidr);
+      seen.add(key);
+    };
+    for (const clause of normalizeRequest(turn).split(/[;!?\n]|\.\s+|(?=\bvlan\s*\d)/)) {
+      // Remove the matched VLAN phrase before looking for a separate physical assignment.
+      const rest = clause.replace(vlanAddress, (_match, id: string, cidr: string) => {
+        record('VLAN ' + id, cidr);
+        return '';
+      });
+      for (const match of rest.matchAll(physicalAddress)) record(match[1], match[2]);
+    }
+  }
+  for (const [key, cidr] of expected) {
+    if (ambiguous.has(key)) return 'Cần xác nhận một IPv4/CIDR cho ' + key + ' vì yêu cầu nêu nhiều địa chỉ.';
+    const actual = key.startsWith('VLAN ')
+      ? project.vlans.find(row => row.vlanId === key.slice(5))?.cidr
+      : project.physical.find(row => row.port.toLowerCase() === key)?.cidr;
+    if (actual !== cidr) return 'Thiết kế chưa khớp IPv4/CIDR ' + cidr + ' được yêu cầu cho ' + key + '. Cần đối chiếu địa chỉ của đúng interface.';
+  }
 }

@@ -2,7 +2,7 @@
 import assert from 'node:assert/strict';
 import { devices } from '../src/catalog.ts';
 import { runAssistantDesignTurn } from '../src/assistantEngineer.ts';
-import { runLocalWorkOrder } from '../src/assistantWorkOrder.ts';
+import { runLocalConversationTurn, runLocalWorkOrder } from '../src/assistantWorkOrder.ts';
 import { resolveAssistantDevice } from '../src/assistantIntent.ts';
 import { buildAssistantContext } from '../src/assistantPatch.ts';
 import { evaluateWorkspace } from '../src/evaluateWorkspace.ts';
@@ -221,6 +221,23 @@ const roadmap = [
 ];
 let roadmapCompleted=0;
 const roadmapResults = [];
+const followups = {
+  'OSPF adjacency': ['Xác nhận đây là thiết bị mới.', /router ospf 2[\s\S]*router-id 198\.51\.100\.1/],
+  'BGP IPv4 peer': ['Thiết bị mới, trên port9 192.0.2.1/24 VRF 0', /edit "192\.0\.2\.2"\s+set remote-as 64513\s+set interface "port9"/],
+  'Free-form single SD-WAN member': ['Xác nhận thiết bị mới, IP local 192.0.2.2/30.', /edit 1\s+set interface "port19"\s+set zone "WAN"\s+set gateway 192\.0\.2\.1/],
+};
+// Measure the completed conversation separately so the original first-turn denominator stays comparable.
+for (const [name, text] of roadmap) {
+  const followup = followups[name];
+  if (!followup) continue;
+  await scenario('clarifiedRoadmapJobs', name, async () => {
+    const first = runLocalConversationTurn(text, [], workspace, false);
+    assert.ok(first?.routingReview);
+    assert.ok(!cli(first.files));
+    const next = runLocalConversationTurn(followup[0], [], workspace, false, first);
+    assert.match(cli(next.files), followup[1]);
+  });
+}
 for(const [name,text,expected] of roadmap) {
   let completed = false, review = false;
   try {

@@ -92,14 +92,7 @@ test('B05 | unsupported split-VTY change also withholds the otherwise valid cons
   assert.match(result.summary, /đối chiếu từng dải line/);
 });
 
-// The exploratory run treats these known product gaps as failures. The ordinary
-// regression run executes the same assertions and reports the gaps as TODO.
-function knownGap(reason: string) {
-  return { todo: process.env.ASSISTANT_ASSESSMENT_STRICT === '1' ? false : reason };
-}
-
-test('B06 | a clarification can be followed by a correction while retaining the previously accepted target',
-  knownGap('98530d2 drops brownfield continuation and previousTarget after an unrecognised target clause'), () => {
+test('B06 | a clarification can be followed by a correction while retaining the previously accepted target', () => {
     const first = submit('Brownfield ' + fgIdentity + '\nTimeout 11 phút', before, 'running-config.cfg', undefined, true);
     assert.match(file(first, '-delta.cli'), /set admintimeout 11/);
     const question = submit('Đánh dấu thay đổi để tôi xem trước', before, 'running-config.cfg', first, true);
@@ -110,15 +103,13 @@ test('B06 | a clarification can be followed by a correction while retaining the 
     assert.match(delta, /set admintimeout 11/);
   });
 
-test('B07 | contradictory Cisco SKU evidence requests identity verification before standalone export',
-  knownGap('98530d2 treats a different slot-1 provisioned SKU as an unrelated unknown line'), () => {
+test('B07 | contradictory Cisco SKU evidence requests identity verification before standalone export', () => {
     const capture = switchSource.replace('hostname QA-SW-27', 'hostname QA-SW-27\nswitch 1 provision c9200-48p');
     const result = submit('Brownfield ' + switchIdentity + '\nTimeout console 12 phút', capture);
     assert.deepEqual(cli(result).map(item => item.name), []);
   });
 
-test('B08 | a request explicitly based on running state with only startup configuration cannot supply executable rollback',
-  knownGap('98530d2 accepts a startup-config attachment as current state despite an explicit request for running-config'), () => {
+test('B08 | a request explicitly based on running state with only startup configuration cannot supply executable rollback', () => {
     const result = submit('Đổi timeout 14 phút cho FortiGate 201G chạy FortiOS 7.6.7 theo running-config đính kèm', before, 'startup-config.cfg');
     assert.deepEqual(cli(result).map(item => item.name), []);
   });

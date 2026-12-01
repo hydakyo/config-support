@@ -1,6 +1,6 @@
 # Network Config Assistant
 
-Assistant có thể nhận running-config, baseline đã duyệt, bảng Excel và LLD Word để tạo delta/rollback hoặc gói cấu hình nhiều thiết bị qua chat. Xem [các luồng làm việc và ví dụ dùng ngay](docs/assistant-workflows.md).
+Assistant nhận running-config, baseline dự án, bảng Excel và LLD Word qua chat. Bạn có thể giao một yêu cầu để tạo VLAN, cổng access, gateway và policy liên VLAN trên switch và FortiGate của chi nhánh mới. Với thiết bị đang chạy, Assistant sinh delta/rollback và đối chiếu kết quả với bản chụp sau thay đổi. Xem [các luồng làm việc và ví dụ dùng ngay](docs/assistant-workflows.md).
 
 Mở ứng dụng và nhập thiết bị, baseline và thay đổi cần làm vào chat. Assistant tra SKU, OS và build trong catalog. Khi một model có nhiều firmware hoặc revision phù hợp, bạn trả lời ngay trong cuộc trò chuyện. Sau khi đủ dữ liệu, bộ sinh cấu hình của model tạo CLI, lệnh kiểm tra và các tệp review đủ điều kiện xuất.
 

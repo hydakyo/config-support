@@ -7,12 +7,17 @@ const headers: Record<string, string[]> = {
   portA: ['port a', 'cổng a', 'interface a'], portB: ['port b', 'cổng b', 'interface b'],
   mode: ['mode', 'chế độ'], allowed: ['vlans', 'allowed vlans', 'allowed vlan', 'vlan list', 'vlan cho phép'], native: ['native vlan', 'vlan native'],
   cidr: ['cidr', 'ip/cidr', 'ip/prefix', 'ip address/cidr'], from: ['from', 'nguồn', 'source'], to: ['to', 'đích', 'destination'],
+  accessPorts: ['access ports', 'access port', 'cổng access'],
+  firewall: ['firewall', 'firewall hostname'], sourceVlan: ['source vlan', 'vlan nguồn'],
+  onlyService: ['only service', 'dịch vụ duy nhất'], server: ['server ipv4', 'ipv4 máy chủ'],
 };
 const keys = new Map(Object.entries(headers).flatMap(([key, aliases]) => aliases.map(a => [normalizeRequest(a), key] as const)));
 const layouts = [
   { record: 'Node', columns: ['host', 'model', 'firmware', 'build', 'revision'], required: 3 },
   { record: 'Link', columns: ['id', 'hostA', 'portA', 'hostB', 'portB', 'mode', 'allowed', 'native'], required: 7 },
   { record: 'IP', columns: ['host', 'vlan', 'cidr'], required: 3 }, { record: 'Path', columns: ['from', 'to', 'vlan'], required: 3 },
+  { record: 'Access', columns: ['host', 'accessPorts', 'vlan'], required: 3 },
+  { record: 'PermitOnly', columns: ['firewall', 'sourceVlan', 'onlyService', 'server'], required: 4 },
   { record: 'VLAN', columns: ['vlan', 'name'], required: 2 },
 ];
 /** Convert familiar planning tables by their column names; no topology inferred from workbook order or filenames. */

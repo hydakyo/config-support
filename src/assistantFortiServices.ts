@@ -1,4 +1,6 @@
 import { isUnicastIpv4, integerInRange, parseCidr, validHostname } from './validator.ts';
+import { normalizeRequest } from './assistantIntent.ts';
+import { forwardingSegments, verifyForwardingPath } from './assistantForwarding.ts';
 import type { DeviceCatalogEntry } from './model.ts';
 
 export const fortiServiceExample = [
@@ -16,6 +18,8 @@ const sources = [
   reference + 'cli-reference/200835411/config-router-static',
   reference + 'cli-reference/306021697/config-firewall-address',
   reference + 'administration-guide/656084/firewall-policy',
+  reference + 'administration-guide/139692',
+  reference + 'administration-guide/363127/local-in-policy',
 ];
 export function network(value: string) {
   const [address, prefix, extra] = value.split('/');
@@ -40,8 +44,25 @@ export function isFortiServiceIntent(text: string) {
   return /(?:^|\n)\s*(?:static route|route tĩnh|tuyến tĩnh|address\s+\S+\s+\d|policy\s+\d+)\b/iu.test(text);
 }
 
+// Amend a single outgoing interface only when the user names the policy and its
+// egress explicitly. The resulting order is always recompiled from the beginning.
+export function amendPolicyEgress(order: string, request: string) {
+  const text = request.trim().normalize('NFC');
+  const match = /^(?:(?:doi|sua|cap nhat)\s+)?(?:cong ra (?:cua )?policy (\d+)|policy (\d+) (?:di ra|ra|(?:dung )?cong ra))\s+(?:(?:thanh|sang|la)\s+)?([a-z0-9](?:[a-z0-9_.-]{0,13}[a-z0-9_-])?)[.!]?$/d.exec(normalizeRequest(text));
+  if (!match) return;
+  const id = match[1] ?? match[2], port = text.slice(...match.indices![3]);
+  if (port.toLowerCase() !== match[3]) throw new Error('Dùng đúng tên CLI của interface.');
+  const lines = order.split('\n');
+  const index = lines.findIndex(line => /^Policy\s+(\d+)\s+/i.exec(line.trim())?.[1] === id);
+  if (index < 0) throw new Error('Chưa có policy ' + id + ' trong yêu cầu hiện tại.');
+  const old = /^(\s*Policy\s+\d+\s+\S+\s+(?:từ|from)\s+\S+\s+\S+\s+(?:đến|to)\s+)\S+(\s+.+)$/iu.exec(lines[index]);
+  if (!old) throw new Error('Chưa xác minh được cổng ra hiện tại của policy ' + id + '.');
+  lines[index] = old[1] + port + old[2];
+  return lines.join('\n');
+}
+
 /** Standalone greenfield, IPv4 unicast, root VDOM. Parse every source line before emitting any file. */
-export function compileFortiServices(entry: DeviceCatalogEntry, hostname: string, input: string) {
+export function compileFortiServices(entry: DeviceCatalogEntry, hostname: string, input: string, topologyInterfaces?: ReadonlyMap<string, string>) {
   if (!validHostname(hostname) || !entry.fortios || entry.version !== '7.6.7' || entry.build !== '3704' || entry.cloudProvider || entry.hypervisor) throw new Error('Bộ sinh route và policy này hỗ trợ FortiGate vật lý standalone chạy FortiOS 7.6.7.');
   const links = new Map<string, { ip: NonNullable<ReturnType<typeof parseCidr>>, source: Evidence }>();
   const addresses = new Map<string, Address>(), policies: Policy[] = [], routes: Route[] = [];
@@ -50,10 +71,14 @@ export function compileFortiServices(entry: DeviceCatalogEntry, hostname: string
   for (const source of rows) {
     const { line, body } = source;
     let m;
-    if ((m = /^(?:Interface|Cổng)\s+(\S+)\s+(\S+)$/iu.exec(body))) {
-      const [, port, cidr] = m, ip = parseCidr(cidr);
+    if ((m = /^(?:Interface|Cổng)\s+(\S+)\s+(\S+)(?:\s+VRF\s+(\d+))?$/iu.exec(body))) {
+      const [, port, cidr, vrf] = m, ip = parseCidr(cidr);
+      if (vrf !== undefined && vrf !== '0') fail(line, 'Chỉ đối chiếu connected và static route trong VRF 0, VDOM root.');
       const catalogPort = entry.ports.find(p => p.name === port && p.physical && p.cliNameVerified !== false);
-      if (!ip || !catalogPort || !catalogPort.vlan || /(?:mgmt|^ha\d*$)/i.test(port) || links.has(port)) throw new Error('Dòng ' + line + ' · Kiểm tra cổng data vật lý, IP host/CIDR và cổng trùng.');
+      const validPort = topologyInterfaces
+        ? topologyInterfaces.get(port) === cidr && /^[a-z0-9][a-z0-9_.-]{0,14}$/i.test(port)
+        : catalogPort?.vlan && !/(?:mgmt|^ha\d*$)/i.test(port);
+      if (!ip || !validPort || links.has(port)) throw new Error('Dòng ' + line + ' · Kiểm tra cổng data, IP host/CIDR, topology và cổng trùng.');
       if ([...links.values()].some(l => l.ip.first <= ip.last && ip.first <= l.ip.last)) fail(line, 'Hai interface có subnet chồng lấn.');
       links.set(port, { ip, source });
     } else if ((m = /^Address\s+(\S+)\s+(\S+)$/i.exec(body))) {
@@ -73,14 +98,32 @@ export function compileFortiServices(entry: DeviceCatalogEntry, hostname: string
     } else fail(line, 'Yêu cầu chưa được ánh xạ. Dùng mẫu Route và policy, mỗi dòng một đối tượng. Toàn bộ gói đang chờ.');
   }
   if (!routes.length && !addresses.size && !policies.length) throw new Error('Chưa có route, address hoặc policy trong yêu cầu.');
+  if (topologyInterfaces && links.size !== topologyInterfaces.size) throw new Error('Cần toàn bộ interface có CIDR trong topology để đối chiếu đường đi.');
   for (const r of routes) {
     const ip = links.get(r.port)?.ip, gw = network(r.gateway + '/32')!.first;
     if (!ip || r.gateway === ip.address || gw < ip.first || gw > ip.last || (ip.last - ip.first > 1 && (gw === ip.first || gw === ip.last))) fail(r.source.line, 'Gateway phải là host khác trên subnet của interface đã khai báo.');
   }
+  const table = forwardingSegments([
+    ...[...links].map(([port, { ip }]) => ({ first: ip.first, last: ip.last, port, kind: 'connected' as const, label: 'connected ' + port })),
+    ...routes.map(r => ({ ...r.cidr, port: r.port, kind: 'static' as const, label: 'route ' + r.id })),
+  ]);
+  const localIps = new Set([...links.values()].map(link => link.ip.address));
+  const paths: string[] = [];
   for (const [i, p] of policies.entries()) {
     if (p.from === p.to || !links.has(p.from) || !links.has(p.to) || !addresses.has(p.src) || !addresses.has(p.dst)) fail(p.source.line, 'Policy thiếu interface hoặc address đã định nghĩa, hoặc dùng cùng cổng vào và ra.');
     const covers = (a: string, b: string) => addresses.get(a)!.cidr.first <= addresses.get(b)!.cidr.first && addresses.get(a)!.cidr.last >= addresses.get(b)!.cidr.last;
     if (policies.slice(0, i).some(prev => p.from === prev.from && p.to === prev.to && p.service === prev.service && covers(prev.src, p.src) && covers(prev.dst, p.dst))) fail(p.source.line, 'Policy bị che bởi policy trước đó trong cùng yêu cầu.');
+    const context = 'Dòng ' + p.source.line + ' · Policy ' + p.id;
+    for (const endpoint of [p.src, p.dst]) {
+      const range = addresses.get(endpoint)!.cidr;
+      if (range.first !== range.last) continue;
+      const host = range.cli.split(' ')[0];
+      if (localIps.has(host)) fail(p.source.line, 'Policy ' + p.id + ' · ' + endpoint + ' là IP của chính FortiGate. Cần đối chiếu local-in/local-out.');
+      const unusable = [...links.values()].some(({ ip }) => ip.last - ip.first > 1 && (range.first === ip.first || range.first === ip.last));
+      if (unusable) fail(p.source.line, 'Policy ' + p.id + ' · ' + host + ' là địa chỉ network/broadcast của subnet kết nối trực tiếp.');
+    }
+    paths.push(verifyForwardingPath(table, addresses.get(p.dst)!.cidr, p.to, context + ' · đích ' + p.dst));
+    paths.push(verifyForwardingPath(table, addresses.get(p.src)!.cidr, p.from, context + ' · đường về ' + p.src));
   }
   const sections = [
     section('firewall address', [...addresses].map(([name, addr]) => ['edit ' + quoted(name), '    set subnet ' + addr.cidr.cli, 'next'])),
@@ -96,11 +139,11 @@ export function compileFortiServices(entry: DeviceCatalogEntry, hostname: string
     title: 'Route và firewall policy · ' + hostname,
     summary: 'Đã kiểm tra ' + routes.length + ' static route, ' + addresses.size + ' address và ' + policies.length + ' policy. Các dòng Interface là điều kiện hiện trạng cần đối chiếu trước khi áp dụng.',
     files: [
-      { name: '00-Precheck.md', text: ['# ' + hostname + ' · FortiOS ' + entry.version + ' build ' + entry.build, 'Thiết bị mới, standalone, root VDOM, NAT/route và central NAT tắt. Sao lưu cấu hình. Dừng nếu tên, ID đã tồn tại, interface thuộc zone/SD-WAN, hoặc policy cũ che rule. So sánh trực tiếp từng IP/cổng với thiết kế.', ...[...links.values()].map(l => '- ' + l.source.body), 'Xác nhận chính sách chạy mọi thời điểm và ghi log toàn bộ traffic. Thay đổi route có thể chuyển hướng lưu lượng ngay.'].join('\n') },
+      { name: '00-Precheck.md', text: ['# ' + hostname + ' · FortiOS ' + entry.version + ' build ' + entry.build, 'Thiết bị mới, standalone, root VDOM, VRF 0, NAT/route và central NAT tắt. Các cổng hoạt động và bảng định tuyến thực khớp toàn bộ connected/static route đã khai báo. Dừng nếu có PBR, SD-WAN hay route khác tác động tới luồng. Sao lưu cấu hình. Dừng nếu tên, ID đã tồn tại, interface thuộc zone/SD-WAN, hoặc policy cũ che rule. So sánh trực tiếp từng IP/cổng với thiết kế.', ...[...links.values()].map(l => '- ' + l.source.body), 'Xác nhận chính sách chạy mọi thời điểm và ghi log toàn bộ traffic. Thay đổi route có thể chuyển hướng lưu lượng ngay.'].join('\n') },
       { name: hostname + '-services.cli', text: sections.join('\n') },
       { name: '05-Verification.md', text: ['Kiểm tra trạng thái trên đúng VDOM. Đối chiếu prefix/next-hop và thứ tự policy, kiểm tra log bằng traffic nghiệp vụ được duyệt.', 'show firewall address', 'show router static', 'get router info routing-table all', 'show firewall policy'].join('\n') },
       { name: '06-Rollback.md', text: 'Chỉ khi pre-check xác nhận các đối tượng mới hoàn toàn, chưa có tham chiếu phát sinh. Gỡ policy trước route và address, sau đó đối chiếu bảng định tuyến với backup.\n\n```\n' + rollback + '\n```' },
-      { name: '07-Validation.md', text: ['# Ánh xạ yêu cầu', ...rows.map(r => r.line + ' · ' + r.body), 'Đã kiểm tra catalog, ID, subnet, gateway, liên kết đối tượng và policy bị che trong gói. Trạng thái thiết bị thật cần xác minh theo pre-check.', ...sources].join('\n') },
+      { name: '07-Validation.md', text: ['# Ánh xạ yêu cầu', ...rows.map(r => r.line + ' · ' + r.body), ...paths, 'Đã kiểm tra catalog, ID, subnet, gateway, liên kết đối tượng, policy bị che và đường đi/về theo prefix cụ thể nhất trong mô hình. Trạng thái thiết bị thật cần xác minh theo pre-check.', ...sources].join('\n') },
     ],
   };
 }

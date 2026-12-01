@@ -88,6 +88,30 @@ Assistant đọc nguồn, kiểm tra adapter tương ứng, tạo delta cho đí
 
 ## Dữ liệu và mức kiểm chứng
 
+Sau khi nhận delta brownfield, lưu bản trích running-config sau triển khai vào `after.cfg`, đính kèm vào cùng hội thoại và nhắn **Kiểm tra sau thay đổi**. Sau khi hoàn tác, dùng `post-rollback.cfg` và nhắn **Kiểm tra sau rollback**. Có thể thêm hostname vào tên, ví dụ `FW-HQ.after.cfg`. Gói hậu kiểm trả báo cáo chỉ đọc, đối chiếu tất cả trường yêu cầu và baseline đã chấp nhận với giá trị trước hoặc sau theo đúng giai đoạn, kể cả các trường đã đúng ngay từ bản chụp đầu và không cần sinh lệnh. Báo cáo dẫn dòng trong bản trích, ghi tên tệp và SHA-256 của tệp gốc khi trình duyệt hỗ trợ Web Crypto. Các giá trị khớp trong tệp vẫn cần kiểm tra vận hành trên thiết bị.
+
+Khi đã sửa topology qua chat, **Kiểm tra cấu hình này** đọc lại thiết kế đang làm việc, kể cả khi tệp planning đầu tiên vẫn còn đính kèm. Để chủ động thay thiết kế bằng planning đính kèm, dùng **Nạp lại topology từ tệp đính kèm**. Nút gỡ bên cạnh từng tên tệp cho phép thay riêng nguồn đó.
+
 Tệp đính kèm được đọc trên trình duyệt. Lịch sử có thể lưu kết quả biên dịch và thiết kế topology đã được nhận diện. Khi tải lại trang có thể cần đính kèm lại dữ liệu console hoặc hiện trạng. **Kết thúc tác vụ cục bộ** giải phóng tệp khỏi tác vụ hiện tại. Với chat tự do trên bản hosted, thông tin gửi đến provider theo thông báo tại ô nhập. Benchmark và E2E của dự án kiểm tra luồng tạo tệp, không xác minh trạng thái hoặc hành vi của thiết bị thật.
 
 Hai mẫu routing có phạm vi riêng. Mẫu eBGP hỗ trợ FG-201G 7.6.7 với một IPv4 neighbor trực tiếp trong VRF 0. Mẫu OSPFv2 hỗ trợ C9300-24T 17.15.6 với một SVI. Khi câu đầu chưa xác định thiết bị mới, Assistant trả bản review. Có thể bổ sung ngay trong lượt sau, ví dụ **“Thiết bị mới, trên port9 192.0.2.1/24 VRF 0”** cho eBGP. Với topology dùng baseline dự án, thêm các dòng `Project BANK` và `Baseline FW-A BANK@1` vào bảng. Baseline dùng chung của FGCP được gắn với thành viên đại diện trong thiết kế và xuất theo Primary đã xác minh.
+
+## Đối chiếu yêu cầu với CLI của planner
+
+Với thiết bị FortiGate được xác định trong hội thoại trực tuyến, Assistant đối chiếu các giá trị người dùng nêu với bản nháp và với tệp CLI có thể tải xuống. Phạm vi gồm timeout và TLS quản trị, múi giờ, DNS chính/phụ và giao thức DNS, NTP chính/phụ, server/port/format của Syslog TLS, địa chỉ và serial FortiAnalyzer. Khi planner bỏ giá trị hoặc hoán đổi vai trò mà câu giao việc xác định rõ, Assistant dùng giá trị người dùng đã giao rồi đọc lại kết quả. Khi thiếu bằng chứng, nó nêu trường cần làm rõ. Bước đối chiếu CLI xác nhận nội dung gói, còn việc nhận log, đồng bộ NTP hoặc kết nối với collector cần bằng chứng vận hành riêng.
+
+## Giao việc theo dịch vụ cho một chi nhánh mới
+
+Mở **Mẫu chi nhánh, HA, WAN và baseline dự án → Chi nhánh · VLAN và policy** để xem ví dụ Catalyst nối với FortiGate. Khi đã có topology hoặc vừa đính kèm bảng planning, có thể thêm VLAN, cấu hình cổng người dùng, gateway và luồng dịch vụ trong một tin nhắn.
+
+> Thêm VLAN 230 tên CAMERA từ CORE-A đến FW-A, cổng access Gi1/0/10 trên CORE-A, gateway 10.23.0.1/24 trên FW-A, chỉ cho phép HTTPS tới máy chủ 198.51.100.25
+
+Ví dụ dùng topology CORE-A/FW-A ở phần trên, trong đó FW-A có IP 198.51.100.1/24 trên VLAN đích. Assistant tìm các trunk trên đường đi, kiểm tra cổng theo SKU, sinh VLAN và gateway, rồi xuất policy tới đúng host /32. Nếu VLAN đã có gateway trong planning, chỉ cần nhắn **“Chỉ cho phép HTTPS từ VLAN 230 tới máy chủ 198.51.100.25”**. Để sửa rõ ràng một policy đã chấp nhận, dùng **“Đổi policy VLAN 230 thành SSH tới máy chủ 198.51.100.26”**. Câu **“Gán cổng Gi1/0/12 trên CORE-A vào VLAN 230”** cập nhật riêng cổng access.
+
+Trong manifest có thể dùng `Access CORE-A Gi1/0/10 230` và `PermitOnly FW-A 230 HTTPS 198.51.100.25`. Với bảng planning có header, dùng các cột `Hostname / Access ports / VLAN ID` hoặc `Firewall / Source VLAN / Only service / Server IPv4`. Mỗi VLAN nguồn có một dịch vụ được phép đến một host IPv4 ở VLAN khác, hai subnet kết nối trực tiếp trên cùng FortiGate vật lý standalone FortiOS 7.6.7. Policy dùng ID bằng VLAN nguồn, không NAT. Những flow IPv4 chuyển tiếp còn lại từ VLAN nguồn dựa vào implicit deny trên bảng policy mới. Traffic Layer 2 cùng VLAN, IPv6 và local-in có phạm vi kiểm soát riêng.
+
+ZIP có cấu hình switch, interface firewall, baseline đã chỉ định và thư mục `devices/<hostname>/service/`. Assistant đọc lại các trường gateway, VLAN, địa chỉ nguồn/đích và policy trong CLI FortiOS trước khi xuất. Thực hiện theo `00-Precheck.md` và `03-Implementation.md`. Xác minh gateway hai chiều, bảng policy, object/ID trống và trạng thái cổng trước khi mở lưu lượng. Đối chiếu cả một kết nối được phép lẫn một kết nối cần chặn. Khi có sai khác, cô lập cổng người dùng, hoàn tác policy/object rồi khôi phục interfaces theo backup đúng hostname. [Fortinet, firewall policy cho FortiOS 7.6.7](https://docs.fortinet.com/document/fortigate/7.6.7/administration-guide/656084/firewall-policy)
+
+Với tác vụ route/policy độc lập, Assistant so cổng policy với route cụ thể nhất trên toàn dải địa chỉ ở cả hai chiều. Khi có mâu thuẫn, có thể sửa đúng một thuộc tính, ví dụ **“Đổi cổng ra của policy 77 thành port11”**. Với yêu cầu một SD-WAN member, Assistant có thể hỏi xác nhận đây là thiết bị mới và IP/CIDR cục bộ rồi sinh riêng zone/member sau khi đối chiếu gateway.
+
+Chạy `npm run build` rồi `npm run test:assessment` để nghiệm thu các yêu cầu qua chat và bản chụp brownfield. Khi Chromium nằm ngoài vị trí mặc định, cung cấp đường dẫn thực thi trong biến `BROWSER_PATH`.

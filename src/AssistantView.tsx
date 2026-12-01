@@ -2,8 +2,9 @@ import { useCallback, useEffect, useMemo, useRef, useState, type Dispatch, type 
 import { strToU8, zipSync, unzipSync } from 'fflate';
 import { parseAssistantBaselineInput } from './assistantBaselineInput';
 import { readAssistantAttachment, type AssistantAttachment } from './assistantAttachments';
-import { runLocalWorkOrder, continueLocalOrder, changeExample, type LocalWorkResult } from './assistantWorkOrder';
+import { runLocalWorkOrder, runLocalConversationTurn, changeExample, type LocalWorkResult } from './assistantWorkOrder';
 import { assistantNetworkExample, assistantNetworkHaExample } from './assistantNetwork';
+import { assistantBranchExample } from './assistantNetworkInput';
 import { fortiSdwanExample, fortiVpnExample } from './assistantFortiWan';
 import { routingExamples } from './assistantRoutingIntent';
 import { fortiServiceExample } from './assistantFortiServices';
@@ -263,11 +264,13 @@ export default function AssistantView({ fromEditor, workspace, setWorkspace, bat
       if (remaining.length + files.length > 8) throw Error('Một yêu cầu nhận tối đa tám tệp. Gỡ tệp cũ trước khi tiếp tục.');
       const loaded = await Promise.all(files.map(readAssistantAttachment));
       setAttachments([...remaining,...loaded]);
-      const onlyCapture=loaded.every(file=>/\.(prep|primary)\.(txt|log)$/i.test(file.name));
-      setProgress(p => ({...p,delivery: {title:'Tệp vừa thay đổi',summary:'Gửi yêu cầu để đối chiếu với tệp vừa chọn.',files:[],topology:onlyCapture?p.delivery?.topology:undefined,continuation:p.delivery?.continuation}}));
+      setProgress(p => ({ ...p, delivery: { ...p.delivery, title: 'Tệp vừa thay đổi', files: [],
+        summary: p.delivery?.topology
+          ? 'Đang giữ thiết kế đã sửa. Để thay bằng planning đính kèm, nhắn “Nạp lại topology từ tệp đính kèm”.'
+          : 'Gửi yêu cầu để đối chiếu với tệp vừa chọn.' } }));
     } catch (error) {
       setFileProblem(true);
-      setProgress(p=>({...p,delivery:{title:'Chờ tệp hợp lệ',summary:'Kiểm tra thông báo ở ô nhập.',files:[]}}));
+      setProgress(p=>({...p,delivery:{...p.delivery,title:'Chờ tệp hợp lệ',summary:'Kiểm tra thông báo ở ô nhập.',files:[]}}));
       setRequestError(error instanceof Error ? error.message : 'Không đọc được tệp.');
     } finally {setReadingFiles(false);}
   }
@@ -297,15 +300,7 @@ export default function AssistantView({ fromEditor, workspace, setWorkspace, bat
     event?.preventDefault();
     const raw = input.trim();
     if ((!raw && !attachments.length) || busy || fileProblem || !storageReady) return;
-    let work:LocalWorkResult|undefined;
-    const newScope = /^(?:Brownfield|Compliance|Đối chiếu|Greenfield|Thiết bị mới|Lưu baseline|Danh sách baseline|Topology|Migration|Di trú)\b/iu.test(raw);
-    const localText = delivery?.continuation && !newScope ? delivery.continuation+'\n'+raw : raw;
-    try {
-      work=runLocalWorkOrder(continueLocalOrder(localText,delivery),attachments,workspace,target==='device' && progress.deviceIdentified,delivery?.topology,undefined,!newScope?delivery?.previousTarget:undefined);
-    } catch(error) {
-      work={title:'Cần bổ sung dữ liệu', summary:error instanceof Error ? error.message : 'Chưa thể hoàn tất yêu cầu cục bộ.',
-        files:[],continuation:delivery?.continuation,topology:delivery?.topology,routingReview:delivery?.routingReview,serviceOrder:delivery?.serviceOrder,previousTarget:delivery?.previousTarget};
-    }
+    const work = runLocalConversationTurn(raw, attachments, workspace, target === 'device' && progress.deviceIdentified, delivery);
     if (work) {
       // Never put uploaded configuration, pasted manifests or unparsed user clauses in history.
       await finishLocal(work,attachments.length ? 'Xử lý '+attachments.length+' tệp trên máy.' : 'Xử lý yêu cầu cục bộ · '+work.title);
@@ -425,9 +420,9 @@ export default function AssistantView({ fromEditor, workspace, setWorkspace, bat
               <button type="button" onClick={()=>{setInput(changeExample);inputRef.current?.focus();}}>Đổi cấu hình đang chạy</button>
               <button type="button" onClick={()=>{setInput(assistantNetworkExample);inputRef.current?.focus();}}>Topology nhiều thiết bị</button>
               <button type="button" onClick={()=>{setInput(fortiServiceExample);inputRef.current?.focus();}}>Route và policy</button>
-              <details><summary>Mẫu HA, WAN và baseline dự án</summary>
+              <details><summary>Mẫu chi nhánh, HA, WAN và baseline dự án</summary>
                 {([
-                  ['Cụm HA và Cisco Core',assistantNetworkHaExample],
+                  ['Chi nhánh · VLAN và policy',assistantBranchExample], ['Cụm HA và Cisco Core',assistantNetworkHaExample],
                   ['OSPF trên SVI',routingExamples.ospf], ['eBGP IPv4',routingExamples.bgp],
                   ['SD-WAN',fortiSdwanExample], ['VPN IKEv2',fortiVpnExample],
                   ['Lưu baseline dự án','Lưu baseline BANK@1 [project]\nDự án BANK\nFG-201G FortiOS 7.6.7 hostname FW-HQ\nTimeout 10 phút\nKhóa idleMinutes'],
@@ -449,7 +444,11 @@ export default function AssistantView({ fromEditor, workspace, setWorkspace, bat
                 const files=Array.from(event.currentTarget.files??[]);event.currentTarget.value='';void attachFiles(files);
               }}/>
               <button type="button" disabled={busy || !storageReady} onClick={()=>attachmentPicker.current?.click()}>{readingFiles?'Đang đọc…':'Đính kèm tệp'}</button>
-              {attachments.map(file=><span key={file.name}>{file.name}</span>)}
+              {attachments.map(file => <button type="button" key={file.name} disabled={busy}
+                aria-label={'Gỡ tệp ' + file.name} title={'Gỡ ' + file.name} onClick={() => {
+                  setAttachments(items => items.filter(item => item.name !== file.name));
+                  setProgress(p => ({ ...p, delivery: { ...p.delivery, title: 'Tệp vừa thay đổi', summary: 'Gửi yêu cầu để đối chiếu lại nguồn.', files: [] } }));
+                }}>{file.name} ×</button>)}
               {(attachments.length>0 || fileProblem || delivery) && <button type="button" disabled={busy} onClick={resetLocalJob}>Kết thúc tác vụ cục bộ</button>}
             </div>
             {requestError && <p className="assistant-error" role="alert">{requestError}</p>}

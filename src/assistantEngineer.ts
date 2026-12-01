@@ -1,11 +1,13 @@
 import type { AssistantMessage, AssistantPlan, AssistantWorkspacePatch } from './assistantContract.ts';
 import { assistantCapabilities, capabilityQuestion, unsupportedAssistantFeatures } from './assistantCapabilities.ts';
 import { localCatalogBaselinePlan } from './assistantCatalogBaseline.ts';
+import { checkFortiBaselineProposal, describeFortiRequirements, readFortiRequirements, verifyFortiBaseline } from './assistantFortiRequirements.ts';
+import { evaluateWorkspace } from './evaluateWorkspace.ts';
 import { localFortiGatePlan } from './assistantLocal.ts';
 import { localSwitchIntent } from './assistantSwitchIntent.ts';
 import { checkPlanTarget, normalizeRequest, requestedScope, resolveAssistantDevice } from './assistantIntent.ts';
 import { readAssistantPlan, containsConfigurationText } from './assistantPlanValidation.ts';
-import { checkAssistantDesignFacts, checkAssistantNetworkIntent, checkCompiledVlanCoverage } from './assistantDesignFacts.ts';
+import { checkAssistantDesignFacts, checkAssistantNetworkIntent, checkCompiledVlanCoverage, checkFortiRowAssignments } from './assistantDesignFacts.ts';
 import { buildAssistantContext, applyAssistantWorkspacePatch, applyAssistantSwitchBatchPatch, assistantHasBlockingErrors } from './assistantPatch.ts';
 import { encodeAssistantTurn } from './assistantTurn.ts';
 import type { AssistantProgress } from './assistantStore.ts';
@@ -21,7 +23,7 @@ type DesignTurn = {
   localOnly: boolean; hold: string; offline: boolean;
 };
 export type AssistantToolStep = 'identify_device' | 'get_capabilities' | 'resolve_baseline' | 'plan_intent' |
-  'validate_design' | 'normalize_representation' | 'generate_configuration';
+  'validate_design' | 'normalize_representation' | 'generate_configuration' | 'verify_exported_baseline';
 export type AssistantTurnResult = {
   workspace: WorkspaceDraft; batch: SwitchBatchWorkspace; target: Target; progress: AssistantProgress;
   message: string; steps: AssistantToolStep[];
@@ -130,6 +132,34 @@ export async function runAssistantDesignTurn(input: DesignTurn, requestPlan: Req
   steps.push('validate_design');
   const mismatch = checkPlanTarget(plan, turns, current, target, template?.workspace.project.device);
   if (mismatch) return stop(mismatch);
+  const sameFortiTarget = current && resolved.entry?.fortios && current.vendor === resolved.entry.vendor &&
+    current.model === resolved.entry.model && current.version === resolved.entry.version && current.build === resolved.entry.build &&
+    current.hardwareRevision === resolved.entry.hardwareRevision && (!plan.workspacePatch.device?.hostname ||
+      plan.workspacePatch.device.hostname.toLowerCase() === current.hostname.toLowerCase());
+  const priorBaseline = sameFortiTarget ? workspace.project.baseline : undefined;
+  const fortiRequirements = resolved.entry?.fortios && !plan.switchBatchPatch
+    ? readFortiRequirements(turns, { ...workspace.project.device, ...plan.workspacePatch.device, version: resolved.entry.version }, priorBaseline)
+    : undefined;
+  if (fortiRequirements?.question) return stop(fortiRequirements.question);
+  const explicitBaseline = fortiRequirements?.values;
+  if (online && explicitBaseline) {
+    const ungrounded = checkFortiBaselineProposal(explicitBaseline, plan.workspacePatch.baseline,
+      priorBaseline, plan.workspacePatch.profile ?? workspace.project.profile);
+    if (ungrounded) return stop(ungrounded);
+    if (priorBaseline?.syslogReviewed === 'yes' &&
+        (['syslogServer', 'syslogPort', 'syslogFormat'] as const).some(key => explicitBaseline[key] !== undefined &&
+          explicitBaseline[key] !== workspace.project.baseline[key])) {
+      return stop('Cần xác nhận lại listener TLS, CA và bộ lọc log cho đích hoặc tham số Syslog mới.');
+    }
+  }
+  let baselineReconciled = false;
+  if (online && explicitBaseline && Object.keys(explicitBaseline).length && Object.keys(plan.workspacePatch).length) {
+    // Only explicit user assignments override model suggestions. Factory review,
+    // host identity and all other policy decisions stay with the normal validator.
+    baselineReconciled = Object.entries(explicitBaseline).some(([key, value]) => plan!.workspacePatch.baseline?.[key] !== value);
+    plan = { ...plan, workspacePatch: { ...plan.workspacePatch,
+      baseline: { ...plan.workspacePatch.baseline, ...explicitBaseline } } };
+  }
   const checkFacts = () => online ? checkAssistantDesignFacts(plan!, turns, workspace, batch, progress.deviceIdentified) ??
     checkAssistantNetworkIntent(plan!, turns, workspace, progress.deviceIdentified, batch) : undefined;
   if (plan.switchBatchPatch) {
@@ -157,13 +187,26 @@ export async function runAssistantDesignTurn(input: DesignTurn, requestPlan: Req
     }
     return { ...result, message: summary(plan) || 'Bạn muốn tạo phần cấu hình nào?', progress };
   }
-  let applied = applyAssistantWorkspacePatch(workspace, plan.workspacePatch);
+  // The initial editor may contain a saved project, including a hostname,
+  // reviewed collector and baseline overrides. It isn't evidence for a new chat target.
+  const differentHost = current?.hostname && plan.workspacePatch.device?.hostname &&
+    current.hostname.toLowerCase() !== plan.workspacePatch.device.hostname.toLowerCase();
+  const newHost = differentHost && /\b(?:thiet bi (?:moi|khac)|new device|new firewall|greenfield)\b/.test(normalizeRequest(text));
+  if (online && resolved.entry?.fortios && differentHost && !newHost &&
+      !/\b(?:doi (?:ten|hostname)|rename|change (?:the )?hostname)\b/.test(normalizeRequest(text))) {
+    return stop('Cần xác nhận đổi hostname của thiết bị đang sửa hay bắt đầu cấu hình cho một thiết bị mới.');
+  }
+  const source = online && resolved.entry?.fortios && (!current || newHost) ? {
+    project: { device: { ...workspace.project.device, hostname: '' }, profile: 'standard',
+      baseline: {}, physical: [], aggregates: [], vlans: [] }, values: {},
+  } : workspace;
+  let applied = applyAssistantWorkspacePatch(source, plan.workspacePatch);
   if ((applied.rejected || assistantHasBlockingErrors(applied.issues)) && resolved.entry) {
     const repair = normalizeNetworkPatch(plan.workspacePatch, resolved.entry.ports.filter(p => p.physical && p.cliNameVerified !== false).map(p => p.name));
     if (repair) {
       steps.push('normalize_representation', 'validate_design');
       plan = { ...plan, workspacePatch: repair };
-      applied = applyAssistantWorkspacePatch(workspace, repair);
+      applied = applyAssistantWorkspacePatch(source, repair);
     }
   }
   const question = checkFacts();
@@ -171,9 +214,25 @@ export async function runAssistantDesignTurn(input: DesignTurn, requestPlan: Req
   const errors = problems(applied.issues);
   if (applied.rejected || errors.length) return stop(errors.join('\n') || 'Chưa thể áp dụng thay đổi cho thiết bị.');
   if (online) {
-    const coverage = checkCompiledVlanCoverage(turns, applied.workspace);
+    const evaluated = resolved.entry?.fortios ? evaluateWorkspace(applied.workspace) : undefined;
+    if (explicitBaseline && evaluated) {
+      const baselineCheck = verifyFortiBaseline(explicitBaseline, applied.workspace.project.device, evaluated.result.files);
+      if (baselineCheck) return stop(baselineCheck);
+    }
+    const coverage = checkCompiledVlanCoverage(turns, applied.workspace, evaluated);
     if (coverage) return stop(coverage);
+    if (evaluated) {
+      const rowCheck = checkFortiRowAssignments(turns, evaluated.resolved);
+      if (rowCheck) return stop(rowCheck);
+    }
   }
   steps.push('generate_configuration');
-  return { ...result, workspace: applied.workspace, target: 'device', progress: { deviceIdentified: true, localDesign: localOnly || progress.localDesign }, message: summary(plan) };
+  const verified = online && explicitBaseline && describeFortiRequirements(explicitBaseline);
+  if (verified) steps.push('verify_exported_baseline');
+  const response = summary(baselineReconciled
+    ? { ...plan, message: 'Đã biên dịch theo các giá trị ghi trong yêu cầu.' }
+    : plan);
+  const message = verified ? response + '\n\nĐã đối chiếu trong baseline CLI: ' + verified + '.' : response;
+  return { ...result, workspace: applied.workspace, target: 'device',
+    progress: { deviceIdentified: true, localDesign: localOnly || progress.localDesign }, message };
 }

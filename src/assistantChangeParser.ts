@@ -48,7 +48,7 @@ export function validateChangeValue(device: DeviceInput, platform: ChangePlatfor
 }
 
 const globalFields: Record<string, ChangeKey> = { hostname: 'hostname', admintimeout: 'idleMinutes', timezone: 'timezone', 'admin-https-ssl-versions': 'tls' };
-function parseSnapshot(device: DeviceInput, text: string, role: 'source' | 'target'): ChangeCapture {
+function parseSnapshot(device: DeviceInput, text: string, role: 'source' | 'target', exportedLogFields?: ReadonlySet<string>): ChangeCapture {
   checkInput(text);
   const platform = changePlatform(device);
   const state: ChangeCapture = { facts: {}, unknown: [], guards: new Map() };
@@ -124,6 +124,8 @@ function parseSnapshot(device: DeviceInput, text: string, role: 'source' | 'targ
           guard('unreadable:' + fact, 'yes', line);
           unknown(line);
         } else { if (verb !== 'set') reject(line); add(fact, value, line); }
+      } else if (exportedLogFields?.has(path + '/' + key)) {
+        guard(path + '/' + key, verb === 'set' ? atom : '', line);
       } else if (role === 'source' && ((path === 'system ntp' && ['type', 'ntpsync'].includes(key)) ||
           (path === 'system dns' && key === 'protocol') || (path === 'system ha' && key === 'mode'))) {
         guard(path + '/' + key, verb === 'set' ? atom : '', line);
@@ -149,7 +151,19 @@ function parseSnapshot(device: DeviceInput, text: string, role: 'source' | 'targ
     // IOS and NX-OS running configurations distinguish global statements from indented subcommands.
     if (/^!/.test(cmd) || /^(?:Building configuration\.\.\.|Current configuration : \d+ bytes)$/.test(cmd)) continue;
     if (ended) reject(line);
-    if (/^(?:banner|macro|certificate|crypto pki|switch [2-9]\d* provision|vpc domain|switch virtual domain|stackwise-virtual)\b/i.test(cmd)) reject(line);
+    if (/^(?:banner|macro|certificate|crypto pki|vpc domain|switch virtual domain|stackwise-virtual)\b/i.test(cmd)) reject(line);
+    if (/^switch\s+\d+\s+provision\b/i.test(cmd)) {
+      const slot = /^switch\s+1\s+provision\s+([a-z\d-]+)$/i.exec(cmd);
+      if (platform !== 'ios' || role !== 'source' || !slot) {
+        throw Error(`Dòng ${line} có khai báo provision ngoài phạm vi switch standalone. Cần đối chiếu thành viên và SKU với inventory.`);
+      }
+      if (slot[1].toLowerCase() !== device.model.toLowerCase()) {
+        throw Error(`Dòng ${line} provision slot 1 là ${slot[1]}, khác model ${device.model}. Đối chiếu inventory và gửi đúng running-config.`);
+      }
+      guard('provisioned-model', slot[1], line);
+      context = '';
+      continue;
+    }
     if (cmd === 'configure terminal') { if (role !== 'target' || index !== 0) reject(line); continue; }
     if (cmd === 'end') { ended = true; continue; }
     if (cmd === 'exit') { context = ''; continue; }
@@ -192,7 +206,21 @@ function parseSnapshot(device: DeviceInput, text: string, role: 'source' | 'targ
   return state;
 }
 
-export const parseChangeAsIs = (device: DeviceInput, text: string) => parseSnapshot(device, text, 'source');
+const exportedLogFields = new Set(['log fortianalyzer setting/server', 'log fortianalyzer setting/serial',
+  'log syslogd setting/server', 'log syslogd setting/port', 'log syslogd setting/format', 'log syslogd setting/mode',
+  'log syslogd setting/enc-algorithm', 'log syslogd setting/status']);
+
+export function readFortiBaselineCli(device: DeviceInput, cli: string) {
+  return parseSnapshot(device, cli, 'source', exportedLogFields);
+}
+
+export function parseChangeAsIs(device: DeviceInput, text: string, filename = '') {
+  // A saved boot configuration can diverge from running state even on the same hostname.
+  const saved = /(?:^|[^a-z0-9])(?:startup(?:[_. -]?config)?|nvram)(?=$|[^a-z0-9])/i.test(filename)
+    || /^\s*(?:[\w.-]+[#>]\s*|!\s*Command:\s*)?(?:sh(?:ow)?\s+(?:startup-config|start)|(?:more|show)\s+nvram:startup-config)\s*$|^Using \d+ out of \d+ bytes\s*$/im.test(text);
+  if (saved) throw Error('Nguồn được đánh dấu startup-config. Cần bản running-config của đúng thiết bị để đối chiếu hiện trạng.');
+  return parseSnapshot(device, text, 'source');
+}
 
 export function parseChangeTarget(device: DeviceInput, target: string): ChangeFacts {
   checkInput(target);

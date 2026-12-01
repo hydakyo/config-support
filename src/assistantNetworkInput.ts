@@ -1,4 +1,4 @@
-import { integerInRange, validHostname } from './validator.ts';
+import { integerInRange, isUnicastIpv4, validHostname } from './validator.ts';
 
 export interface NetworkNode {
   hostname: string; model: string; version: string; build?: string; hardwareRevision?: string;
@@ -12,10 +12,18 @@ export interface NetworkHaPair {
   a: string; b: string; groupName: string; groupId: string; heartbeat1: string; heartbeat2: string; sessionPickup: boolean;
   priorityA?: string; priorityB?: string;
 }
+export interface NetworkService {
+  firewall: string;
+  sourceVlan: number;
+  destination: string;
+  service: 'HTTPS' | 'HTTP' | 'SSH' | 'DNS' | 'PING';
+}
 export interface NetworkIntent {
   kind: 'network-topology'; version: 1; project?: string; nodes: NetworkNode[]; links: NetworkLink[];
   vlans: { id: number; name: string }[]; addresses: { host: string; vlan: number; cidr: string }[];
   ha: NetworkHaPair[]; paths: { from: string; to: string; vlan: number }[];
+  services?: NetworkService[];
+  accessPorts?: { host: string; ports: string; vlan: number }[];
 }
 
 export const assistantNetworkExample = [
@@ -29,6 +37,14 @@ export const assistantNetworkHaExample = assistantNetworkExample + [
   'HA FW-A FW-B EDGE 42 ha port16 on', 'Baseline FW-A standard',
 ].join('\n');
 
+export const assistantBranchExample = [
+  'Topology', 'Node ACCESS-01 C9300-24T 17.15.6', 'Node FW-BR FG-201G 7.6.7 3704',
+  'VLAN 230 CAMERA', 'VLAN 90 SERVERS', 'Link L1 ACCESS-01 Gi1/0/1 FW-BR port9 trunk 230,90 90',
+  'IP FW-BR 230 192.0.2.1/24', 'IP FW-BR 90 198.51.100.1/24',
+  'Baseline FW-BR standard', 'Path ACCESS-01 FW-BR 230', 'PermitOnly FW-BR 230 HTTPS 198.51.100.25',
+  'Access ACCESS-01 Gi1/0/10 230', 'Access ACCESS-01 Gi1/0/11 90',
+].join('\n');
+
 export function isAssistantNetworkInput(input: string) {
   const start = input.trimStart();
   return /^topology\s*(?:\r?\n|$)/i.test(start) ||
@@ -40,6 +56,7 @@ function fail(message: string): never { throw new Error(message); }
 function parseRows(text: string) {
   let project: string | undefined;
   const nodes: NetworkNode[] = [], vlans: unknown[] = [], links: unknown[] = [], addresses: unknown[] = [], ha: unknown[] = [], paths: unknown[] = [];
+  const services = [], accessPorts = [];
   for (const [row, line] of text.trim().split(/\r?\n/).entries()) {
     if (!row || !line.trim()) continue;
     const fields = line.includes('\t') ? line.trimEnd().split('\t').map(cell => cell.trim()) : line.trim().split(/\s+/);
@@ -87,10 +104,16 @@ function parseRows(text: string) {
       case 'path':
         if (parts.length !== 3) break;
         paths.push({ from: one, to: two, vlan: three }); continue;
+      case 'permitonly':
+        if (parts.length !== 4) break;
+        services.push({ firewall: one, sourceVlan: two, service: three, destination: four }); continue;
+      case 'access':
+        if (parts.length !== 3) break;
+        accessPorts.push({ host: one, ports: two, vlan: three }); continue;
     }
-    fail(`Dòng ${row + 1} trong bảng topology cần đúng cột Node, VLAN, Link, IP, Path, HA hoặc Baseline.`);
+    fail(`Dòng ${row + 1} trong bảng topology cần đúng cột cho Node, VLAN, Link, IP, Path, HA, Baseline, Access hoặc PermitOnly.`);
   }
-  return { kind: 'network-topology', version: 1, nodes, vlans, links, addresses, paths, ha, ...(project && { project }) };
+  return { kind: 'network-topology', version: 1, nodes, vlans, links, addresses, paths, ha, services, accessPorts, ...(project && { project }) };
 }
 
 const identifier = /^[A-Za-z0-9][A-Za-z0-9_.-]{0,31}(?![\s\S])/;
@@ -152,7 +175,7 @@ export function readNetworkIntent(text: string): NetworkIntent {
       }
     }
   } else source = parseRows(text);
-  const obj = record(source, 'kind version project nodes links vlans addresses paths ha', 'topology');
+  const obj = record(source, 'kind version project nodes links vlans addresses paths ha services accessPorts', 'topology');
   if (obj.version !== 1 || obj.kind !== 'network-topology') fail('Chỉ hỗ trợ manifest network-topology phiên bản 1.');
   const nodes = array(obj.nodes, 'nodes', 2, 64).map((node): NetworkNode => {
     const n = record(node, 'hostname model version build hardwareRevision baseline overrides dnsTransport dnsServerHostnames', 'node');
@@ -203,5 +226,19 @@ export function readNetworkIntent(text: string): NetworkIntent {
   });
   const project = obj.project === undefined ? undefined : string(obj.project, 'tên dự án', 64);
   if (project && !/^[\p{L}\p{N}][\p{L}\p{N} ._-]*$/u.test(project)) fail('Tên dự án chưa hợp lệ.');
-  return { kind: 'network-topology', version: 1, nodes, vlans, links, addresses, paths, ha, ...(project && {project}) };
+  const services = array(obj.services === undefined ? [] : obj.services, 'services', 0, 64).map((value): NetworkService => {
+    const s = record(value, 'firewall sourceVlan service destination', 'PermitOnly');
+    const service = string(s.service, 'dịch vụ').toUpperCase();
+    if (service !== 'HTTPS' && service !== 'HTTP' && service !== 'SSH' && service !== 'DNS' && service !== 'PING')
+      fail('Dịch vụ liên VLAN hỗ trợ HTTPS, HTTP, SSH, DNS hoặc PING.');
+    const destination = string(s.destination, 'máy chủ đích');
+    if (!isUnicastIpv4(destination)) fail('Mỗi yêu cầu PermitOnly cần địa chỉ IPv4 unicast của máy chủ đích.');
+    return { firewall: host(s.firewall), sourceVlan: vlanId(s.sourceVlan), service, destination };
+  });
+  const accessPorts = array(obj.accessPorts === undefined ? [] : obj.accessPorts, 'accessPorts', 0, 256).map(value => {
+    const a = record(value, 'host ports vlan', 'cổng access');
+    return { host: host(a.host), ports: string(a.ports, 'cổng access', 128), vlan: vlanId(a.vlan) };
+  });
+  return { kind: 'network-topology', version: 1, nodes, vlans, links, addresses, paths, ha,
+    ...(services.length && {services}), ...(accessPorts.length && {accessPorts}), ...(project && {project}) };
 }

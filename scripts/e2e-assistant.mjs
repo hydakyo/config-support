@@ -164,6 +164,21 @@ try {
   assert.match(strFromU8(change['06-FW-HQ-rollback.cli']), /set admintimeout 5/);
   await send('Đổi timeout 12 phút');
   assert.match(strFromU8((await archiveFromDelivery())['01-FW-HQ-delta.cli']), /set admintimeout 12/);
+  await page.reload();
+  for (const [name, minutes, prompt, report] of [
+    ['after.cfg', 12, 'Kiểm tra sau thay đổi', '09-after-verification.md'],
+    ['post-rollback.cfg', 5, 'Kiểm tra sau rollback', '09-rollback-verification.md'],
+  ]) {
+    await fileInput.setInputFiles({ name, mimeType: 'text/plain',
+      buffer: Buffer.from('config system global\nset hostname "FW-HQ"\nset admintimeout ' + minutes + '\nend') });
+    await send(prompt);
+    const readback = await archiveFromDelivery();
+    assert.deepEqual(Object.keys(readback), [report]);
+    const result = strFromU8(readback[report]);
+    assert.match(result, /ĐẠT · 1\/1/);
+    assert.match(result, /SHA-256 · [a-f0-9]{64}/);
+    assert.ok(result.includes('yêu cầu ' + minutes + ' · quan sát ' + minutes));
+  }
   await page.getByRole('button',{name:'Kết thúc tác vụ cục bộ'}).click();
   await send('Lưu baseline BANK@1 [project]\nDự án BANK\nFG-201G FortiOS 7.6.7 hostname FW-HQ\nTimeout 10 phút\nKhóa idleMinutes');
   assert.match(await page.locator('.assistant-message').last().innerText(),/Đã lưu BANK@1/);
@@ -196,7 +211,7 @@ try {
   await page.getByRole('button',{name:'Tải gói kỹ thuật ZIP'}).waitFor();
   assert.equal(submitted,lastHosted,'local attachments, project baseline and topology never invoke hosted planning');
   await context.close();
-  console.log('Assistant E2E passed: local offline multi-turn baseline, VLAN and ZIP, persistence, single/batch routing, HA gates wrong-target handling, brownfield delta/rollback, locked saved baseline, XLSX/DOCX topology and scoped VLAN updates.');
+  console.log('Assistant E2E passed: local offline multi-turn baseline, VLAN and ZIP, persistence, single/batch routing, HA gates wrong-target handling, brownfield delta, rollback and post-change snapshot verification, locked saved baseline, XLSX/DOCX topology and scoped VLAN updates.');
 } finally {
   await browser.close();
   await new Promise((resolveClose) => server.close(resolveClose));

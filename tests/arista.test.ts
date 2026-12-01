@@ -353,8 +353,8 @@ test("Arista suppresses the network block when review, ports, VLANs or LACP are 
   }
 });
 
-test("Arista omits malformed optional server addresses from the baseline", () => {
+test("Arista withholds baseline CLI for malformed server addresses", () => {
   const result = generate({ dns: "192.0.2.53\nreload", ntp: "224.0.0.1" });
   assert.deepEqual(result.issues.map(({ path }) => path), ["platform.dns", "platform.ntp"]);
-  assert.doesNotMatch(result.blocks[0].cli, /reload|ip name-server|^ntp server/m);
+  assert.deepEqual(result.blocks, []);
 });

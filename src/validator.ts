@@ -224,11 +224,19 @@ export function validateInterfaces(input: ProjectInput, device: DeviceCatalogEnt
   }
 
   if (!issues.some((issue) => issue.severity === "error")) {
-    for (const [index, { name, address }] of interfaces.entries()) {
+    const maxOverlapWarnings = 25;
+    let overlapWarnings = 0;
+    scanSubnets: for (const [index, { name, address }] of interfaces.entries()) {
       if (!address) continue;
-      for (const other of interfaces.slice(0, index)) {
+      for (let previous = 0; previous < index; previous++) {
+        const other = interfaces[previous];
         if (other.address && address.first <= other.address.last && other.address.first <= address.last) {
+          if (overlapWarnings === maxOverlapWarnings) {
+            report("interfaces", `Còn subnet chồng lấn ngoài ${maxOverlapWarnings} cặp đã liệt kê. Đối chiếu toàn bộ kế hoạch IP trước khi áp dụng.`, "warning");
+            break scanSubnets;
+          }
           report("interfaces", `Subnet của ${other.name} và ${name} chồng lấn. FortiOS có thể từ chối theo mặc định. Kiểm tra lại kế hoạch IP trước khi áp dụng.`, "warning");
+          overlapWarnings++;
         }
       }
     }

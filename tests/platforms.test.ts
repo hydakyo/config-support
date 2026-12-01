@@ -2,9 +2,13 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { devices } from "../src/catalog.ts";
 import { generate } from "../src/generate.ts";
-import type { DeviceCatalogEntry, ProjectInput } from "../src/model.ts";
+import type { DeviceCatalogEntry, Port, ProjectInput } from "../src/model.ts";
+import { numberedPortExample, portNameMap, resolvePortSelection } from "../src/portRange.ts";
 import { switchInputFormat, switchLagLines, switchPortLine, switchVlanLine } from "../src/switchInput.ts";
 import { findAdapter } from "../src/platforms/index.ts";
+import { isSanDevice, sanFileName } from "../src/platforms/san.ts";
+import { srxInterfacePlan, srxOs } from "../src/platforms/srx.ts";
+import { srxFactoryKey } from "../src/srxFactoryObservation.ts";
 
 function project(device: DeviceCatalogEntry, platform: Record<string, string> = {}): ProjectInput {
   const { vendor, model, version, build, hardwareRevision } = device;
@@ -13,6 +17,36 @@ function project(device: DeviceCatalogEntry, platform: Record<string, string> = 
 }
 
 const byName = (result: ReturnType<typeof generate>, name: string) => result.files.find((file) => file.name === name)?.text;
+const previewByName = (result: ReturnType<typeof generate>, name: string) => result.previewBlocks.find((block) => block.file === name)?.cli;
+
+function serviceField(entry: DeviceCatalogEntry) {
+  const adapter = findAdapter(entry);
+  assert.ok(adapter, entry.model);
+  const fields = adapter.fieldsForDevice?.(entry) ?? adapter.fields;
+  const key = ["dns", "dnsPrimary", "ntpPrimary", "timeout", "sessionTimeout"]
+    .find((name) => fields.some((field) => field.key === name));
+  assert.ok(key, entry.model);
+  return { key, corrected: ["timeout", "sessionTimeout"].includes(key) ? "11" : "192.0.2.53" };
+}
+
+test("standalone baseline preview and download are restored together when a service field is corrected", () => {
+  for (const entry of devices) {
+    if (entry.os === "FortiOS" || isSanDevice(entry)) continue;
+    const { key, corrected } = serviceField(entry);
+    const label = [entry.model, entry.version, entry.build, key].join(" ");
+    const input = project(entry, { factoryReviewed: "yes", [key]: "bad!" });
+    const invalid = generate(input);
+    assert.ok(invalid.issues.some(({ path, severity }) => path === `platform.${key}` && severity === "error"), label);
+    assert.equal(byName(invalid, "01-baseline.cli"), undefined, label);
+    assert.equal(previewByName(invalid, "01-baseline.cli"), undefined, label);
+    assert.ok(invalid.baselineItems.every(({ status }) => status !== "emit"), label);
+
+    const fixed = generate({ ...input, platform: { ...input.platform, [key]: corrected } });
+    assert.deepEqual(fixed.issues.filter(({ severity }) => severity === "error"), [], label);
+    const cli = byName(fixed, "01-baseline.cli");
+    assert.ok(cli?.includes("lab-device-01") && cli.includes(corrected), label);
+  }
+});
 
 test("every switch model and firmware accepts access and trunk ranges using its verified names", () => {
   const design: Record<string, { vlans: string; access: string; trunk: string }> = {
@@ -26,9 +60,10 @@ test("every switch model and firmware accepts access and trunk ranges using its 
     "Comware 7": { vlans: "20 USERS\n30 VOICE", access: " access 20", trunk: " trunk 20 20,30" },
     "Junos OS": { vlans: "USERS 20\nVOICE 30", access: " access USERS", trunk: " trunk USERS,VOICE" },
     EOS: { vlans: "20 USERS\n30 VOICE", access: " access 20", trunk: " trunk 20 20,30" },
+    VRP: { vlans: "20,USERS\n30,VOICE", access: ",access,20", trunk: ",trunk,20+30,30" },
   };
   for (const entry of devices) {
-    if (entry.os === "FortiOS" || entry.os === "PAN-OS") continue;
+    if (entry.os === "FortiOS" || entry.os === "PAN-OS" || entry.os === "Cisco ASA" || entry.os === "Gaia" || entry.os === srxOs || isSanDevice(entry)) continue;
     const sample = design[entry.os ?? ""];
     assert.ok(sample, entry.os);
     const format = switchInputFormat(entry.os);
@@ -36,8 +71,8 @@ test("every switch model and firmware accepts access and trunk ranges using its 
     const users = { id: "20", name: "USERS" };
     const voice = { id: "30", name: "VOICE" };
     assert.equal([users, voice].map((vlan) => switchVlanLine(format, vlan)).join("\n"), sample.vlans, entry.os);
-    const [first, second] = entry.ports.filter(({ physical, vlan }) => physical && vlan).map(({ name }) => name);
-    assert.ok(first && second, entry.model);
+    const [first, second, third, fourth, fifth] = entry.ports.filter(({ physical, vlan }) => physical && vlan).map(({ name }) => name);
+    assert.ok(first && second && third && fourth, entry.model);
     for (const mode of ["access", "trunk"] as const) {
       const base = { factoryReviewed: "yes", vlans: sample.vlans };
       const trunk = mode === "trunk";
@@ -55,11 +90,82 @@ test("every switch model and firmware accepts access and trunk ranges using its 
       assert.deepEqual(valid.switching.vlans.filter(({ id }) => id !== "1"), [users, voice], label);
       const beforeReview = generate(project(entry, { vlans: sample.vlans, ports: guidedLine! }));
       assert.deepEqual(beforeReview.switching, valid.switching, label);
+      assert.equal(byName(beforeReview, "02-interfaces.cli") ?? previewByName(beforeReview, "02-interfaces.cli"),
+        byName(valid, "02-interfaces.cli"), label);
+      if (beforeReview.issues.some(({ path }) => path === "platform.factoryReviewed")) {
+        assert.equal(byName(beforeReview, "02-interfaces.cli"), undefined, label);
+      }
       const conflict = generate(project(entry, { ...base, ports: `${first}-${second}${sample[mode]}\n${second}${sample[mode]}` }));
       assert.ok(conflict.issues.some(({ path, severity }) => path === "platform.ports" && severity === "error"), label);
       assert.equal(byName(conflict, "02-interfaces.cli"), undefined, label);
+      assert.equal(previewByName(conflict, "02-interfaces.cli"), undefined, label);
+
+      const separate = [`${first}-${second}`, fifth ? `${fourth}-${fifth}` : fourth];
+      const withSpaces = [`${first} - ${second}`, fifth ? `${fourth} - ${fifth}` : fourth].join(" + ");
+      const combined = generate(project(entry, { ...base, ports: withSpaces.toLowerCase() + sample[mode] }));
+      const explicit = generate(project(entry, { ...base, ports: separate.map((range) => range + sample[mode]).join("\n") }));
+      assert.deepEqual(combined.issues.filter(({ severity }) => severity === "error"), [], label);
+      assert.deepEqual([...combined.switching!.usedPorts], [first, second, fourth, fifth].filter(Boolean), label);
+      assert.equal(byName(combined, "02-interfaces.cli"), byName(explicit, "02-interfaces.cli"), label);
+      const overlap = generate(project(entry, { ...base, ports: `${first}-${second}+${second}${sample[mode]}` }));
+      assert.ok(overlap.issues.some(({ path, message, line }) =>
+        path === "platform.ports" && message.includes(`Cổng ${second} bị lặp`) && line === 1), label);
+      assert.equal(byName(overlap, "02-interfaces.cli"), undefined, label);
     }
   }
+});
+
+test("the verified front-panel numbers resolve to the exact access/trunk CLI on each switch profile", () => {
+  const users = { id: "20", name: "USERS" };
+  const voice = { id: "30", name: "VOICE" };
+  for (const entry of devices) {
+    const format = switchInputFormat(entry.os);
+    if (!format) continue;
+    const label = `${entry.model} ${entry.version}`;
+    const inventory = portNameMap(entry.ports);
+    const sample = numberedPortExample(inventory);
+    if (!sample) {
+      // This SKU's numbered RJ45 ports are not mapped to verified CLI names yet.
+      assert.ok(["C1300X-24NGU-4X", "C1300X-48NGU-4X"].includes(entry.model), label);
+      continue;
+    }
+    const [first, last = first] = sample.split("-").map(Number);
+    const expected = Array.from({ length: last - first + 1 }, (_, index) => {
+      const port = entry.ports.find((port) => (port.frontPanelNumber ?? port.label) === String(first + index));
+      assert.ok(port?.physical && port.vlan && port.cliNameVerified !== false, label);
+      return port.name;
+    });
+    const base = { vlans: [users, voice].map((vlan) => switchVlanLine(format, vlan)).join("\n"), factoryReviewed: "yes" };
+    for (const mode of ["access", "trunk"] as const) {
+      const tagged = format.syntax === "junos" ? [users, voice] : [voice];
+      const line = (selection: string) => switchPortLine(format, selection, mode, users, tagged, false)!;
+      const valid = generate(project(entry, { ...base, ports: line(sample) }));
+      assert.deepEqual(valid.issues.filter(({ severity }) => severity === "error"), [], `${label} ${mode}`);
+      assert.deepEqual([...valid.switching!.usedPorts], expected, label);
+      assert.ok(byName(valid, "02-interfaces.cli"), label);
+
+      const invalid = generate(project(entry, { ...base, ports: line(`${first}-${last + 1}`) }));
+      assert.ok(invalid.issues.some(({ path, line, message }) =>
+        path === "platform.ports" && line === 1 && message.includes(`Cổng ${last + 1} chưa hỗ trợ`)), label);
+      assert.equal(byName(invalid, "02-interfaces.cli"), undefined, label);
+      assert.ok(byName(invalid, "01-baseline.cli"), label);
+
+      const duplicate = generate(project(entry, { ...base, ports: line(`${sample}+${expected[0]}`) }));
+      assert.ok(duplicate.issues.some(({ path, message }) =>
+        path === "platform.ports" && message.includes(`Cổng ${expected[0]} bị lặp`)), label);
+      assert.equal(byName(duplicate, "02-interfaces.cli"), undefined, label);
+    }
+  }
+});
+
+test("a duplicated panel number cannot resolve even if only one matching port can export CLI", () => {
+  const downlink: Port = { name: "Gi1/0/1", label: "1", media: "RJ45", role: "Downlink",
+    physical: true, vlan: true, lacp: true, verification: "synthetic" };
+  const uplink: Port = { ...downlink, name: "Te1/1/1", label: "SFP+ 1", frontPanelNumber: "1", cliNameVerified: false };
+  const inventory = portNameMap([downlink, uplink]);
+  assert.match(String(resolvePortSelection("1", inventory)), /Cổng 1 chưa hỗ trợ/);
+  assert.deepEqual(resolvePortSelection("Gi1/0/1", inventory), { names: ["Gi1/0/1"], ranges: [["Gi1/0/1"]] });
+  assert.match(String(resolvePortSelection("Te1/1/1", inventory)), /Cổng Te1\/1\/1 chưa hỗ trợ/);
 });
 
 test("guided LACP accepts model-specific members and VLANs across all switch tuples", () => {
@@ -103,13 +209,20 @@ test("every supported tuple produces its own baseline and rejects incorrect vers
     const key = Object.values(input.device).join("/");
     assert.equal(keys.has(key), false, key);
     keys.add(key);
+    const beforeReview = generate(input);
     if (entry.os === "FortiSwitchOS") input.platform = { factoryReviewed: "yes" };
     const result = generate(input);
-    assert.ok(byName(result, "01-baseline.cli")?.includes("lab-device-01"), key);
+    const baselineFilename = isSanDevice(entry) ? sanFileName("A", "baseline") : "01-baseline.cli";
+    assert.ok(byName(result, baselineFilename)?.includes("lab-device-01"), key);
+    assert.equal(byName(beforeReview, baselineFilename) ?? previewByName(beforeReview, baselineFilename),
+      byName(result, baselineFilename), key);
+    if (entry.os === "FortiSwitchOS") assert.equal(byName(beforeReview, "01-baseline.cli"), undefined, key);
     assert.ok(byName(result, "review-checklist.md")?.includes(entry.version), key);
     assert.equal(byName(result, "02-interfaces.cli"), undefined, key);
     for (const patch of [{ version: "unknown" }, { build: "unknown" }, { hardwareRevision: "unknown" }]) {
-      assert.deepEqual(generate({ ...input, device: { ...input.device, ...patch } }).files, [], key);
+      const mismatched = generate({ ...input, device: { ...input.device, ...patch } });
+      assert.deepEqual(mismatched.files, [], key);
+      assert.deepEqual(mismatched.previewBlocks, [], key);
     }
   }
 });
@@ -123,7 +236,8 @@ test("adapter row diagnostics identify the original source line including whites
     const fields = adapter.fieldsForDevice?.(entry) ?? adapter.fields;
     for (const { key, multiline, section } of fields) {
       if (!multiline || section !== "interfaces") continue;
-      const result = generate(project(entry, { [key]: raw }));
+      const platform = isSanDevice(entry) ? { sanMode: "dual", sanHostnameB: "lab-device-02", [key]: raw } : { [key]: raw };
+      const result = generate(project(entry, platform));
       const label = `${entry.model} ${entry.version} ${entry.build}/${key}`;
       assert.ok(result.issues.some(({ path, line, severity }) =>
         path === `platform.${key}` && line === 4 && severity === "error"), label);
@@ -134,11 +248,44 @@ test("adapter row diagnostics identify the original source line including whites
   assert.ok(checked > 0);
 });
 
+function checkIndependentNetwork(entry: DeviceCatalogEntry, input: ProjectInput, network: string) {
+  const label = [entry.model, entry.version, entry.build].join(" ");
+  const { key } = serviceField(entry);
+  const platform = { ...input.platform, [key]: "bad!" };
+  const result = generate({ ...input, platform });
+  assert.equal(byName(result, "02-interfaces.cli"), network, label);
+  assert.equal(byName(result, "01-baseline.cli"), undefined, label);
+  assert.equal(previewByName(result, "01-baseline.cli"), undefined, label);
+
+  if (input.srxFactoryObservation) {
+    const unverified = generate({ ...input, platform, srxFactoryObservation: undefined });
+    assert.ok(unverified.issues.some(({ path, pending }) => path === "srxFactory" && pending), label);
+    assert.equal(byName(unverified, "02-interfaces.cli"), undefined, label);
+    const proposed = previewByName(unverified, "02-interfaces.cli");
+    assert.ok(proposed, label);
+    assert.doesNotMatch(proposed, /^delete interfaces|^set chassis aggregated-devices/m, label);
+  }
+
+  const pending = generate({ ...input, platform: { ...platform, defaults: "", factoryReviewed: "", azureNicReviewed: "" } });
+  const adapter = findAdapter(entry)!;
+  const fields = adapter.fieldsForDevice?.(entry) ?? adapter.fields;
+  const pendingProof = fields.filter(({ key }) => ["defaults", "factoryReviewed", "azureNicReviewed"].includes(key));
+  if (pendingProof.length) {
+    for (const { key } of pendingProof) assert.ok(pending.issues.some(({ path }) => path === `platform.${key}`), label);
+    assert.equal(byName(pending, "02-interfaces.cli"), undefined, label);
+    assert.equal(previewByName(pending, "02-interfaces.cli"), network, label);
+  } else {
+    assert.equal(byName(pending, "02-interfaces.cli"), network, label);
+  }
+}
+
 test("every tuple with network support exports its native VLAN/LACP configuration from a valid sample", () => {
   const expected: Record<string, RegExp> = {
     FortiOS: /set type aggregate/,
     FortiSwitchOS: /set mode lacp-active/,
     "PAN-OS": /set network interface aggregate-ethernet ae1 layer3 lacp enable yes/,
+    "Cisco ASA": /channel-group 2 mode active/,
+    Gaia: /set bonding group 10 mode 8023AD/,
     "IOS XE": /channel-group 10 mode active/,
     IOS: /channel-group 1 mode active/,
     "Catalyst 1200/1300": /channel-group 1 mode auto/,
@@ -147,16 +294,20 @@ test("every tuple with network support exports its native VLAN/LACP configuratio
     "AOS-Switch": /Trk10 lacp/,
     "Comware 7": /link-aggregation mode dynamic/,
     "Junos OS": /set interfaces ae0 aggregated-ether-options lacp active/,
+    [srxOs]: /set interfaces ae0 aggregated-ether-options lacp active/,
     EOS: /channel-group 10 mode active/,
+    VRP: /interface Eth-Trunk 1\n mode lacp-static/,
   };
   for (const entry of devices) {
+    if (isSanDevice(entry)) continue;
     if (entry.vendor === "paloalto" && entry.cloudProvider) {
       const azure = entry.cloudProvider === "Azure";
       const gcp = entry.cloudProvider === "GCP";
       const layer3 = azure ? "ethernet1/1 dhcp untrust\nethernet1/2 dhcp trust"
         : gcp ? "ethernet1/1 dhcp-default untrust\nethernet1/2 dhcp trust"
         : "ethernet1/1 192.0.2.10/24 untrust\nethernet1/2 198.51.100.10/24 trust";
-      const result = generate(project(entry, { defaults: "reviewed", layer3, ...(azure ? { azureNicReviewed: "yes" } : {}) }));
+      const input = project(entry, { defaults: "reviewed", layer3, ...(azure ? { azureNicReviewed: "yes" } : {}) });
+      const result = generate(input);
       assert.equal(byName(result, "00-factory-cleanup.cli"), undefined);
       if (entry.version === "12.1.10-h4") {
         assert.ok(byName(result, "01-baseline.cli"));
@@ -166,6 +317,7 @@ test("every tuple with network support exports its native VLAN/LACP configuratio
       assert.deepEqual(result.issues.filter(({ severity }) => severity === "error"), []);
       assert.match(byName(result, "02-interfaces.cli") ?? "", gcp || azure
         ? /ethernet1\/2 layer3 dhcp-client create-default-route no/ : /ethernet1\/2 layer3 ip 198\.51\.100\.10\/24/);
+      checkIndependentNetwork(entry, input, byName(result, "02-interfaces.cli")!);
       continue;
     }
     if (entry.cloudProvider) {
@@ -193,6 +345,7 @@ test("every tuple with network support exports its native VLAN/LACP configuratio
       assert.match(byName(result, "02-interfaces.cli") ?? "", entry.hypervisor === "Nutanix AHV" ? /edit "port2"[\s\S]*set ip 192\.0\.2\.1/ : /(?:set vlanid|tag) 20/);
       assert.equal(byName(result, "00-factory-cleanup.cli"), undefined);
       assert.doesNotMatch(byName(result, "02-interfaces.cli") ?? "", /commit|aggregate|allowaccess/);
+      if (entry.os !== "FortiOS") checkIndependentNetwork(entry, input, byName(result, "02-interfaces.cli")!);
       continue;
     }
     if (entry.os === "PAN-OS" && entry.version === "12.1.10-h4") {
@@ -227,11 +380,25 @@ test("every tuple with network support exports its native VLAN/LACP configuratio
           const output = generate(input);
           assert.deepEqual(output.issues.filter(({ severity }) => severity === "error"), [], entry.model);
           assert.match(byName(output, "02-interfaces.cli") ?? "", /set network interface ethernet .*\.20 tag 20/);
+          checkIndependentNetwork(entry, input, byName(output, "02-interfaces.cli")!);
           assert.equal(byName(output, "00-factory-cleanup.cli"), undefined);
           continue;
         }
         input.platform = { defaults: "reviewed", aggregate: `ae1 active ${first},${second} - -`,
           subinterfaces: "ae1 20 192.0.2.1/24 users" };
+        break;
+      }
+      case "Cisco ASA":
+        input.platform = { factoryReviewed: "yes", lags: `2 ${first}+${second}`, vlans: "Port-channel2 20 users 50 192.0.2.1/24" };
+        break;
+      case "Gaia":
+        input.platform = { factoryReviewed: "yes", lags: `10 ${first}-${second.replace(/^eth/, "")}`, vlans: "bond10 20 192.0.2.1/24" };
+        break;
+      case srxOs: {
+        input.platform = { factoryReviewed: "yes", lags: `ae0 ${first}+${second}`, vlans: "ae0 20 192.0.2.1/24" };
+        const { target } = srxInterfacePlan(input, entry);
+        assert.ok(target);
+        input.srxFactoryObservation = { targetKey: srxFactoryKey(entry, target), ports: { [first]: "empty", [second]: "empty" }, aeCount: 0 };
         break;
       }
       case "FortiSwitchOS":
@@ -248,6 +415,7 @@ test("every tuple with network support exports its native VLAN/LACP configuratio
           lacp: `1,active,${first}+${second},trunk,20+30,20,Uplink` };
         break;
       case "Catalyst 1200/1300":
+      case "VRP":
         input.platform = { factoryReviewed: "yes", vlans: "20,USERS,192.0.2.1/24\n30,VOICE",
           lacp: `1,${first}+${second},trunk,20+30,20` };
         break;
@@ -276,6 +444,7 @@ test("every tuple with network support exports its native VLAN/LACP configuratio
     assert.deepEqual(result.issues.filter(({ severity }) => severity === "error"), [], label);
     const cli = byName(result, "02-interfaces.cli") ?? "";
     assert.match(cli, expected[os], label);
+    if (os !== "FortiOS") checkIndependentNetwork(entry, input, cli);
     if (switchInputFormat(os)) {
       assert.ok(result.switching, label);
       assert.ok(result.switching.usedPorts.has(first) && result.switching.usedPorts.has(second), label);
@@ -311,10 +480,12 @@ test("FortiGate-VM requires vNIC review and protects management and factory tabl
   }
 });
 
-test("FortiOS 7.2.13 targets the published 1762 build and distinct rack port layouts", () => {
+test("FortiOS 7.2.13 targets the published main and special branch builds", () => {
   const rack = devices.filter(({ os, version, hypervisor, cloudProvider, model }) => os === "FortiOS" && version === "7.2.13" &&
     !hypervisor && !cloudProvider && model !== "FG-40F");
   assert.deepEqual(rack.map(({ model, build }) => [model, build]), [
+    ["FG-201G", "6687"], ["FG-200G", "6687"],
+    ["FG-120G", "1762"], ["FG-121G", "1762"],
     ["FG-100F", "1762"], ["FG-101F", "1762"], ["FG-400F", "1762"], ["FG-401F", "1762"],
     ["FG-200F", "1762"], ["FG-201F", "1762"],
     ["FG-1000F", "1762"], ["FG-1001F", "1762"],
@@ -322,13 +493,16 @@ test("FortiOS 7.2.13 targets the published 1762 build and distinct rack port lay
     ["FG-2600F", "1762"], ["FG-2601F", "1762"],
     ["FG-200E", "1762"], ["FG-201E", "1762"],
   ]);
-  const fg101 = rack[1];
-  const fg401 = rack[3];
+  const fg101 = rack.find(({ model }) => model === "FG-101F")!;
+  const fg401 = rack.find(({ model }) => model === "FG-401F")!;
   assert.equal(fg101.ports.filter(({ name }) => name === "port17").length, 1);
   assert.match(fg101.ports.find(({ name }) => name === "port17")?.media ?? "", /RJ45\/SFP/);
   assert.equal(fg101.ports.find(({ name }) => name === "ha2")?.lacp, false);
   assert.equal(fg401.ports.find(({ name }) => name === "x8")?.lacp, false);
   assert.match(byName(generate(project(fg401)), "01-baseline.cli") ?? "", /config log disk setting/);
+  const fg121 = rack.find(({ model }) => model === "FG-121G")!;
+  assert.equal(fg121.ports.find(({ name }) => name === "port17")?.media, "1 GbE SFP");
+  assert.match(byName(generate(project(fg121)), "01-baseline.cli") ?? "", /config log disk setting/);
 });
 
 test("FortiGate 1800F/1801F map the fixed data ranges and reserve HA, MGMT and breakout-capable ports", () => {

@@ -1,4 +1,5 @@
-import type { BaselineItem, DeviceCatalogEntry, Issue } from "./model.ts";
+import type { BaselineItem, DeviceCatalogEntry, Issue, ObservedSessionHelper } from "./model.ts";
+import { fortiSyslogFilename } from "./baseline.ts";
 import { factoryFilename } from "./factory.ts";
 import { cleanupFilename, preflightFilename } from "./preflight.ts";
 import { sources } from "./sources.ts";
@@ -11,12 +12,39 @@ interface ChecklistInput {
   baselineItems: BaselineItem[];
   issues: Issue[];
   hasBaseline: boolean;
+  encryptedDns?: boolean;
+  adminCertChecklist?: readonly string[];
   interfaces: ValidInterface[];
   skippedPorts: string[];
   networkRequested: boolean;
   hasCleanup: boolean;
   hasFactoryCleanup: boolean;
+  cleanupHelpers?: { ids: string[]; observed: ObservedSessionHelper[] };
   deleteFortiLink: boolean;
+  checkedTarget?: { host?: string; serial: string };
+}
+
+export const dnsTlsBaselineDetail = "Trước khi nạp khối DNS mã hóa, kiểm tra giờ hệ thống, chuỗi CA và kết nối TCP tới cả hai resolver.";
+
+export function dnsTlsReviewSteps(ha: boolean): string[] {
+  return [
+    "- [ ] Lưu cấu hình DNS hiện tại bằng `show full-configuration system dns`. Đối chiếu tuyến, TCP/853 với DoT hoặc TCP/443 với DoH, và tên Subject/SAN trên chứng thư của từng resolver. Kiểm tra thêm resolver IPv6 hoặc alternate nếu đã cấu hình.",
+    "- [ ] Kiểm tra giờ hệ thống và chuỗi CA của resolver trước khi nạp DNS mã hóa. Nếu dùng khối NTP theo IPv4 để thiết lập giờ, nạp khối đó riêng và chờ đồng bộ trước khi nạp DNS.",
+    ...(ha ? ["- [ ] Đối chiếu thời gian và chuỗi tin cậy trên cả hai node. Kiểm tra lại phân giải khi chuyển Primary trong lab."] : []),
+    "- [ ] Sau khi nạp, thử phân giải một tên đã duyệt. Dùng `diagnose test application dnsproxy 3` để đối chiếu IP, port, `encrypt=dot` hoặc `encrypt=doh` và số phản hồi. Kiểm tra từng resolver theo quy trình lab. Nếu chưa phân giải được, khôi phục địa chỉ, giao thức và tên chứng thư theo cấu hình DNS đã lưu trước khi tiếp tục với các dịch vụ dùng FQDN.",
+    "- [Fortinet · Kiểm tra DNS qua TLS hoặc HTTPS](https://community.fortinet.com/fortigate-3/technical-tip-changing-the-dns-protocol-used-by-fortigate-to-initiate-dns-requests-117612)",
+  ];
+}
+
+export function syslogReviewSteps(device: DeviceCatalogEntry, ha: boolean): string[] {
+  return [
+    "- [ ] Sao lưu đích log và đối chiếu bộ lọc bằng `show full-configuration log syslogd setting` và `show full-configuration log syslogd filter`. Chỉ kết nối collector đã duyệt với các loại log được phép gửi.",
+    "- [ ] Cài CA ký chứng thư server theo quy trình quản trị. Kiểm tra thời gian hệ thống, đích, TCP port, TLS và khả năng đọc octet-counted framing của collector. Nếu collector yêu cầu chứng thư client, chuẩn bị chứng thư theo quy trình riêng.",
+    ...(device.hypervisor || device.cloudProvider ? ["- [ ] Kiểm tra license FortiGate-VM cho phép mức mã hóa High trước khi áp dụng."] : []),
+    ...(ha ? ["- [ ] Đối chiếu CA trên từng node và tuyến tới collector theo cấu hình ha-direct hiện tại. Kiểm tra nguồn log và độ liên tục khi chuyển Primary."] : []),
+    `- [ ] Nạp từng dòng trong \`${fortiSyslogFilename}\` qua console sau khi mạng, DNS nếu dùng FQDN, và thời gian đã sẵn sàng. Trước \`end\`, đối chiếu đích, port, \`mode reliable\`, \`enc-algorithm high\` và \`ssl-min-proto-version TLSv1-2\`. Nếu CLI báo lỗi, dùng \`abort\` rồi đối chiếu lại.`,
+    "- [ ] Tạo một sự kiện quản trị trong lab rồi xác nhận phiên TLS và log tại collector. Đối chiếu FQDN và địa chỉ phân giải với thiết kế. Khôi phục đích log đã sao lưu nếu kiểm tra không đạt.",
+  ];
 }
 
 export function checklist(input: ChecklistInput): string {
@@ -45,6 +73,7 @@ export function checklist(input: ChecklistInput): string {
     "## Trước khi áp dụng",
     "",
     `- [ ] Dùng \`${preflightFilename}\` để đối chiếu model, build, VDOM, standalone và NAT/route bằng \`get system status\`.`,
+    ...(input.checkedTarget ? [`- [ ] Đối chiếu \`Serial-Number\` trực tiếp trên console với \`${input.checkedTarget.serial}\`${input.checkedTarget.host ? ` (prompt khi đọc \`${input.checkedTarget.host}\`)` : ''} trước khi nạp tệp dọn hoặc cấu hình mạng.`] : []),
     ...(device.hardwareRevision ? [`- [ ] Dùng \`get hardware status\` để xác nhận ${device.hardwareRevision} và đối chiếu tên CLI với mặt máy.`] : []),
     ...(cloud ? [
       `- [ ] Xác nhận image ${isArm ? "ARM64" : "x86-64"}, license BYOL và đường truy cập dự phòng trên ${cloud}.`,
@@ -118,6 +147,17 @@ export function checklist(input: ChecklistInput): string {
     lines.push(`- [ ] Qua console, xác nhận CLI cho phép ghi cấu hình và kiểm tra đúng đối tượng, phụ thuộc. Áp dụng từng khối trong \`${factoryFilename}\`. Dừng nếu có lỗi hoặc cổng chưa được giải phóng.`,
       "- [ ] Nếu xóa switch, xử lý các tham chiếu tới switch. Kiểm tra cả tùy chọn tạo address object theo subnet. Xác nhận member dự kiến đã sẵn sàng.");
   }
+  if (input.cleanupHelpers?.ids.length) {
+    lines.push("- [ ] Trước khi nạp khối session helper, chạy lại `show full-configuration system session-helper` trên đúng thiết bị và đối chiếu từng ID, tên, protocol và port.");
+    for (const id of input.cleanupHelpers.ids) {
+      const helper = input.cleanupHelpers.observed.find((row) => row.id === id);
+      lines.push(helper ? `  - ID \`${id}\` · \`${helper.name}\` · protocol \`${helper.protocol}\` · port \`${helper.port}\`.`
+        : `  - ID \`${id}\` · đối chiếu tên, protocol và port qua console.`);
+    }
+    if (input.cleanupHelpers.observed.some(({ id, name }) => input.cleanupHelpers?.ids.includes(id) && name === "sip")) {
+      lines.push("- [ ] Xóa SIP session helper chỉ gỡ mục đã chọn. Kiểm tra SIP ALG theo chế độ VoIP và profile áp dụng trong firewall policy.");
+    }
+  }
   if (input.hasCleanup) {
     lines.push(`- [ ] Qua console, đối chiếu danh sách member đầy đủ với \`show system interface fortilink\`. Xác nhận FortiLink chưa phục vụ FortiSwitch hay đường quản trị rồi áp dụng \`${cleanupFilename}\` trước Interfaces.`,
       ...(input.deleteFortiLink ? [
@@ -125,16 +165,29 @@ export function checklist(input: ChecklistInput): string {
       ] : []),
       "- [ ] Kiểm tra lại FortiLink và tham chiếu của từng cổng. Dừng nếu cổng chưa được giải phóng hoặc lệnh báo lỗi.");
   }
-  if (hasBaseline) lines.push("- [ ] Áp dụng từng khối quản trị, mật khẩu và nhật ký trong `01-baseline.cli`. Kiểm tra kết quả sau mỗi khối.");
+  if (hasBaseline) lines.push("- [ ] Áp dụng các khối quản trị, mật khẩu và nhật ký cục bộ trong `01-baseline.cli`. Kiểm tra kết quả sau mỗi khối.");
   if (interfaces.length) lines.push(cloud
     ? ociStatic
       ? "- [ ] Áp dụng IPv4 tĩnh và alias nếu có trong `02-interfaces.cli`. Kiểm tra kết nối VNIC thứ hai qua port2 trước khi đưa vào chuyển tiếp."
       : "- [ ] Áp dụng alias trong `02-interfaces.cli` sau khi xác nhận đúng port2 trên cloud và trong FortiOS."
     : "- [ ] Áp dụng `02-interfaces.cli` khi các cổng đã sẵn sàng. Trong tệp, cổng vật lý và aggregate đi trước VLAN.");
-  if (baselineItems.some(({ id, status }) => (id === "ntp" || id === "dns") && status === "emit")) {
+  if (input.encryptedDns) {
+    lines.push(...dnsTlsReviewSteps(false));
+    if (baselineItems.some(({ id, status }) => id === "ntp" && status === "emit")) {
+      lines.push("- [ ] Sau khi DNS phân giải được, cấu hình NTP nếu còn chờ và đối chiếu đồng bộ thời gian.");
+    }
+  } else if (baselineItems.some(({ id, status }) => (id === "ntp" || id === "dns") && status === "emit")) {
     lines.push("- [ ] Sau khi xác nhận đường mạng dịch vụ, áp dụng khối DNS nếu có, kiểm tra phân giải, rồi áp dụng khối NTP nếu có.");
   }
-  if (!hasBaseline && !interfaces.length && !input.hasFactoryCleanup) lines.push("- Chưa có tệp CLI sẵn sàng.");
+  if (baselineItems.some(({ id, status }) => id === "logging" && status === "emit")) {
+    lines.push(
+      "- [ ] Đối chiếu phiên bản FortiAnalyzer trong [ma trận tương thích](https://docs.fortinet.com/compatibility-tool/fortianalyzer/fortigate). Lưu cấu hình đích log và bộ lọc hiện tại trên FortiGate để khôi phục nếu cần. Xác nhận địa chỉ, serial theo chứng thư OFTP, đường tới TCP/514, thời gian hệ thống và các loại log được phép gửi.",
+      "- [ ] Áp dụng khối FortiAnalyzer sau khi dịch vụ mạng hoạt động. Authorize FortiGate trong đúng ADOM qua FortiAnalyzer. Chạy `execute log fortianalyzer test-connectivity` và đối chiếu sự kiện quản trị tại collector.",
+    );
+  }
+  if (baselineItems.some(({ id, status }) => id === "syslog" && status === "emit")) lines.push(...syslogReviewSteps(device, false));
+  if (!hasBaseline && !interfaces.length && !input.hasFactoryCleanup && !input.adminCertChecklist?.length) lines.push("- Chưa có tệp CLI sẵn sàng.");
+  lines.push(...input.adminCertChecklist ?? []);
 
   lines.push("", "## Mục bỏ qua hoặc cần xử lý riêng", "");
   const handling = { emit: "Có CLI", missing: "Cần thông tin", manual: "Kiểm tra thủ công" };
@@ -173,14 +226,14 @@ export function checklist(input: ChecklistInput): string {
     : "- [ ] Đối chiếu IP, alias, parent, tag và link state trong `show system interface` và trang Interfaces.");
   if (interfaces.some((entry) => entry.kind === "aggregate")) lines.push("- [ ] Kiểm tra trạng thái từng member trong `diagnose netlink aggregate name <tên-aggregate>`. Kiểm thử mất link có kiểm soát trong lab.");
   lines.push("- [ ] Kiểm tra đồng hồ, log và luồng quản trị. Dừng và dùng phương án khôi phục đã chuẩn bị nếu kết quả khác thiết kế.");
-  lines.push("", "## Bằng chứng và ngoại lệ của chuẩn nội bộ", "",
-    "Chỉ đánh dấu sau khi kiểm tra. Ghi kết quả và mã tham chiếu bằng chứng. Nếu cần ngoại lệ, ghi lý do, phạm vi, biện pháp bù trừ, người phê duyệt và hạn xem lại.", "");
+  lines.push("", "## Đối chiếu baseline khuyến nghị", "",
+    "Ghi giá trị áp dụng và kết quả kiểm tra. Khi chọn giá trị khác khuyến nghị, ghi lý do theo thiết kế triển khai.", "");
   for (const item of baselineItems) {
     lines.push(`- [ ] **${item.code} · ${item.label}** (${handling[item.status]}). ${item.criterion} ${item.evidence}`);
   }
   lines.push("", "## Nguồn Fortinet", "", ...[
     sources.global, sources.password, sources.passwordGuide, sources.audit, sources.disk, sources.diskFilter,
-    sources.eventFilter, sources.log, sources.ntp, sources.time, sources.dns, sources.dnsTls, ...device.sources,
+    sources.eventFilter, sources.log, sources.fortianalyzer, sources.ntp, sources.time, sources.timezone, sources.dns, sources.dnsTls, ...device.sources,
     ...(device.fortios?.logStorage === "memory" ? [sources.memory, sources.memoryFilter] : []),
     ...(!cloud ? [sources.dependencies, sources.subcommands, sources.sip, sources.hardwareSwitch, sources.dhcp] : []),
   ]

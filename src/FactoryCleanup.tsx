@@ -1,16 +1,5 @@
 import type { FactoryCleanupInput, Issue, ObservedDhcp } from './model';
-
-export const initialCleanup: FactoryCleanupInput = {
-  confirmed: false,
-  lanMode: 'check',
-  lanName: 'lan',
-  lanMembers: '',
-  dhcpIds: '',
-  policyIds: '',
-  addressNames: '',
-  helperIds: '',
-  clearZtp: false,
-};
+import { initialCleanup, lanSwitchesToDelete, type LacpMemberAddressReview } from './factory';
 
 const objectFields = [
   { name: 'policyIds', label: 'ID firewall policy', command: 'show firewall policy' },
@@ -20,15 +9,17 @@ const objectFields = [
 ] as const;
 
 export default function FactoryCleanup({
-  input, lanPorts, ztpPorts, checkDhcpPorts, usedPhysicalPorts, issues, plannedDhcp, update,
+  input, lanPorts, ztpPorts, checkDhcpPorts, memberAddresses, usedPhysicalPorts, issues, plannedDhcp, openDiscovery, update,
 }: {
   input: FactoryCleanupInput | undefined;
   lanPorts: string[];
   ztpPorts: string[];
   checkDhcpPorts: string[];
+  memberAddresses?: LacpMemberAddressReview;
   usedPhysicalPorts: string[];
   issues: Issue[];
   plannedDhcp: ObservedDhcp[];
+  openDiscovery?: () => void;
   update: (input: FactoryCleanupInput | undefined) => void;
 }) {
   const value = input ?? initialCleanup;
@@ -38,8 +29,12 @@ export default function FactoryCleanup({
   const showForm = Boolean(input) || lanPorts.length > 0 || ztpPorts.length > 0 || checkDhcpPorts.length > 0;
   const editingLan = value.lanMode === 'release' || value.lanMode === 'delete';
   const checkedDhcp = value.dhcpClientPorts && value.dhcpClientPorts !== 'none' ? value.dhcpClientPorts.split(' ') : [];
+  const autoDhcpPorts = memberAddresses?.observedDhcpPorts ?? [];
+  const manuallyCheckedPorts = memberAddresses?.unknownDhcpPorts ?? [];
+  const manualReviewed = value.dhcpClientEvidenceKey ? value.manualDhcpClientsReviewed === true : Boolean(value.dhcpClientPorts);
   const hasChanges = editingLan || value.lanMode === 'observed' || value.clearZtp || checkedDhcp.length > 0 ||
     objectFields.some(({ name }) => Boolean(value[name].trim()));
+  const deleteLan = lanSwitchesToDelete(value, usedPhysicalPorts);
 
   function edit(patch: Partial<FactoryCleanupInput>) {
     update({ ...value, ...patch, confirmed: false });
@@ -47,7 +42,7 @@ export default function FactoryCleanup({
 
   function errorAttributes(name: keyof FactoryCleanupInput) {
     return {
-      'aria-invalid': errors.some(({ path }) => path === `factory.${name}`),
+      'aria-invalid': errors.some(({ path, pending }) => path === `factory.${name}` && !pending),
       'aria-describedby': errors.length ? 'factory-errors' : undefined,
     };
   }
@@ -123,16 +118,33 @@ export default function FactoryCleanup({
                 <p className="field-hint">Bỏ IP và tuyến học qua DHCP. Dùng console và xác nhận các cổng này không còn là đường quản trị hoặc uplink thiết lập. DHCP server được chọn riêng bên dưới.</p>
               </div>
             )}
-            {checkDhcpPorts.length > 0 && (
+            {(checkDhcpPorts.length > 0 || value.dhcpClientEvidenceKey) && (
               <fieldset className="member-picker full-width">
                 <legend>Kiểm tra DHCP client trước khi tạo LACP</legend>
-                <label>
-                  <input id="field-factory.dhcpClientPorts" type="checkbox" checked={Boolean(value.dhcpClientPorts)} {...errorAttributes('dhcpClientPorts')}
-                    onChange={(event) => edit({ dhcpClientPorts: event.target.checked ? 'none' : undefined })} />
-                  Đã kiểm tra chế độ IP của {checkDhcpPorts.join(', ')}
-                </label>
-                <p className="field-hint">Dùng <code>show system interface</code>. Đánh dấu từng cổng có <code>set mode dhcp</code> để wizard bỏ DHCP client trước khi tạo LACP.</p>
-                {value.dhcpClientPorts && checkDhcpPorts.map((port) => (
+                <div id="field-factory.dhcpClientPorts" tabIndex={-1} aria-describedby={errors.length ? 'factory-errors' : undefined}>
+                  {autoDhcpPorts.length > 0 && <p className="field-hint">
+                    <code>{autoDhcpPorts.join(', ')}</code> · {value.dhcpClientEvidenceKey === memberAddresses?.evidenceKey
+                      ? 'đã chọn dọn theo kết quả show.' : openDiscovery ? <> <button type="button" className="text-button" onClick={openDiscovery}>Xem đề xuất dọn</button></>
+                        : 'dùng nút Chọn dọn DHCP client theo kết quả show ở trên.'}
+                  </p>}
+                  {value.dhcpClientEvidenceKey && value.dhcpClientEvidenceKey !== memberAddresses?.evidenceKey &&
+                    <button className="button secondary add" type="button" onClick={() => edit({
+                      dhcpClientPorts: undefined, dhcpClientEvidenceKey: undefined, manualDhcpClientsReviewed: undefined,
+                    })}>Bỏ lựa chọn DHCP client cũ</button>}
+                  {manuallyCheckedPorts.length > 0 && <label>
+                    <input id="field-factory.dhcpClientReviewed" type="checkbox" checked={manualReviewed} {...errorAttributes('dhcpClientPorts')}
+                      onChange={(event) => edit({
+                        dhcpClientPorts: value.dhcpClientEvidenceKey ? autoDhcpPorts.join(' ') :
+                          event.target.checked ? 'none' : undefined,
+                        manualDhcpClientsReviewed: event.target.checked ? true : undefined,
+                      })} />
+                    Đã kiểm tra chế độ IP của {manuallyCheckedPorts.join(', ')}
+                  </label>}
+                </div>
+                {manuallyCheckedPorts.length > 0 && <p className="field-hint">
+                  Dùng <code>show system interface</code>. Đánh dấu từng cổng có <code>set mode dhcp</code>.
+                </p>}
+                {manualReviewed && manuallyCheckedPorts.map((port) => (
                   <label key={port}>
                     <input type="checkbox" checked={checkedDhcp.includes(port)}
                       onChange={(event) => {
@@ -160,10 +172,10 @@ export default function FactoryCleanup({
                     onChange={(event) => update({ ...value, confirmed: event.target.checked })} />
                   Tôi đã xác nhận đây là thiết bị mới, có console và bản sao lưu, và đã kiểm tra đúng đối tượng cùng các tham chiếu.
                 </label>
-                {(value.lanMode === 'delete' || value.lanMode === 'observed' && value.removeEmptySwitches) && (
+                {deleteLan.length > 0 && (
                   <p className="field-hint">
                     Xóa switch sẽ giải phóng mọi member và có thể mất truy cập qua LAN.
-                    Kiểm tra phụ thuộc bằng <code>diagnose sys cmdb refcnt show system.interface.name {value.lanName}</code>.
+                    {' '}Kiểm tra phụ thuộc bằng {deleteLan.map((name) => <code className="reference-command" key={name}>diagnose sys cmdb refcnt show system.interface.name {name}</code>)}
                     Nếu FortiGate tự tạo address object theo subnet, kiểm tra tùy chọn này trước khi xóa.
                   </p>
                 )}
@@ -179,7 +191,7 @@ export default function FactoryCleanup({
       )}
       {errors.length > 0 && (
         <ul className="issues" id="factory-errors" aria-label="Lỗi cấu hình dọn mặc định">
-          {errors.map(({ path, message }) => <li className="error" key={`${path}:${message}`}>{message}</li>)}
+          {errors.map(({ path, message, pending }) => <li className={pending ? 'pending' : 'error'} key={`${path}:${message}`}>{message}</li>)}
         </ul>
       )}
     </fieldset>

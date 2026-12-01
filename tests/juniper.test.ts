@@ -50,11 +50,11 @@ test("Junos rejects a range that crosses its model-specific GE/XE port boundary"
 
 test("Junos exposes the verified EX4000 and EX4100-F 25.4R1-S1 combinations", () => {
   assert.deepEqual(devices.map(({ model }) => model), [
-    "EX4000-24T", "EX4000-48T", "EX4000-24P", "EX4000-48P", "EX4000-12T", "EX4000-12P",
+    "EX4000-24T", "EX4000-48T", "EX4000-24P", "EX4000-48P", "EX4000-12T", "EX4000-12P", "EX4000-8P",
     "EX4100-F-24T", "EX4100-F-48T", "EX4100-F-24P", "EX4100-F-48P", "EX4100-F-12T", "EX4100-F-12P",
   ]);
   for (const device of devices) {
-    assert.equal(device.ports.length, Number(device.model.slice(-3, -1)));
+    assert.equal(device.ports.length, Number(device.model.match(/-(\d+)[TP]$/)?.[1]));
     assert.ok(device.ports.every(({ name, media }, index) => name === `ge-0/0/${index}` && media === "1 GbE RJ45"));
     assert.ok(device.ports.every(({ role }) => role.includes("PoE") === device.model.endsWith("P")));
     assert.equal(device.build, "");

@@ -1,6 +1,6 @@
-import type { BaselineItem, DeviceCatalogEntry, Issue, ProjectInput } from "../model.ts";
+import type { BaselineItem, DeviceCatalogEntry, Issue, Port, ProjectInput } from "../model.ts";
 import type { PlatformAdapter, PlatformField, PlatformOutput } from "../platform.ts";
-import { resolvePortSelection } from "../portRange.ts";
+import { portNameMap, resolvePortSelection, splitPortRow } from "../portRange.ts";
 import { integerInRange, isUnicastIpv4, parseCidr, validHostname } from "../validator.ts";
 
 const root = "https://arubanetworking.hpe.com/techdocs";
@@ -138,22 +138,36 @@ function readRows(raw: string, field: string, report: Report) {
     return [];
   }
   return raw.split(/\r?\n/).flatMap((row, index) =>
-    row.trim() ? [{ line: index + 1, tokens: row.trim().split(/[ \t]+/) }] : []);
+    row.trim() ? [{ line: index + 1, tokens: field === "ports" ? splitPortRow(row) : row.trim().split(/[ \t]+/) }] : []);
 }
 
-function renderInterfaces(values: Record<string, string>, device: ReturnType<typeof deviceEntry>, report: Report) {
-  const portMap = new Map(device.ports.map((port) => [port.name, port]));
-  const eligibleNames = new Map(device.ports.filter(({ physical, vlan }) => physical && vlan).map(({ name }) => [name, name]));
+export function resolveAossMemberPorts(value: string, eligibleNames: ReadonlyMap<string, string>) {
+  const resolved = resolvePortSelection(value, eligibleNames);
+  if (typeof resolved !== "string" && resolved.ranges.some((range) =>
+    range.some((port) => port.split("/")[0] !== range[0].split("/")[0]))) {
+    return "Một dải chỉ thuộc một member. Dùng dấu + để gộp các dải ở nhiều member.";
+  }
+  return resolved;
+}
+
+type MemberPorts = { ports: readonly Port[]; madVlan?: string };
+
+function renderInterfaces(values: Record<string, string>, device: ReturnType<typeof deviceEntry>, report: Report,
+  stack?: MemberPorts) {
+  const ports = stack?.ports ?? device.ports;
+  const portMap = new Map(ports.map((port) => [port.name, port]));
+  const eligibleNames = portNameMap(ports);
   const { trunkLimit } = families[device.family];
   const claimed = new Set<string>();
   const vlans = new Map([["1", "Mặc định"]]);
-  const names = new Set(["default_vlan"]);
+  const reservesMad = stack?.madVlan !== undefined;
+  const names = new Set(reservesMad ? ["default_vlan", "vsf_mad"] : ["default_vlan"]);
   const subnets: NonNullable<ReturnType<typeof parseCidr>>[] = [];
   const groups = new Set<string>();
   const commands: string[] = [];
   const untagged: string[] = [];
   const tagged: string[] = [];
-  const assignments = (target: string, tokens: string[], field: string, line: number) => {
+  const assignVlans = (targets: string[], tokens: string[], field: string, line: number): boolean => {
     const [mode, native, list] = tokens;
     const taggedIds = list?.split(",") ?? [];
     if (!vlans.has(native) ||
@@ -161,22 +175,30 @@ function renderInterfaces(values: Record<string, string>, device: ReturnType<typ
         mode !== "trunk" || tokens.length !== 3 || taggedIds.includes(native) ||
         new Set(taggedIds).size !== taggedIds.length || taggedIds.some((id) => !vlans.has(id)))) {
       report(field, `Dòng ${line}: dùng VLAN đã khai báo hoặc VLAN 1. Trunk cần một VLAN untagged và danh sách VLAN tagged riêng.`, line);
-      return;
+      return false;
     }
-    untagged.push(`vlan ${native} untagged ${target}`);
-    tagged.push(...taggedIds.map((id) => `vlan ${id} tagged ${target}`));
+    for (const target of targets) {
+      untagged.push(`vlan ${native} untagged ${target}`);
+      tagged.push(...taggedIds.map((id) => `vlan ${id} tagged ${target}`));
+    }
+    return true;
   };
 
   const vlanRows = readRows(values.vlans ?? "", "vlans", report);
   const portRows = readRows(values.ports ?? "", "ports", report);
   const lagRows = readRows(values.lags ?? "", "lags", report);
-  if (vlanRows.length > 255) report("vlans", "Giới hạn xuất xưởng là 256 VLAN, gồm VLAN 1. Có thể khai báo tối đa 255 VLAN mới.");
-  if ((portRows.length || lagRows.length || vlanRows.length) && values.factoryReviewed !== "yes") {
+  const maxVlans = reservesMad ? 254 : 255;
+  if (vlanRows.length > maxVlans) report("vlans", `Có thể khai báo tối đa ${maxVlans} VLAN dữ liệu với giới hạn xuất xưởng.`);
+  if (!stack && (portRows.length || lagRows.length || vlanRows.length) && values.factoryReviewed !== "yes") {
     report("factoryReviewed", "Xác nhận switch mới chạy độc lập và đã đối chiếu cổng trước khi xuất Interfaces.");
   }
 
   for (const { tokens, line } of vlanRows) {
     const [id, name, cidr] = tokens;
+    if (stack?.madVlan && id === stack.madVlan) {
+      report("vlans", `Dòng ${line}: VLAN ${id} dành riêng cho MAD của cặp VSF.`, line);
+      continue;
+    }
     const address = cidr ? parseCidr(cidr) : undefined;
     if ((tokens.length !== 2 && tokens.length !== 3) || !integerInRange(id, 2, 4094) ||
       !vlanName.test(name) || vlans.has(id) || names.has(name.toLowerCase()) || (cidr && !address)) {
@@ -198,7 +220,7 @@ function renderInterfaces(values: Record<string, string>, device: ReturnType<typ
   }
 
   for (const { tokens: [selection, ...mode], line } of portRows) {
-    const selected = resolvePortSelection(selection, eligibleNames);
+    const selected = (stack ? resolveAossMemberPorts : resolvePortSelection)(selection, eligibleNames);
     if (typeof selected === "string") {
       report("ports", `Dòng ${line}: ${selected}`, line);
       continue;
@@ -208,10 +230,9 @@ function renderInterfaces(values: Record<string, string>, device: ReturnType<typ
       report("ports", `Dòng ${line}: cổng ${duplicate} đã được gán ở dòng khác.`, line);
       continue;
     }
+    const targets = selected.ranges.map((range) => range.length === 1 ? range[0] : `${range[0]}-${range.at(-1)}`);
+    if (!assignVlans(targets, mode, "ports", line)) continue;
     selected.names.forEach((name) => claimed.add(name));
-    const first = selected.names[0];
-    const target = selected.end ? `${first}-${selected.end}` : first;
-    assignments(target, mode, "ports", line);
   }
   for (const { tokens: [id, list, ...mode], line } of lagRows) {
     if (!integerInRange(id, 1, trunkLimit) || groups.has(id) || !list) {
@@ -226,11 +247,11 @@ function renderInterfaces(values: Record<string, string>, device: ReturnType<typ
       report("lags", `Dòng ${line}: cần 2–8 member cùng loại, đúng SKU, chưa gán vào cổng riêng hoặc LAG khác.`, line);
       continue;
     }
-    groups.add(id);
-    members.forEach((name) => claimed.add(name));
     const name = `Trk${id}`;
+    if (!assignVlans([name], mode, "lags", line)) continue;
+    groups.add(id);
+    members.forEach((member) => claimed.add(member));
     commands.push(`trunk ${members.join(",")} ${name} lacp`);
-    assignments(name, mode, "lags", line);
   }
   return {
     commands: [...commands, ...untagged, ...tagged],
@@ -244,7 +265,7 @@ function renderInterfaces(values: Record<string, string>, device: ReturnType<typ
 
 const cli = (lines: string[]) => ["configure terminal", ...lines, "end", ""].join("\n");
 
-function generate(input: ProjectInput): PlatformOutput {
+function generate(input: ProjectInput, stack?: MemberPorts): PlatformOutput {
   const issues: Issue[] = [];
   const blocks: PlatformOutput["blocks"] = [];
   const controls: BaselineItem[] = [];
@@ -318,20 +339,30 @@ function generate(input: ProjectInput): PlatformOutput {
     "Kiểm tra transport và listener tại collector. Dùng quy trình riêng nếu cần TLS.",
     "Kiểm tra show logging và xác nhận collector nhận sự kiện.", services.syslog, syslog.length ? emitted : "missing", "Vận hành");
 
-  const { commands: network, switching } = renderInterfaces(values, device, report("interfaces"));
-  if (network.length && !issues.some(({ section }) => section === "interfaces")) {
-    blocks.push({ title: "AOS-Switch · VLAN, IPv4 và Trk LACP", file: "02-interfaces.cli", cli: cli(network) });
+  const { commands: network, switching } = renderInterfaces(values, device, report("interfaces"), stack);
+  const waiting = issues.some(({ path }) => path === "platform.factoryReviewed");
+  const networkDesigned = network.length > 0 && !issues.some(({ section, path }) =>
+    section === "interfaces" && path !== "platform.factoryReviewed");
+  const networkBlock = networkDesigned
+    ? { title: "AOS-Switch · VLAN, IPv4 và Trk LACP", file: "02-interfaces.cli" as const, cli: cli(network) }
+    : undefined;
+  if (networkBlock && !waiting) {
+    blocks.push(networkBlock);
   }
   return {
     issues, blocks, controls, switching,
+    ...(networkBlock && waiting ? { previewBlocks: [networkBlock] } : {}),
     preflight: ["show version", "show system-information", "show interfaces brief", "show vlan", "show trunks", "show lacp", "show spanning-tree", "show ip",
       ...(hasStackingModule ? ["show stacking", "show modules", "show oobm"] : []),
       ...(family === "2930F" ? ["show vsf"] : []),
     ],
     checks: [
-      "Dùng console và xác nhận thiết bị mới chạy độc lập, tên cổng là số, model và firmware đúng. Kiểm tra switch chưa nhận cấu hình từ Aruba Central.",
-      ...(family === "2930F" ? ["Kiểm tra VSF đã tắt bằng show vsf."] : []),
-      ...(hasStackingModule ? ["Kiểm tra stacking đã tắt. Dùng cổng tích hợp đánh số. Xử lý module uplink và OOBM theo thiết kế riêng."] : []),
+      stack ? "Dùng console của Commander đã xác minh. Đối chiếu tên cổng member/port và kiểm tra cụm chưa nhận cấu hình từ Aruba Central."
+        : "Dùng console và xác nhận thiết bị mới chạy độc lập, tên cổng là số, model và firmware đúng. Kiểm tra switch chưa nhận cấu hình từ Aruba Central.",
+      ...(family === "2930F" && !stack ? ["Kiểm tra VSF đã tắt bằng show vsf."] : []),
+      ...(hasStackingModule ? [stack
+        ? "Dùng các cổng tích hợp theo member/port. Kiểm tra module uplink và OOBM theo thiết kế riêng."
+        : "Kiểm tra stacking đã tắt. Dùng cổng tích hợp đánh số. Xử lý module uplink và OOBM theo thiết kế riêng."] : []),
       ...(family === "2930M" ? ["Cổng dual-personality dùng chung ID giữa RJ45 và SFP. Khi ghép LACP, dùng cùng loại đầu nối và tốc độ thực tế ở mọi member."] : []),
       "Việc vào configure terminal dừng ZTP đang chờ trên cấu hình xuất xưởng. Dùng quy trình provisioning riêng nếu vẫn cần ZTP.",
       "Đối chiếu VLAN 1, DHCP/BOOTP và đường quản trị hiện có. Xác nhận các port/Trk chưa được dùng trong VLAN hoặc LAG khác. Sao lưu trước khi đổi membership.",
@@ -340,6 +371,14 @@ function generate(input: ProjectInput): PlatformOutput {
       "Dùng quy trình riêng để cấu hình route, default gateway hoặc thay đổi IP VLAN 1. Sau khi xác nhận truy cập và chức năng, tự lưu cấu hình theo quy trình vận hành.",
     ],
   };
+}
+
+export function renderAossVsf(input: ProjectInput, ports: readonly Port[], madVlan: string) {
+  return generate(input, { ports, madVlan });
+}
+
+export function renderAossStack(input: ProjectInput, ports: readonly Port[]) {
+  return generate(input, { ports });
 }
 
 const fields: PlatformField[] = [
@@ -357,7 +396,7 @@ const fields: PlatformField[] = [
   { key: "vlans", label: "VLAN và IPv4 (AOS-Switch)", section: "interfaces", multiline: true,
     hint: "Mỗi dòng: ID TÊN [IPv4/CIDR]. Ví dụ: 20 USERS 192.0.2.1/24." },
   { key: "ports", label: "Cổng access hoặc trunk (AOS-Switch)", section: "interfaces", multiline: true,
-    hint: "Nhập cổng hoặc dải cổng. Ví dụ 1-4 access 20 hoặc 5-6 trunk 20 30,40. Trunk cần VLAN untagged trước danh sách VLAN tagged." },
+      hint: "Trunk cần VLAN untagged trước danh sách VLAN tagged." },
   { key: "lags", label: "LACP tĩnh (AOS-Switch)", section: "interfaces", multiline: true,
     hint: "Mỗi dòng: ID MEMBER,MEMBER access VLAN hoặc ID MEMBER,MEMBER trunk UNTAGGED TAGGED. Ví dụ: 10 1,2 trunk 20 30,40." },
   { key: "factoryReviewed", label: "Xác nhận cổng xuất xưởng", section: "interfaces",
@@ -374,5 +413,5 @@ export const aosswitch: PlatformAdapter = {
       ...field, hint: `ID Trk 1–${families[profile.family].trunkLimit}. ${field.hint}`,
     } : field);
   },
-  generate,
+  generate: (input) => generate(input),
 };

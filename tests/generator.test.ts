@@ -2,6 +2,12 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { test } from "node:test";
 import { generate } from "../src/generate.ts";
+import { devices } from "../src/catalog.ts";
+import type { FgcpFortiLinkInput, FortiGateHaInput, ManagedFortiLinkInput } from "../src/deployment.ts";
+import { readDraft, retargetFirmwareDesign, serializeDraft } from "../src/draft.ts";
+import { applyFortiEvidence, invalidateFortiPortRead, resetFortiEvidence } from "../src/fortiEvidence.ts";
+import { readFortiDiscovery } from "../src/fortiShowParser.ts";
+import { planLiveInterfaces, resultWithLiveInterfaces } from "../src/liveInterfaceDesign.ts";
 import type { AggregateInput, ProjectInput, VlanInput } from "../src/model.ts";
 import { parseCidr, validHostname } from "../src/validator.ts";
 
@@ -33,7 +39,7 @@ test("hostname-only: exact baseline and checklist, with no interface, policy or 
   assert.match(result.files[1].text, /Interfaces được bỏ qua/);
   assert.doesNotMatch(result.files[1].text, /Khi cổng cần dùng đang bị ràng buộc/);
   assert.equal(result.files[2].text, "get system status\n");
-  assert.match(result.files[1].text, /FGT-BL-001 v0\.1/);
+  assert.match(result.files[1].text, /FGT-BL-001 v0\.4 · Khuyến nghị cho thiết bị mới/);
   assert.doesNotMatch(result.files[0].text, /config system (?:dns|ntp|admin)\n/);
   assert.equal(new Set(result.baselineItems.map(({ code }) => code)).size, result.baselineItems.length);
   assert.ok(result.baselineItems.every(({ criterion, evidence }) => criterion && evidence));
@@ -133,6 +139,15 @@ test("overlap and possible FortiLink membership warn without blocking CLI", () =
   assert.match(warnings, /DHCP client/);
   assert.match(warnings, /FortiLink/);
   assert.ok(result.files.some(({ name }) => name === "02-interfaces.cli"));
+});
+
+test("large VLAN designs show a bounded number of overlapping subnet diagnostics", () => {
+  const result = generate(project({ vlans: Array.from({ length: 300 }, (_, index) => ({
+    name: `users-${index + 1}`, vlanId: String(index + 1), parent: "port10", alias: "", cidr: "192.0.2.12/24",
+  })) }));
+  const overlaps = result.issues.filter(({ message, severity }) => severity === "warning" && message.includes("chồng lấn"));
+  assert.equal(overlaps.length, 26);
+  assert.match(overlaps.at(-1)?.message ?? "", /25 cặp đã liệt kê/);
 });
 
 test("X1/X2 block only network export until confirmed, then render separate FortiLink cleanup", () => {
@@ -249,21 +264,370 @@ test("optional DNS and NTP render only from explicit validated inputs and in dep
   const result = generate(project({ baseline }));
   assert.deepEqual(result.issues, []);
   assert.equal(result.files[0].text, fixture("hostname-only") + "\n" + fixture("baseline-services"));
+  assert.equal(result.files.find(({ name }) => name === "00-preflight-readonly.txt")?.text,
+    "get system status\nshow system dns\nshow system ntp\n");
   assert.deepEqual(result.baselineItems.filter(({ id }) => id === "ntp" || id === "dns").map(({ status }) => status), ["emit", "emit"]);
 });
 
-test("missing, unsafe and duplicate service inputs keep only the valid core baseline", () => {
+test("explicit timezone selections emit native FortiOS syntax across supported releases", () => {
+  const targets = new Map(devices.filter(({ os }) => os === "FortiOS").map((device) => [device.version, device]));
+  assert.equal(targets.size, 6);
+  for (const [version, target] of targets) {
+    const { vendor, model, build, hardwareRevision } = target;
+    const device = { vendor, model, version, build, hardwareRevision, hostname: "lab-time" };
+    for (const [value, legacy, iana] of [["utc", "80", '"UTC"'], ["vietnam", "53", '"Asia/Ho_Chi_Minh"']]) {
+      const result = generate(project({ device, baseline: { timezone: value } }));
+      const cli = result.files.find(({ name }) => name === "01-baseline.cli")?.text ?? "";
+      assert.ok(cli.split("\n").includes(`    set timezone ${version === "7.2.13" ? legacy : iana}`), version);
+      assert.equal(result.baselineItems.find(({ id }) => id === "timezone")?.status, "emit", version);
+    }
+    assert.doesNotMatch(file(project({ device, baseline: { timezone: "manual" } }), "01-baseline.cli") ?? "", /set timezone/);
+    assert.equal(file(project({ device, baseline: { timezone: 'utc"\nend' } }), "01-baseline.cli"), undefined);
+  }
+});
+
+test("optional FortiAnalyzer sends to the explicit on-prem collector with TLS identity verification", () => {
+  const matches = new Map(devices.filter(({ os }) => os === "FortiOS").map((device) => [device.version, device]));
+  for (const [version, catalog] of matches) {
+    const { vendor, model, build, hardwareRevision } = catalog;
+    const device = { vendor, model, version, build, hardwareRevision, hostname: "lab-fgt" };
+    const baseline = { fortianalyzerServer: "192.0.2.50", fortianalyzerSerial: "FAZ-VM0000000777", ntpPrimary: "192.0.2.123" };
+    const result = generate(project({ device, baseline }));
+    assert.deepEqual(result.issues, [], version);
+    const cli = result.files.find(({ name }) => name === "01-baseline.cli")?.text ?? "";
+    assert.match(cli, /config system ntp[\s\S]+config log fortianalyzer setting\n    set status enable\n    set server "192\.0\.2\.50"\n    set serial "FAZ-VM0000000777"\n    set certificate-verification enable\n    set access-config disable\n    set reliable enable\n    set upload-option realtime\n    set ssl-min-proto-version TLSv1-2\n    set enc-algorithm high\nend\n/, version);
+    assert.doesNotMatch(cli, /preshared-key|source-ip|set forward-traffic|execute log|certificate-verification disable/, version);
+    assert.match(result.files.find(({ name }) => name === "00-preflight-readonly.txt")?.text ?? "",
+      /show log fortianalyzer setting\nshow log fortianalyzer filter\n/, version);
+    assert.match(result.files.find(({ name }) => name === "review-checklist.md")?.text ?? "",
+      /Authorize FortiGate trong đúng ADOM[\s\S]*execute log fortianalyzer test-connectivity/, version);
+    assert.equal(result.baselineItems.find(({ id }) => id === "logging")?.status, "emit", version);
+  }
+});
+
+test("Syslog TLS exports separately after approval and preserves routing and filters", () => {
+  const matches = new Map(devices.filter(({ os }) => os === "FortiOS").map((device) => [device.version, device]));
+  for (const [version, catalog] of matches) {
+    const device = { ...catalog, hostname: "lab-fgt" };
+    const baseline = { syslogServer: "192.0.2.50", syslogReviewed: "yes", syslogFormat: "cef" };
+    const result = generate(project({ device, baseline }));
+    assert.deepEqual(result.issues, [], version);
+    assert.match(result.files.find(({ name }) => name === "03-syslog-tls.cli")?.text ?? "",
+      /^config log syslogd setting\n    set status enable\n    set server "192\.0\.2\.50"\n    set mode reliable\n    set port 6514\n    set enc-algorithm high\n    set ssl-min-proto-version TLSv1-2\n    set format cef\nend\n$/);
+    assert.doesNotMatch(result.files.find(({ name }) => name === "01-baseline.cli")?.text ?? "", /syslogd/);
+    assert.match(result.files.find(({ name }) => name === "00-preflight-readonly.txt")?.text ?? "", /show full-configuration log syslogd setting\nshow full-configuration log syslogd filter/);
+    assert.match(result.files.find(({ name }) => name === "review-checklist.md")?.text ?? "", /03-syslog-tls\.cli.*sẵn sàng/);
+    assert.equal(result.baselineItems.find(({ id }) => id === "syslog")?.status, "emit");
+    const planned = generate(project({ device, baseline: { ...baseline, syslogReviewed: undefined } }));
+    assert.equal(planned.previewBlocks.find(({ file }) => file === "03-syslog-tls.cli")?.cli,
+      result.files.find(({ name }) => name === "03-syslog-tls.cli")?.text, version);
+    assert.ok(!planned.files.some(({ name }) => name === "03-syslog-tls.cli"), version);
+  }
   for (const baseline of [
-    { ntpPrimary: "ntp.example.test" },
+    { syslogServer: "192.0.2.50" },
+    { syslogServer: "syslog.lab.example", syslogReviewed: "yes", dnsPrimary: "192.0.2.53" },
+    { syslogServer: '192.0.2.50"\nend', syslogReviewed: "yes" },
+    { syslogServer: "192.0.2.50", syslogPort: "65536", syslogReviewed: "yes" },
+    { syslogServer: "192.0.2.50", syslogFormat: "json\nend", syslogReviewed: "yes" },
+  ]) {
+    const result = generate(project({ baseline }));
+    assert.equal(result.files.find(({ name }) => name === "01-baseline.cli")?.text, baseline.dnsPrimary ? undefined : fixture("hostname-only"));
+    assert.ok(result.issues.some(({ path, severity }) => path.startsWith("baseline.syslog") && severity === "error"));
+    assert.ok(!result.files.some(({ name }) => name === "03-syslog-tls.cli"));
+  }
+});
+
+const adminCertFile = "09-admin-https-cert.cli";
+const adminCertName = "Lab GUI-01";
+const adminCertHosts = "fg-admin.example.test, 192.0.2.77";
+const adminCertInput = { adminCertName, adminCertHosts };
+const adminCertCli = `config system global\n    set admin-server-cert "${adminCertName}"\nend\n`;
+
+test("FortiGate admin HTTPS certificate is immediately copyable and exports as a separate file after review", () => {
+  const profilesByRelease = new Map(devices.filter(({ os }) => os === "FortiOS").map((device) => [device.version, device]));
+  for (const [version, catalog] of profilesByRelease) {
+    const device = { ...catalog, hostname: "lab-fgt" };
+    const input = project({ device, baseline: adminCertInput });
+    const planned = generate(input);
+    assert.equal(planned.previewBlocks.find(({ file }) => file === adminCertFile)?.cli, adminCertCli, version);
+    assert.equal(planned.files.some(({ name }) => name === adminCertFile), false, version);
+    const reviewKey = planned.fortiAdminCert?.reviewKey;
+    assert.ok(reviewKey, version);
+    const reviewed = { ...input, baseline: { ...input.baseline, adminCertReviewed: reviewKey } };
+    const result = generate(reviewed);
+    assert.equal(result.files.find(({ name }) => name === adminCertFile)?.text, adminCertCli, version);
+    assert.equal(file(reviewed, "01-baseline.cli"), file(project({ device }), "01-baseline.cli"), version);
+    assert.equal(result.baselineItems.find(({ id }) => id === "certificate")?.status, "emit", version);
+    const preflight = result.files.find(({ name }) => name === "00-preflight-readonly.txt")?.text ?? "";
+    assert.match(preflight, /get vpn certificate local details/, version);
+    assert.doesNotMatch(preflight, /show (?:full-configuration )?vpn certificate local|set private-key|execute vpn certificate/, version);
+    const checklist = result.files.find(({ name }) => name === "review-checklist.md")?.text ?? "";
+    assert.match(checklist, /09-admin-https-cert\.cli/, version);
+    assert.match(checklist, /fg-admin\.example\.test/, version);
+    assert.match(checklist, /192\.0\.2\.77/, version);
+  }
+});
+
+test("invalid or incomplete management certificate fields withhold only the optional certificate block", () => {
+  for (const baseline of [
+    { adminCertName },
+    { adminCertHosts },
+    { ...adminCertInput, adminCertName: 'lab"\nend\nconfig system global' },
+    { ...adminCertInput, adminCertName: "a".repeat(36) },
+    { ...adminCertInput, adminCertHosts: "https://fg-admin.example.test" },
+    { ...adminCertInput, adminCertHosts: "fg-admin.example.test\nend" },
+    { ...adminCertInput, adminCertHosts: "192.0.2.256" },
+    { ...adminCertInput, adminCertHosts: "fg-admin.example.test, FG-ADMIN.example.test" },
+  ]) {
+    const result = generate(project({ baseline: { ...baseline, adminCertReviewed: "yes" } }));
+    assert.equal(result.files.find(({ name }) => name === "01-baseline.cli")?.text, fixture("hostname-only"));
+    assert.equal(result.previewBlocks.some(({ file }) => file === adminCertFile), false);
+    assert.equal(result.files.some(({ name }) => name === adminCertFile), false);
+    assert.ok(result.issues.some(({ path, severity }) => path.startsWith("baseline.adminCert") && severity === "error"));
+    assert.doesNotMatch(result.files.find(({ name }) => name === "00-preflight-readonly.txt")?.text ?? "", /certificate local details/);
+  }
+});
+
+test("certificate review is scoped to the design and device and omitted from drafts", () => {
+  const input = project({ baseline: adminCertInput });
+  const reviewKey = generate(input).fortiAdminCert?.reviewKey;
+  assert.ok(reviewKey);
+  const reviewed = { ...input, baseline: { ...input.baseline, adminCertReviewed: reviewKey } };
+  const serialized = serializeDraft(reviewed);
+  assert.doesNotMatch(serialized, /adminCertReviewed/);
+  assert.equal(file({ ...input, baseline: { ...adminCertInput, adminCertReviewed: "yes" } }, adminCertFile), undefined);
+  const reopened = readDraft(serialized);
+  assert.deepEqual(reopened.baseline, adminCertInput);
+  const retargeted = retargetFirmwareDesign(reviewed, { ...input.device, version: "7.6.8", build: "3744" });
+  assert.deepEqual(retargeted.baseline, adminCertInput);
+  for (const unreviewed of [
+    reopened,
+    retargeted,
+    { ...reviewed, device: { ...reviewed.device, hostname: "lab-fgt-02" } },
+    { ...reviewed, baseline: { ...reviewed.baseline, adminCertName: "Lab GUI-02" } },
+    { ...reviewed, baseline: { ...reviewed.baseline, adminCertHosts: "fg-admin-2.example.test" } },
+  ]) {
+    const result = generate(unreviewed);
+    assert.ok(result.previewBlocks.some(({ file }) => file === adminCertFile));
+    assert.equal(result.files.some(({ name }) => name === adminCertFile), false);
+  }
+});
+
+test("binding then clearing the FortiGate console serial never revives an earlier certificate review", () => {
+  const input = project({ baseline: adminCertInput });
+  const beforeSerialReview = generate(input).fortiAdminCert?.reviewKey;
+  assert.ok(beforeSerialReview);
+  const reviewed = { ...input, baseline: { ...input.baseline, adminCertReviewed: beforeSerialReview } };
+  assert.equal(file(reviewed, adminCertFile), adminCertCli);
+
+  const hostname = input.device.hostname;
+  const discovery = readFortiDiscovery(`${hostname} # show system dhcp server\nconfig system dhcp server\nend\n${hostname} #`,
+    { standaloneHost: hostname });
+  if (discovery.error !== undefined) assert.fail(discovery.error);
+  const sourceSerial = "FG201GTST0000001";
+  const identified = applyFortiEvidence(reviewed, { ...discovery, sourceHost: hostname, sourceSerial }, []);
+  assert.equal(identified.fortiEvidence?.sourceSerial, sourceSerial);
+  assert.equal(identified.baseline.adminCertReviewed, undefined);
+  assert.equal(file(identified, adminCertFile), undefined);
+
+  const cleared = resetFortiEvidence(identified, { allowDifferentSource: true });
+  assert.equal(cleared.fortiEvidence?.sourceSerial, undefined);
+  assert.equal(cleared.baseline.adminCertReviewed, undefined);
+  const result = generate(cleared);
+  assert.equal(result.previewBlocks.find(({ file }) => file === adminCertFile)?.cli, adminCertCli);
+  assert.equal(result.files.some(({ name }) => name === adminCertFile), false);
+});
+
+test("Syslog review stays with the same FortiGate while its CLI remains copyable on a new target", () => {
+  const input = project({ baseline: { syslogServer: "192.0.2.50", syslogReviewed: "yes" } });
+  const hostname = input.device.hostname;
+  const discovery = readFortiDiscovery(`${hostname} # show system dhcp server\nconfig system dhcp server\nend\n${hostname} #`,
+    { standaloneHost: hostname });
+  if (discovery.error !== undefined) assert.fail(discovery.error);
+  const sourceSerial = "FG201GTST0000001";
+  const identified = applyFortiEvidence(input, { ...discovery, sourceHost: hostname, sourceSerial }, []);
+  const reviewed = { ...identified, baseline: { ...identified.baseline, syslogReviewed: "yes" } };
+  const syslog = "03-syslog-tls.cli";
+  const cli = file(reviewed, syslog);
+  assert.ok(cli);
+  assert.equal(file(invalidateFortiPortRead(reviewed, sourceSerial, ["interfaces"]), syslog), cli);
+  for (const target of [identified, resetFortiEvidence(reviewed, { allowDifferentSource: true })]) {
+    assert.equal(target.baseline.syslogReviewed, undefined);
+    assert.equal(file(target, syslog), undefined);
+    assert.equal(generate(target).previewBlocks.find(({ file }) => file === syslog)?.cli, cli);
+  }
+});
+
+test("an invalid live Interfaces row leaves the verified certificate file and its checklist available", () => {
+  const input = project({ baseline: adminCertInput });
+  const reviewKey = generate(input).fortiAdminCert?.reviewKey;
+  assert.ok(reviewKey);
+  const reviewed = { ...input, baseline: { ...input.baseline, adminCertReviewed: reviewKey } };
+  const base = generate(reviewed);
+  const live = planLiveInterfaces(reviewed, base, { "fortigate-rows": [
+    { key: 0, row: { type: "port", ports: "port99", alias: "Office", cidr: "" } },
+  ] });
+  const result = resultWithLiveInterfaces(reviewed, base, live);
+  assert.ok(result.issues.some(({ path }) => path === "liveFortiRows.1"));
+  assert.equal(result.files.find(({ name }) => name === adminCertFile)?.text, adminCertCli);
+  const checklist = result.files.find(({ name }) => name === "review-checklist.md")?.text ?? "";
+  assert.match(checklist, /Nạp riêng `09-admin-https-cert\.cli`/);
+  assert.match(checklist, /đặt lại giá trị `admin-server-cert`/);
+});
+
+test("FortiGate HA previews the admin certificate immediately and requires a review for the current Primary and peer", () => {
+  const device = { ...project().device, model: "FG-100F", hostname: "lab-a" };
+  const deployment: FortiGateHaInput = {
+    kind: "fortigate-ha", peerHostname: "lab-b", groupName: "LAB", groupId: "40", sessionPickup: true,
+    heartbeat2: "port12", priorityA: "200", heartbeatPriority2: "80", wanPort: "", lanPort: "", haPrepReviewed: true,
+  };
+  const input = project({ device, deployment, baseline: adminCertInput });
+  const pending = generate(input);
+  assert.equal(pending.previewBlocks.find(({ file }) => file === adminCertFile)?.cli, adminCertCli);
+  assert.equal(pending.fortiAdminCert?.reviewKey, undefined);
+  assert.equal(pending.files.some(({ name }) => name === adminCertFile), false);
+
+  const haObservation = {
+    primary: "b" as const, serialA: "FG100FTST0000001", serialB: "FG100FTST0000002", hostnameA: "lab-a", hostnameB: "lab-b",
+    model: device.model, version: device.version, build: device.build, groupName: "LAB", groupId: "40", sessionPickup: true,
+    heartbeat: ["ha1", "port12"] as const,
+  };
+  const joined = { ...input, deployment: { ...deployment, haObservation } };
+  const reviewKey = generate(joined).fortiAdminCert?.reviewKey;
+  assert.ok(reviewKey);
+  const reviewed = { ...joined, baseline: { ...joined.baseline, adminCertReviewed: reviewKey } };
+  const result = generate(reviewed);
+  const exported = result.files.find(({ name }) => name === adminCertFile);
+  assert.equal(exported?.text, adminCertCli);
+  assert.match(exported?.detail ?? "", /Primary.*lab-b/);
+  assert.doesNotMatch(file(reviewed, "03-ha-cluster-baseline.cli") ?? "", /admin-server-cert/);
+  for (const changedObservation of [
+    { ...haObservation, primary: "a" as const },
+    { ...haObservation, serialA: "FG100FTST0000003" },
+    undefined,
+  ]) {
+    const changed = generate({ ...reviewed, deployment: { ...deployment, haObservation: changedObservation } });
+    assert.equal(changed.files.some(({ name }) => name === adminCertFile), false);
+    assert.equal(changed.previewBlocks.find(({ file }) => file === adminCertFile)?.cli, adminCertCli);
+  }
+});
+
+test("adopted FortiLink still allows review and export of the admin certificate without controller bootstrap", () => {
+  const device = { ...project().device, version: "7.6.8", build: "3744", hostname: "lab-direct" };
+  const switchId = "S124FTTEST000001";
+  const deployment: ManagedFortiLinkInput = {
+    kind: "fortilink-managed", switchModel: "FS-124F", switchVersion: "7.6.8", switchBuild: "1164",
+    fortigatePort: "x1", switchPort: "port25", switchId, vlans: "", ports: "", switchReviewed: true,
+    aggregate: { port: "x1", directApplied: true, hostname: device.hostname, ipv4: "169.254.1.1", mask: "255.255.255.0" },
+    observation: { switchId, switchVersion: "7.6.8", switchBuild: "1164" },
+  };
+  const input = project({ device, deployment, baseline: adminCertInput });
+  const planned = generate(input);
+  assert.equal(planned.previewBlocks.find(({ file }) => file === adminCertFile)?.cli, adminCertCli);
+  const reviewKey = planned.fortiAdminCert?.reviewKey;
+  assert.ok(reviewKey);
+  const reviewed = { ...input, baseline: { ...input.baseline, adminCertReviewed: reviewKey } };
+  const result = generate(reviewed);
+  assert.equal(result.files.find(({ name }) => name === adminCertFile)?.text, adminCertCli);
+  assert.equal(result.files.some(({ name }) => name === "02-fortilink-controller.cli"), false);
+  assert.equal(result.files.some(({ name }) => name === "01-fgt-baseline.cli"), false);
+});
+
+test("adopted FGCP FortiLink allows a certificate review only for the verified cluster", () => {
+  const device = { ...project().device, model: "FG-1801F", version: "7.6.8", build: "3744", hostname: "lab-ha-a" };
+  const deployment: FgcpFortiLinkInput = {
+    kind: "fgcp-fortilink", peerHostname: "lab-ha-b", groupName: "LAB-HQ", groupId: "54", sessionPickup: true,
+    a: { model: "FS-124F", uplink: "port25", secondaryUplink: "port26", isl: "port27", serial: "S124FTTEST000001", ports: "1-24,access,20" },
+    b: { model: "FS-148F-POE", uplink: "port49", secondaryUplink: "port50", isl: "port51", serial: "S148FTTEST000002", ports: "1-36,access,30" },
+    vlans: "20,USERS\n30,IOT", quarantineVlan: "quarantine", reviewed: true,
+    aggregate: { primary: "b", exactMembers: true, splitApplied: true, ipv4: "169.254.1.1", mask: "255.255.255.0", members: ["port25", "port26"] },
+    observation: { primary: "b", switchIdA: "S124FTTEST000001", switchIdB: "S148FTTEST000002", switchVersion: "7.6.8", switchBuild: "1164" },
+  };
+  const pending = project({ device, deployment, baseline: adminCertInput });
+  const result = generate(pending);
+  assert.equal(result.previewBlocks.find(({ file }) => file === adminCertFile)?.cli, adminCertCli);
+  assert.equal(result.fortiAdminCert?.reviewKey, undefined);
+  const haObservation = {
+    primary: "b" as const, serialA: "FG181FTLAB000001", serialB: "FG181FTLAB000002", hostnameA: device.hostname, hostnameB: deployment.peerHostname,
+    model: device.model, version: device.version, build: device.build, groupId: deployment.groupId, groupName: deployment.groupName, sessionPickup: true,
+  };
+  const adopted = project({ device, deployment: { ...deployment, haObservation }, baseline: adminCertInput });
+  const reviewKey = generate(adopted).fortiAdminCert?.reviewKey;
+  assert.ok(reviewKey);
+  const output = generate({ ...adopted, baseline: { ...adopted.baseline, adminCertReviewed: reviewKey } });
+  const certificate = output.files.find(({ name }) => name === adminCertFile);
+  assert.equal(certificate?.text, adminCertCli);
+  assert.match(certificate?.detail ?? "", /Primary lab-ha-b/);
+  assert.equal(output.files.some(({ name }) => name === "03-ha-cluster-baseline.cli"), false);
+});
+
+test("the verified Syslog file follows its own inputs and the availability of its selected DNS configuration", () => {
+  const baseline = { idleMinutes: "481", dnsPrimary: "192.0.2.53", dnsSecondary: "198.51.100.53", dnsTransport: "cleartext",
+    syslogServer: "192.0.2.50", syslogReviewed: "yes" };
+  const syslogFile = "03-syslog-tls.cli";
+  const ip = project({ baseline });
+  const good = project({ baseline: { ...baseline, idleMinutes: "7" } });
+  assert.ok(!file(ip, "01-baseline.cli"));
+  assert.match(file(good, "01-baseline.cli") ?? "", /set admintimeout 7/);
+  assert.match(file(ip, syslogFile) ?? "", /set server "192\.0\.2\.50"/);
+  assert.equal(file(ip, syslogFile), file(good, syslogFile));
+  const named = project({ baseline: { ...baseline, syslogServer: "collector.example.test" } });
+  assert.ok(!file(named, syslogFile));
+  assert.ok(!generate(named).previewBlocks.some(({ file }) => file === syslogFile));
+  assert.match(file(project({ baseline: { ...named.baseline, idleMinutes: "7" } }), syslogFile) ?? "", /collector\.example\.test/);
+});
+
+test("invalid FortiAnalyzer details and unresolved DNS withhold the requested baseline", () => {
+  const serial = "FAZ-VM0000000777";
+  for (const baseline of [
+    { fortianalyzerServer: "192.0.2.50" },
+    { fortianalyzerSerial: serial },
+    { fortianalyzerServer: "192.0.2.50", fortianalyzerSerial: "FVM000000000001" },
+    { fortianalyzerServer: "192.0.2.50", fortianalyzerSerial: `${serial}"\nend` },
+    { fortianalyzerServer: "faz.lab.example\n", fortianalyzerSerial: serial },
+    { fortianalyzerServer: "faz.lab.example", fortianalyzerSerial: serial, dnsPrimary: "192.0.2.53" },
+  ]) {
+    const result = generate(project({ baseline }));
+    assert.ok(!result.files.some(({ name }) => name === "01-baseline.cli"));
+    assert.ok(result.issues.some(({ path, severity }) => path.startsWith("baseline.fortianalyzer") && severity === "error"));
+    assert.ok(result.baselineItems.some(({ id, status }) => id === "logging" && status === "missing"));
+  }
+  const valid = generate(project({
+    baseline: { fortianalyzerServer: "faz.lab.example", fortianalyzerSerial: serial,
+      dnsPrimary: "192.0.2.53", dnsSecondary: "192.0.2.54", dnsTransport: "cleartext" },
+  }));
+  assert.match(valid.files[0].text, /config system dns[\s\S]*config log fortianalyzer setting[\s\S]*set server "faz\.lab\.example"/);
+  for (const serial of ["FL0000000007777", "FLG000000007777"]) {
+    assert.match(file(project({ baseline: { fortianalyzerServer: "192.0.2.50", fortianalyzerSerial: serial } }), "01-baseline.cli") ?? "",
+      /set certificate-verification enable/);
+  }
+});
+
+test("one NTP source generates valid synchronization commands and preserves the NTP server role", () => {
+  const result = generate(project({
+    baseline: { ntpPrimary: "192.0.2.123" },
+    fortiEvidence: { ntp: { listen: ["fortilink"], clientEgress: [], serverMode: "enable" } },
+  }));
+  const cli = result.files.find(({ name }) => name === "01-baseline.cli")?.text ?? "";
+  assert.match(cli, /config system ntp\n    set type custom\n    set ntpsync enable\n    config ntpserver\n        edit 1\n            set server "192\.0\.2\.123"/);
+  assert.doesNotMatch(cli, /server-mode|edit 2|undefined/);
+  assert.ok(result.issues.some(({ path, severity }) => path === "baseline.ntpPrimary" && severity === "warning"));
+  assert.ok(result.baselineItems.some(({ id, status }) => id === "ntp" && status === "emit"));
+});
+
+test("missing, unsafe and duplicate inputs withhold the requested baseline file", () => {
+  for (const baseline of [
+    { ntpSecondary: "ntp.example.test" },
     { ntpPrimary: "ntp.example.test", ntpSecondary: "NTP.Example.Test" },
     { ntpPrimary: 'ntp.example.test"\nend', ntpSecondary: "192.0.2.123" },
     { ntpPrimary: "192.0.2.123", ntpSecondary: "224.0.0.1" },
     { dnsPrimary: "192.0.2.53", dnsSecondary: "198.51.100.53" },
     { dnsPrimary: "192.0.2.53", dnsSecondary: "198.51.100.53", dnsTransport: "dot" },
+    { dnsPrimary: "192.0.2.53", dnsTransport: "cleartext" },
     { dnsPrimary: "192.0.2.53", dnsSecondary: "192.0.2.53", dnsTransport: "cleartext" },
   ]) {
     const result = generate(project({ baseline }));
-    assert.equal(result.files[0].text, fixture("hostname-only"));
+    assert.ok(!result.files.some(({ name }) => name === "01-baseline.cli"));
     assert.ok(result.issues.some(({ severity, section }) => severity === "error" && section === "baseline"));
   }
 });
@@ -272,7 +636,45 @@ test("NTP by name waits for a requested DNS block, while NTP by IPv4 is independ
   const dnsPrimary = "192.0.2.53";
   const ntpSecondary = "192.0.2.123";
   const blocked = generate(project({ baseline: { dnsPrimary, ntpPrimary: "ntp.example.test", ntpSecondary } }));
-  assert.equal(blocked.files[0].text, fixture("hostname-only"));
+  assert.ok(!blocked.files.some(({ name }) => name === "01-baseline.cli"));
+  assert.ok(blocked.issues.some(({ path }) => path === "baseline.ntpPrimary"));
   const independent = generate(project({ baseline: { dnsPrimary, ntpPrimary: "198.51.100.123", ntpSecondary } }));
-  assert.match(independent.files[0].text, /config system ntp/);
+  assert.ok(!independent.issues.some(({ path }) => path === "baseline.ntpPrimary"));
+  assert.ok(!independent.files.some(({ name }) => name === "01-baseline.cli"));
+});
+
+test("each catalog FortiOS release renders encrypted system DNS with certificate names", () => {
+  const seen = new Set<string>();
+  for (const device of devices.filter(({ fortios }) => fortios)) {
+    if (seen.has(device.version)) continue;
+    seen.add(device.version);
+    for (const transport of ["dot", "doh"]) {
+      const baseline = { dnsPrimary: "192.0.2.53", dnsSecondary: "198.51.100.53", dnsTransport: transport,
+        dnsServerHostnames: "dns-a.example.test dns-b.example.test", ntpPrimary: "time.example.test" };
+      const result = generate(project({ device: { ...device, hostname: "lab-fgt-01" }, baseline }));
+      assert.deepEqual(result.issues, [], device.version);
+      const cli = result.files.find(({ name }) => name === "01-baseline.cli")?.text ?? "";
+      assert.ok(cli.includes(`config system dns\n    set primary 192.0.2.53\n    set secondary 198.51.100.53\n    set protocol ${transport}\n    set server-hostname "dns-a.example.test" "dns-b.example.test"\nend\n`), device.version);
+      assert.doesNotMatch(cli, /cleartext|config system dns-server|ssl-certificate/);
+      assert.ok(cli.indexOf("config system dns\n") < cli.indexOf("config system ntp\n"));
+      assert.match(result.files.find(({ name }) => name === "review-checklist.md")?.text ?? "", /diagnose test application dnsproxy 3/);
+      assert.match(result.files.find(({ name }) => name === "00-preflight-readonly.txt")?.text ?? "", /show full-configuration system dns/);
+    }
+  }
+  assert.deepEqual([...seen].sort(), ["7.2.13", "7.4.12", "7.6.6", "7.6.7", "7.6.8", "8.0.0"]);
+});
+
+test("encrypted DNS rejects malformed hostnames and withholds dependent services", () => {
+  const baseline = { dnsPrimary: "192.0.2.53", dnsSecondary: "198.51.100.53", dnsTransport: "doh", ntpPrimary: "time.example.test" };
+  for (const dnsServerHostnames of ["", 'dns.example.test" end', "dns.example.test\n", "https://dns.example.test/dns-query",
+    "DNS.example.test dns.example.test", `${"a".repeat(63)}.${"b".repeat(63)}.test`,
+    "a.example.test b.example.test c.example.test d.example.test e.example.test"]) {
+    const result = generate(project({ baseline: { ...baseline, dnsServerHostnames } }));
+    assert.ok(!result.files.some(({ name }) => name === "01-baseline.cli"));
+    assert.ok(result.issues.some(({ path }) => path === "baseline.dnsServerHostnames"));
+    assert.ok(result.issues.some(({ path }) => path === "baseline.ntpPrimary"));
+  }
+  const cleartext = generate(project({ baseline: { ...baseline, dnsTransport: "cleartext", dnsServerHostnames: "dns.example.test" } }));
+  assert.deepEqual(cleartext.issues, []);
+  assert.doesNotMatch(cleartext.files[0].text, /server-hostname/);
 });

@@ -8,6 +8,7 @@ export interface SwitchInputFormat {
   syntax: PortSyntax;
   lag: LagSyntax;
   needsTaggedVlan?: boolean;
+  fixedLagLabel?: string;
 }
 
 const numericCsv: SwitchInputFormat = { syntax: "csv", lag: "csv-mode" };
@@ -15,6 +16,7 @@ const formats: Record<string, SwitchInputFormat> = {
   IOS: numericCsv,
   "IOS XE": numericCsv,
   "Catalyst 1200/1300": { syntax: "csv", lag: "csv-auto" },
+  VRP: { syntax: "csv", lag: "csv-auto", fixedLagLabel: "LACP (lacp-static)" },
   "NX-OS": numericCsv,
   FortiSwitchOS: { syntax: "csv", lag: "csv-mode", needsTaggedVlan: true },
   "AOS-CX": { syntax: "aos-cx", lag: "space-mode" },
@@ -31,6 +33,16 @@ export function switchInputFormat(os?: string): SwitchInputFormat | undefined {
 export function switchVlanLine(format: SwitchInputFormat, { id, name }: SwitchVlan): string {
   if (format.syntax === "junos") return `${name} ${id}`;
   return `${id}${format.syntax === "csv" ? "," : " "}${name}`;
+}
+
+export function switchPortExamples(format: SwitchInputFormat, selection: string, numbered?: string): string {
+  const primary = { id: "20", name: "USERS" };
+  const voice = { id: "30", name: "VOICE" };
+  const tagged = format.syntax === "junos" ? [primary, voice] : [voice];
+  const access = switchPortLine(format, selection, "access", primary, [], false);
+  const trunk = switchPortLine(format, selection, "trunk", primary, tagged, false);
+  const short = numbered && numbered !== selection ? ` Có thể nhập theo nhãn số, ví dụ ${switchPortLine(format, numbered, "access", primary, [], false)}.` : "";
+  return `Ví dụ theo model ${access} hoặc ${trunk}.${short} Dùng + giữa các cổng hoặc dải rời.`;
 }
 
 export interface SwitchMembership {

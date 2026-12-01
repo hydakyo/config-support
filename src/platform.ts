@@ -1,4 +1,5 @@
-import type { BaselineItem, Block, DeviceCatalogEntry, Issue, ProjectInput } from "./model.ts";
+import type { BaselineItem, Block, DeviceCatalogEntry, ExportFile, Issue, PreviewBlock, ProjectInput } from "./model.ts";
+import type { SanZoningReview } from "./sanZoningObservation.ts";
 
 export interface PlatformField {
   key: string;
@@ -30,13 +31,20 @@ export interface SwitchChoices {
   lag: SwitchLagChoices;
 }
 
+export function baselineControlStatus(controls: BaselineItem[], ready: boolean): BaselineItem[] {
+  return ready ? controls : controls.map((item) => item.status === "emit" ? { ...item, status: "missing" } : item);
+}
+
 export interface PlatformOutput {
   issues: Issue[];
   blocks: Block[];
+  files?: ExportFile[];
+  previewBlocks?: PreviewBlock[];
   preflight: string[];
   checks: string[];
   controls?: BaselineItem[];
   switching?: SwitchChoices;
+  sanZoningReview?: SanZoningReview;
 }
 
 export interface PlatformAdapter {

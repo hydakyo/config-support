@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
+import { generate } from "../src/generate.ts";
 import type { ProjectInput } from "../src/model.ts";
 import { fortiswitch } from "../src/platforms/fortiswitch.ts";
 
@@ -9,6 +10,30 @@ function project(platform: Record<string, string> = {}, device = fs124f): Projec
   return { device: { ...device, hostname: "lab-fsw-01" }, profile: "standard", baseline: {}, physical: [], aggregates: [], vlans: [],
     platform: { factoryReviewed: "yes", ...platform } };
 }
+
+test("standalone FortiSwitch previews valid VLAN and LACP while the management timeout is invalid", () => {
+  const design = { vlans: "20,Users", ports: "port1,access,20", lacp: "uplink,active,port25+port26,access,20" };
+  const ready = generate(project(design));
+  const network = ready.files.find(({ name }) => name === "02-interfaces.cli")?.text;
+  assert.ok(network);
+  for (const factoryReviewed of ["yes", ""]) {
+    const input = project({ ...design, timeout: "31", factoryReviewed });
+    const result = generate(input);
+    assert.ok(result.issues.some(({ path }) => path === "platform.timeout"));
+    const downloads = result.files.filter(({ name }) => name.endsWith(".cli"));
+    assert.deepEqual(downloads.map(({ name }) => name), factoryReviewed ? ["02-interfaces.cli"] : []);
+    const preview = result.previewBlocks.find(({ file }) => file === "02-interfaces.cli")?.cli;
+    assert.equal(downloads[0]?.text ?? preview, network);
+    assert.ok(!result.previewBlocks.some(({ file }) => file === "01-baseline.cli"));
+
+    const invalidPort = generate(project({ ...input.platform, ports: "port29,access,20" }));
+    assert.deepEqual(invalidPort.previewBlocks, []);
+    assert.ok(!invalidPort.files.some(({ name }) => name.endsWith(".cli")));
+    const invalidHost = generate({ ...input, device: { ...input.device, hostname: "" } });
+    assert.deepEqual(invalidHost.previewBlocks, []);
+    assert.ok(!invalidHost.files.some(({ name }) => name.endsWith(".cli")));
+  }
+});
 
 test("FortiSwitch expands access and trunk ranges to native/tagged configuration for each eligible port", () => {
   const design = { vlans: "20,Users\n30,Native", lacp: "uplink,active,port27+port28,trunk,20+30,30" };
@@ -41,10 +66,14 @@ test("FortiSwitch blocks reserved, out-of-model and overlapping range members", 
   }
 });
 
-test("FortiSwitch registers exact standalone 7.6.6 build 1137 profiles", () => {
-  assert.deepEqual(fortiswitch.devices.map(({ model, version, build, os }) => [model, version, build, os]),
-    ["FS-124F", "FS-148F", "FS-124F-POE", "FS-124F-FPOE", "FS-148F-POE", "FS-148F-FPOE", "FS-124G", "FS-124G-FPOE"]
-      .map((model) => [model, "7.6.6", "1137", "FortiSwitchOS"]));
+test("FortiSwitch registers exact standalone builds and adds the 108F family on 7.6.8", () => {
+  const existing = ["FS-124F", "FS-148F", "FS-124F-POE", "FS-124F-FPOE", "FS-148F-POE", "FS-148F-FPOE", "FS-124G", "FS-124G-FPOE"];
+  const campus = ["FS-224E", "FS-224E-POE", "FS-248E-POE", "FS-248E-FPOE", "FS-424E", "FS-424E-POE", "FS-424E-FPOE",
+    "FS-424E-FIBER", "FS-448E", "FS-448E-POE", "FS-448E-FPOE"];
+  assert.deepEqual(fortiswitch.devices.map(({ model, version, build, os }) => [model, version, build, os]), [
+    ...[...existing, ...campus].map((model) => [model, "7.6.6", "1137", "FortiSwitchOS"]),
+    ...[...existing, "FS-108F", "FS-108F-POE", "FS-108F-FPOE", ...campus].map((model) => [model, "7.6.8", "1164", "FortiSwitchOS"]),
+  ]);
   for (const [device, copper] of [[fs124f, 24], [fs148f, 48]] as const) {
     assert.equal(device.ports.length, copper + 4);
     assert.ok(device.ports.every(({ name, media, lacp }, index) => name === `port${index + 1}` && lacp &&
@@ -52,6 +81,47 @@ test("FortiSwitch registers exact standalone 7.6.6 build 1137 profiles", () => {
   }
   assert.equal(fortiswitch.generate(project({}, { ...fs124f, build: "1136" }), fs124f).blocks.length, 0);
   assert.equal(fortiswitch.generate(project({}, fs148f), fs124f).blocks.length, 0);
+});
+
+test("FortiSwitch 2xxE and 4xxE keep dedicated management and unlike media out of data LACP", () => {
+  for (const [model, accessCount, accessMedia, uplinkMedia] of [
+    ["FS-224E-POE", 24, "RJ45", "SFP"], ["FS-248E-FPOE", 48, "RJ45", "SFP"],
+    ["FS-424E-FIBER", 24, "SFP", "SFP+"], ["FS-448E-POE", 48, "RJ45", "SFP+"],
+  ] as const) {
+    const device = fortiswitch.devices.find((entry) => entry.model === model && entry.version === "7.6.8")!;
+    const data = device.ports.filter(({ physical }) => physical);
+    const max = accessCount + 4;
+    assert.equal(data.length, max, model);
+    assert.ok(data.every(({ name, media }, index) => name === `port${index + 1}` &&
+      media.endsWith(index < accessCount ? accessMedia : uplinkMedia)), model);
+    assert.ok(device.ports.some(({ name, physical, vlan, lacp }) => name === "mgmt" && !physical && !vlan && !lacp), model);
+    const design = { vlans: "20,USERS", ports: `1-${accessCount},access,20`, lacp: `uplink,active,port${max - 1}+port${max},access,20` };
+    const ready = fortiswitch.generate(project(design, device), device);
+    const preview = fortiswitch.generate(project({ ...design, factoryReviewed: "" }, device), device);
+    assert.deepEqual(ready.issues, [], model);
+    assert.equal(preview.previewBlocks?.find(({ file }) => file === "02-interfaces.cli")?.cli,
+      ready.blocks.find(({ file }) => file === "02-interfaces.cli")?.cli, model);
+    for (const patch of [{ ports: `1-${max + 1},access,20` }, { ports: "mgmt,access,20" },
+      { ports: "", lacp: `uplink,active,port${accessCount}+port${max},access,20` }]) {
+      const blocked = fortiswitch.generate(project({ ...design, ...patch }, device), device);
+      assert.deepEqual(blocked.blocks.map(({ file }) => file), ["01-baseline.cli"], model);
+    }
+  }
+});
+
+test("108F standalone uses its ten verified ports and keeps the 7.6.8 readiness checks", () => {
+  const device = fortiswitch.devices.find(({ model }) => model === "FS-108F-POE")!;
+  assert.equal(device.ports.length, 10);
+  assert.ok(device.ports.every(({ media }, index) => media.endsWith(index < 8 ? "RJ45" : "SFP")));
+  const design = { vlans: "20,Users", ports: "1-8,access,20", lacp: "uplink,active,port9+port10,access,20" };
+  const result = fortiswitch.generate(project(design, device), device);
+  assert.deepEqual(result.issues, []);
+  assert.match(result.blocks[1].cli, /set members "port9" "port10"[\s\S]*edit "port8"/);
+  assert.ok(result.checks.some((line) => line.includes("1164")));
+  assert.ok(result.checks.some((line) => line.includes("65 W")));
+  assert.ok(result.checks.some((line) => line.includes("VLAN 1")));
+  const invalid = fortiswitch.generate(project({ ...design, ports: "1-11,access,20" }, device), device);
+  assert.deepEqual(invalid.blocks.map(({ file }) => file), ["01-baseline.cli"]);
 });
 
 test("FortiSwitch distinguishes PoE ranges from data media and emits valid LACP across power classes", () => {

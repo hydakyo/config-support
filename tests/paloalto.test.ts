@@ -434,6 +434,13 @@ test("PAN-OS factory cleanup is explicit, scoped to the known virtual wire and o
     "delete network interface ethernet ethernet1/2", "exit", "",
   ].join("\n"));
   assert.ok(result.preflight.includes("show network virtual-wire default-vwire"));
+  for (const vwireConfirmed of ["", "yes"]) {
+    const invalidDns = project({ layer3, defaults: "removeFactoryVwire", vwireConfirmed, dnsPrimary: "bad!" });
+    assert.ok(invalidDns.issues.some(({ path }) => path === "platform.dnsPrimary"));
+    assert.deepEqual(invalidDns.blocks, vwireConfirmed ? result.blocks.filter(({ file }) => file !== "01-baseline.cli") : []);
+    assert.equal(invalidDns.previewBlocks?.find(({ file }) => file === "02-interfaces.cli")?.cli, result.blocks[2].cli);
+    assert.ok(!invalidDns.previewBlocks?.some(({ file }) => file === "00-factory-cleanup.cli"));
+  }
   const invalid = project({ layer3: "ethernet1/100 192.0.2.1/24 trust", defaults: "removeFactoryVwire", vwireConfirmed: "yes" });
   assert.deepEqual(invalid.blocks.map(({ file }) => file), ["01-baseline.cli"]);
 });
@@ -518,6 +525,16 @@ test("PAN-OS network errors preserve baseline and reject unsafe or conflicting r
     assert.ok(result.issues.some(({ path }) => path === `platform.${key}`), key);
     assert.deepEqual(result.blocks.map(({ file }) => file), ["01-baseline.cli"]);
   }
+});
+
+test("Standalone PAN-OS previews valid network before candidate verification", () => {
+  const layer3 = "ethernet1/3 192.0.2.1/24 trust";
+  const pending = project({ layer3 });
+  assert.ok(pending.issues.some(({ path }) => path === "platform.defaults"));
+  assert.deepEqual(pending.blocks.map(({ file }) => file), ["01-baseline.cli"]);
+  assert.equal(pending.previewBlocks?.find(({ file }) => file === "02-interfaces.cli")?.cli,
+    project({ layer3, defaults: "reviewed" }).blocks.find(({ file }) => file === "02-interfaces.cli")?.cli);
+  assert.equal(project({ layer3: "ethernet1/9 192.0.2.1/24 trust" }).previewBlocks, undefined);
 });
 
 test("PAN-OS baseline rejects malformed DNS/NTP and hostname without emitting partial CLI", () => {

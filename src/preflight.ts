@@ -17,7 +17,8 @@ export function physicalPortsUsed(interfaces: ValidInterface[]): string[] {
   return [...targets].sort();
 }
 
-export function preflightCommands(interfaces: ValidInterface[], factory = false, fortilink = false, hardwareRevision = false, vm?: "private" | "public"): string {
+export function preflightCommands(interfaces: ValidInterface[], factory = false, fortilink = false,
+  hardwareRevision = false, vm?: "private" | "public", baselineCommands: string[] = []): string {
   const commands = ["get system status"];
   if (hardwareRevision) commands.push("get hardware status");
   const targets = physicalPortsUsed(interfaces);
@@ -46,5 +47,5 @@ export function preflightCommands(interfaces: ValidInterface[], factory = false,
   for (const port of targets) {
     commands.push(`diagnose sys cmdb refcnt show system.interface.name ${port}`);
   }
-  return [...new Set(commands)].join("\n") + "\n";
+  return [...new Set([...commands, ...baselineCommands])].join("\n") + "\n";
 }

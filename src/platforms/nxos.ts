@@ -1,6 +1,6 @@
 import type { BaselineItem, Block, DeviceCatalogEntry, Issue, ProjectInput, Source } from "../model.ts";
 import type { PlatformAdapter, PlatformOutput } from "../platform.ts";
-import { resolvePortSelection } from "../portRange.ts";
+import { portNameMap, resolvePortSelection } from "../portRange.ts";
 import { integerInRange, isUnicastIpv4, parseCidr, validHostname, type ParsedAddress } from "../validator.ts";
 
 const ciscoDocs = "https://www.cisco.com/c/en/us/td/docs";
@@ -36,7 +36,7 @@ function releaseDocs({ train, releaseSlug, scaleSlug }: (typeof releases)[number
 }
 
 const fxReleases = ["10.4(8)M", "10.6(4)M"] as const;
-const models: { model: string; downlink: string; uplink: string; uplinks: number; maxSvis: number;
+const models: { model: string; downlink?: string; uplink: string; uplinks: number; maxSvis: number;
   hardware: string; versions: readonly (typeof releases)[number]["version"][]; hardwareCheck?: string }[] = [
   {
     model: "N9K-C93180YC-FX3", downlink: "SFP28 · 100M/1/10/25 GbE", uplink: "QSFP28 · 10/25/40/50/100 GbE",
@@ -60,14 +60,25 @@ const models: { model: string; downlink: string; uplink: string; uplinks: number
     hardware: `${ciscoDocs}/switches/datacenter/nexus9000/hw/n93180ycex_hig/guide/b_n93180ycex_nxos_mode_hardware_install_guide/b_n93180ycex_nxos_mode_hardware_install_guide_chapter_01.html`,
   },
   {
+    model: "N9K-C93108TC-EX", downlink: "BASE-T · 100M/1/10 GbE", uplink: "QSFP28 · 40/100 GbE",
+    uplinks: 6, maxSvis: 1000, versions: ["10.3(9)M"],
+    hardware: `${ciscoDocs}/switches/datacenter/nexus9000/hw/n93108tcex_hig/guide/b_c93108tcex_nxos_mode_hardware_install_guide/b_c93108tcex_nxos_mode_hardware_install_guide_chapter_01.html`,
+  },
+  {
     model: "N9K-C93240YC-FX2", downlink: "SFP28 · 1/10/25 GbE", uplink: "QSFP28 · 40/100 GbE",
     uplinks: 12, maxSvis: 1000, versions: fxReleases,
     hardware: `${ciscoDocs}/switches/datacenter/nexus9000/hw/n93240ycfx2_hig/guide/b_n93240YC-FX2_nxos_hardware_installation_guide/b_n93240YC-FX2_nxos_hardware_installation_guide_chapter_01.html`,
     hardwareCheck: "Kiểm tra Ethernet1/49–60 theo cấu hình cổng thực tế. Nếu dùng module SFP-10G-T-X, đối chiếu giới hạn vị trí và module liền kề theo chiều airflow trong tài liệu phần cứng.",
   },
+  {
+    model: "N9K-C9336C-FX2", uplink: "QSFP28 · 40/100 GbE",
+    uplinks: 36, maxSvis: 1000, versions: fxReleases,
+    hardware: `${ciscoDocs}/switches/datacenter/nexus9000/hw/n9336cfx2_hig/guide/b_n9336cFX2_nxos_hardware_installation_guide/b_n9336cFX2_nxos_hardware_installation_guide_chapter_01.html`,
+  },
 ];
 
 const devices = models.flatMap(({ model, downlink, uplink, uplinks, maxSvis, hardware, versions, hardwareCheck }) => {
+  const downlinks = downlink ? 48 : 0;
   return releases.filter(({ version }) => versions.includes(version)).map((release) => {
     const docs = releaseDocs(release);
     const sources: Source[] = [
@@ -88,12 +99,15 @@ const devices = models.flatMap(({ model, downlink, uplink, uplinks, maxSvis, har
     const catalog: DeviceCatalogEntry = {
       vendor: "cisco", os: "NX-OS", model, version: release.version, build: "",
       product: `Nexus ${model}`,
-      ports: Array.from({ length: 48 + uplinks }, (_, index) => ({
-        name: `Ethernet1/${index + 1}`, label: `${index + 1}`,
-        media: index < 48 ? downlink : uplink,
-        role: index < 48 ? "Downlink" : "Uplink", physical: true, lacp: true, vlan: true,
-        verification: "Cổng vật lý, không breakout. Đối chiếu tốc độ theo cáp, module và transceiver.",
-      })),
+      ports: Array.from({ length: downlinks + uplinks }, (_, index) => {
+        const isDownlink = downlink !== undefined && index < downlinks;
+        return {
+          name: `Ethernet1/${index + 1}`, label: `${index + 1}`,
+          media: isDownlink ? downlink : uplink,
+          role: isDownlink ? "Downlink" : "Uplink", physical: true, lacp: true, vlan: true,
+          verification: "Cổng vật lý, không breakout. Đối chiếu tốc độ theo cáp, module và transceiver.",
+        };
+      }),
       reservedNames: ["mgmt0"],
       sources,
     };
@@ -103,7 +117,7 @@ const devices = models.flatMap(({ model, downlink, uplink, uplinks, maxSvis, har
 
 type Report = (key: string, message: string, line?: number) => void;
 
-function rows(raw: string, field: string, report: Report): { row: number; values: string[] }[] {
+export function nxosRows(raw: string, field: string, report: Report): { row: number; values: string[] }[] {
   const normalized = raw.replace(/\r\n/g, "\n");
   if (/[^\x20-\x7e\n]/.test(normalized)) {
     report(field, "Dùng ký tự ASCII in được và mỗi mục trên một dòng.");
@@ -125,7 +139,8 @@ function servers(raw: string, max: number, field: string, report: Report): strin
   return addresses;
 }
 
-function switchport(mode: string, vlans: string, native: string, declared: Map<string, VlanConfig>): { lines: string[]; vlanCount: number } | undefined {
+export function nxosSwitchport(mode: string, vlans: string, native: string,
+  declared: Pick<ReadonlyMap<string, unknown>, "has">): { lines: string[]; vlanCount: number } | undefined {
   if (mode === "access" && !native && declared.has(vlans)) {
     return { lines: [" switchport", " switchport mode access", ` switchport access vlan ${vlans}`], vlanCount: 1 };
   }
@@ -150,7 +165,7 @@ interface VlanConfig {
 function networkCommands(input: Record<string, string>, { catalog: device, maxSvis }: (typeof devices)[number], report: Report) {
   const vlans = new Map<string, VlanConfig>();
   const names = new Set(["default"]);
-  for (const { row, values } of rows(input.vlans ?? "", "vlans", report)) {
+  for (const { row, values } of nxosRows(input.vlans ?? "", "vlans", report)) {
     const [id, name = "", cidr = ""] = values;
     const address = parseCidr(cidr);
     if (values.length > 3 || !integerInRange(id, 2, 3967) || !/^[A-Za-z0-9]{1,32}$/.test(name) ||
@@ -172,8 +187,8 @@ function networkCommands(input: Record<string, string>, { catalog: device, maxSv
   if ([...vlans.values()].filter(({ address }) => address).length >= maxSvis) {
     report("vlans", `Tối đa ${maxSvis - 1} SVI tùy chỉnh, dành một SVI cho VLAN 1 trong giới hạn ${maxSvis} của ${device.model}.`);
   }
-  const ports = new Map(device.ports.map(({ name, media }) => [name, media]));
-  const eligibleNames = new Map(device.ports.filter(({ physical, vlan }) => physical && vlan).map(({ name }) => [name, name]));
+  const ports = new Map(device.ports.map((port) => [port.name, port]));
+  const eligibleNames = portNameMap(device.ports);
   const used = new Set<string>();
   const portCommands: string[] = [];
   const enablePorts: string[] = [];
@@ -181,10 +196,10 @@ function networkCommands(input: Record<string, string>, { catalog: device, maxSv
   let logicalPorts = 0;
   const validDescription = (description: string) => /^[A-Za-z0-9_. -]{0,64}$/.test(description);
   const descriptionLine = (description: string) => description ? [` description ${description}`] : [];
-  for (const { row, values } of rows(input.ports ?? "", "ports", report)) {
+  for (const { row, values } of nxosRows(input.ports ?? "", "ports", report)) {
     const [selection, mode, id = "", native = "", description = ""] = values;
-    const selectedPorts = resolvePortSelection(selection, eligibleNames);
-    const config = switchport(mode, id, native, vlans);
+    const selectedPorts = resolvePortSelection(selection, eligibleNames, device.os);
+    const config = nxosSwitchport(mode, id, native, vlans);
     if (typeof selectedPorts === "string") {
       report("ports", `Dòng ${row}: ${selectedPorts} Model này có Ethernet1/1–${ports.size}.`, row);
       continue;
@@ -210,15 +225,24 @@ function networkCommands(input: Record<string, string>, { catalog: device, maxSv
   const groups = new Set<string>();
   const aggregateCommands: string[] = [];
   const enableAggregates: string[] = [];
-  for (const { row, values } of rows(input.lacp ?? "", "lacp", report)) {
+  for (const { row, values } of nxosRows(input.lacp ?? "", "lacp", report)) {
     const [id, lacpMode, spec = "", mode, vlanIds = "", native = "", description = ""] = values;
-    const config = switchport(mode, vlanIds, native, vlans);
-    const members = spec.split("+");
+    const selection = resolvePortSelection(spec, eligibleNames, device.os);
+    if (typeof selection === "string") {
+      report("lacp", `Dòng ${row}: ${selection}`, row);
+      continue;
+    }
+    const { names: members } = selection;
+    const conflict = members.find((member) => used.has(member));
+    if (conflict) {
+      report("lacp", `Dòng ${row}: cổng ${conflict} đã được gán ở cấu hình access/trunk hoặc nhóm LACP khác.`, row);
+      continue;
+    }
+    const config = nxosSwitchport(mode, vlanIds, native, vlans);
     if (values.length > 7 || !integerInRange(id, 1, 4096) || groups.has(id) ||
       (lacpMode !== "active" && lacpMode !== "passive") || !config ||
-      members.length < 2 || members.length > 16 || new Set(members).size !== members.length ||
-      members.some((member) => used.has(member) || !ports.has(member)) ||
-      new Set(members.map((member) => ports.get(member))).size !== 1 || !validDescription(description)) {
+      members.length < 2 || members.length > 16 || members.some((member) => !ports.get(member)?.lacp) ||
+      new Set(members.map((member) => ports.get(member)?.media)).size !== 1 || !validDescription(description)) {
       report("lacp", `Dòng ${row}: chọn ID 1–4096 chưa dùng, active/passive, 2–16 cổng cùng loại chưa gán và VLAN hợp lệ.`, row);
       continue;
     }
@@ -267,14 +291,21 @@ function networkCommands(input: Record<string, string>, { catalog: device, maxSv
   };
 }
 
-function block(title: string, lines: string[], file?: Block["file"]): Block {
+export function nxosBlock(title: string, lines: string[], file?: Block["file"]): Block {
   return { title, file, cli: ["configure terminal", ...lines, "end", ""].join("\n") };
 }
 
+function nxosProfile(target: Pick<DeviceCatalogEntry, "vendor" | "model" | "version" | "build">) {
+  return devices.find(({ catalog }) => catalog.vendor === target.vendor && catalog.model === target.model &&
+    catalog.version === target.version && catalog.build === target.build);
+}
+
+export function nxosSviLimit(target: DeviceCatalogEntry) {
+  return nxosProfile(target)?.maxSvis;
+}
+
 function generate(input: ProjectInput, target: DeviceCatalogEntry): PlatformOutput {
-  const match = devices.find(({ catalog }) =>
-    catalog.vendor === input.device.vendor && catalog.model === input.device.model &&
-    catalog.version === input.device.version && catalog.build === input.device.build);
+  const match = nxosProfile(input.device);
   if (!match || target.vendor !== match.catalog.vendor || target.os !== match.catalog.os ||
     target.model !== match.catalog.model || target.version !== match.catalog.version || target.build !== match.catalog.build) {
     return { issues: [{ path: "device.version", message: "Tổ hợp Nexus/NX-OS này chưa hỗ trợ.", severity: "error", section: "device" }],
@@ -287,7 +318,8 @@ function generate(input: ProjectInput, target: DeviceCatalogEntry): PlatformOutp
   const report = (section: Issue["section"]): Report => (key, message, line) =>
     issues.push({ path: `platform.${key}`, section, message, severity: "error", ...(line === undefined ? {} : { line }) });
   const hostname = input.device.hostname;
-  if (!validHostname(hostname)) {
+  const hostnameValid = validHostname(hostname);
+  if (!hostnameValid) {
     issues.push({ path: "device.hostname", section: "device", severity: "error", message: "Nhập hostname 1–24 ký tự ASCII, chữ, số và dấu gạch ngang." });
   }
   const baselineError = report("baseline");
@@ -309,14 +341,17 @@ function generate(input: ProjectInput, target: DeviceCatalogEntry): PlatformOutp
       else lines.push(`ip name-server ${dns.join(" ")}`);
     }
     for (const address of ntp) lines.push(`ntp server ${address} use-vrf ${vrf}`);
-    blocks.push(block("Cisco · Baseline NX-OS", lines));
+    blocks.push(nxosBlock("Cisco · Baseline NX-OS", lines));
   }
   const { commands: network, switching } = networkCommands(values, match, report("interfaces"));
   if (network.length && values.factoryReviewed !== "yes") {
     report("interfaces")("factoryReviewed", "Xác nhận Nexus độc lập, cổng và VLAN đã đối chiếu, cáp dữ liệu chưa kết nối.");
   }
-  const networkReady = baselineReady && network.length > 0 && !issues.some(({ section }) => section === "interfaces");
-  if (networkReady) blocks.push(block("Cisco · VLAN, LACP và SVI NX-OS", network, "02-interfaces.cli"));
+  const networkReady = hostnameValid && network.length > 0 && !issues.some(({ section }) => section === "interfaces");
+  const networkDesigned = hostnameValid && network.length > 0 &&
+    !issues.some(({ section, path }) => section === "interfaces" && path !== "platform.factoryReviewed");
+  const networkBlock = networkDesigned ? nxosBlock("Cisco · VLAN, LACP và SVI NX-OS", network, "02-interfaces.cli") : undefined;
+  if (networkReady && networkBlock) blocks.push(networkBlock);
   const status = baselineReady ? "emit" : "missing";
   const controls: BaselineItem[] = [
     { id: "nx-hostname", code: "NX-SYS-01", group: "Thiết bị", label: "Hostname", value: hostname || "Chưa nhập",
@@ -345,6 +380,7 @@ function generate(input: ProjectInput, target: DeviceCatalogEntry): PlatformOutp
   ];
   return {
     issues, blocks, controls, switching,
+    ...(networkBlock && !networkReady ? { previewBlocks: [{ ...networkBlock, file: "02-interfaces.cli" }] } : {}),
     preflight: ["show version", "show inventory", "show interface status", "show vlan brief",
       "show port-channel summary", "show feature", "show vrf"],
     checks: [
@@ -375,9 +411,9 @@ export const nxos: PlatformAdapter = {
     { key: "vlans", label: "VLAN và SVI NX-OS", section: "interfaces", multiline: true,
       hint: "Mỗi dòng ID,Tên[,IPv4/CIDR]. Ví dụ 20,Users,192.0.2.1/24 hoặc 30,Native." },
     { key: "ports", label: "Cổng access/trunk NX-OS", section: "interfaces", multiline: true,
-      hint: "Cổng hoặc dải,mode,VLAN[+VLAN][,native][,mô tả]. Ví dụ Ethernet1/1-4,access,20 hoặc Ethernet1/5-6,trunk,20+30,30,Uplink." },
+      hint: "Cổng hoặc dải,mode,VLAN[+VLAN][,native][,mô tả]." },
     { key: "lacp", label: "Nhóm LACP NX-OS", section: "interfaces", multiline: true,
-      hint: "ID,active/passive,member+member,mode,VLAN[+VLAN],native[,mô tả]. Ví dụ 10,active,Ethernet1/1+Ethernet1/2,trunk,20+30,30,Uplink." },
+      hint: "ID,active/passive,cổng hoặc dải,mode,VLAN[+VLAN][,native][,mô tả]. Ví dụ 10,active,1-2,trunk,20+30,30. Dùng + giữa các cổng hoặc dải rời." },
     { key: "factoryReviewed", label: "Xác nhận cổng NX-OS", section: "interfaces",
       options: [{ value: "yes", label: "Đã đối chiếu Nexus độc lập, cổng, VLAN và cáp dữ liệu" }] },
   ],

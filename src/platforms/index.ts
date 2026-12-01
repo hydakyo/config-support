@@ -10,8 +10,13 @@ import { comware } from "./comware.ts";
 import { nxos } from "./nxos.ts";
 import { arista } from "./arista.ts";
 import { fortiswitch } from "./fortiswitch.ts";
+import { san } from "./san.ts";
+import { asa } from "./asa.ts";
+import { gaia } from "./gaia.ts";
+import { srx } from "./srx.ts";
+import { huawei } from "./huawei.ts";
 
-export const adapters: PlatformAdapter[] = [paloalto, cisco, catalystSmart, nxos, aruba, aosswitch, comware, juniper, arista, fortiswitch];
+export const adapters: PlatformAdapter[] = [paloalto, cisco, catalystSmart, nxos, aruba, aosswitch, comware, juniper, arista, fortiswitch, san, asa, gaia, srx, huawei];
 
 export function findAdapter(device: Pick<DeviceInput, "vendor" | "model" | "version" | "build">) {
   return adapters.find((adapter) => adapter.devices.some((entry) =>

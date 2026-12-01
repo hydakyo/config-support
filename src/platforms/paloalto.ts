@@ -1,6 +1,7 @@
 import type { BaselineItem, DeviceCatalogEntry, Issue, Port, ProjectInput, Source } from "../model.ts";
 import type { PlatformAdapter, PlatformOutput } from "../platform.ts";
-import { integerInRange, isFqdn, isUnicastIpv4, parseCidr, validHostname } from "../validator.ts";
+import { baselineControlStatus } from "../platform.ts";
+import { integerInRange, isFqdn, isUnicastIpv4, parseCidr, validHostname, type ParsedAddress } from "../validator.ts";
 
 const docs = "https://docs.paloaltonetworks.com";
 const frontPanel = `${docs}/hardware/pa-400-hardware-reference/pa-400-firewall-overview/pa-400-front-panel`;
@@ -336,13 +337,13 @@ const timezones = [
   { value: "Asia/Ho_Chi_Minh", label: "Việt Nam · Asia/Ho_Chi_Minh" },
   { value: "Asia/Singapore", label: "Singapore · Asia/Singapore" },
 ];
-const configure = (commands: string[]) => ["configure", ...commands, "exit", ""].join("\n");
+export const panosCandidate = (commands: readonly string[]) => ["configure", ...commands, "exit", ""].join("\n");
 const cfgSystem = "set deviceconfig system";
 const cfgManagement = "set deviceconfig setting management";
 const cfgPassword = "set mgt-config password-complexity";
 const cfgInterface = "set network interface";
 const factoryPorts = ["ethernet1/1", "ethernet1/2"];
-const factoryVirtualWireCommands = [
+export const panosFactoryVirtualWireCommands = [
   "delete rulebase security rules rule1",
   "delete network virtual-wire default-vwire",
   "delete zone trust",
@@ -351,7 +352,7 @@ const factoryVirtualWireCommands = [
 ];
 const objectName = (value: string) => /^[a-zA-Z][a-zA-Z0-9_-]{0,30}(?![\s\S])/.test(value);
 
-type Report = (key: string, message: string, line?: number) => void;
+type Report = (key: string, message: string, line?: number, requiresVerification?: true) => void;
 
 function rows(value: string) {
   return value.split(/\r?\n/).flatMap((line, index) => {
@@ -360,29 +361,31 @@ function rows(value: string) {
   });
 }
 
-function baseline(input: ProjectInput, device: DeviceCatalogEntry, report: Report): { commands: string[]; controls: BaselineItem[] } {
-  const { hostname } = input.device;
+export function renderPanosBaseline(input: ProjectInput, device: DeviceCatalogEntry, report: Report,
+  includePasswordPolicy = true, hostname: string | null = input.device.hostname) {
   const fields = input.platform ?? {};
   const idle = fields.idleMinutes || "10";
   const timezone = fields.timezone || "";
   const audit = fields.auditSyslog || "";
-  if (!validHostname(hostname)) report("hostname", "Hostname cần là tên ASCII hợp lệ, từ 1 đến 24 ký tự.");
+  if (hostname !== null && !validHostname(hostname)) report("hostname", "Hostname cần là tên ASCII hợp lệ, từ 1 đến 24 ký tự.");
   if (!integerInRange(idle, 1, 1440)) report("idleMinutes", "Idle timeout phải là số nguyên từ 1 đến 1440 phút.");
   if (timezone && !timezones.some(({ value }) => value === timezone)) report("timezone", "Múi giờ không nằm trong danh sách đã đối chiếu.");
   if (audit && !objectName(audit)) report("auditSyslog", "Nhập tên Syslog Server Profile đã kiểm tra. Dùng chữ cái đầu và tối đa 31 ký tự chữ, số, gạch dưới hoặc gạch ngang.");
   const commands = [
-    `${cfgSystem} hostname ${hostname}`,
+    ...(hostname === null ? [] : [`${cfgSystem} hostname ${hostname}`]),
     `${cfgManagement} idle-timeout ${idle}`,
     `${cfgManagement} admin-lockout failed-attempts 5`,
     `${cfgManagement} admin-lockout lockout-time 10`,
     `${cfgSystem} service disable-http yes`,
     `${cfgSystem} service disable-telnet yes`,
-    `${cfgPassword} enabled yes`,
-    `${cfgPassword} minimum-length 14`,
-    `${cfgPassword} minimum-uppercase-letters 1`,
-    `${cfgPassword} minimum-lowercase-letters 1`,
-    `${cfgPassword} minimum-numeric-letters 1`,
-    `${cfgPassword} minimum-special-characters 1`,
+    ...(includePasswordPolicy ? [
+      `${cfgPassword} enabled yes`,
+      `${cfgPassword} minimum-length 14`,
+      `${cfgPassword} minimum-uppercase-letters 1`,
+      `${cfgPassword} minimum-lowercase-letters 1`,
+      `${cfgPassword} minimum-numeric-letters 1`,
+      `${cfgPassword} minimum-special-characters 1`,
+    ] : []),
   ];
   if (timezone) commands.push(`${cfgSystem} timezone ${timezone}`);
   if (audit && objectName(audit)) {
@@ -438,7 +441,8 @@ function baseline(input: ProjectInput, device: DeviceCatalogEntry, report: Repor
   };
 }
 
-function interfaces(input: ProjectInput, device: DeviceCatalogEntry, report: Report): string[] {
+export function renderPanosInterfaces(input: ProjectInput, device: DeviceCatalogEntry, report: Report,
+  checkSubnet?: (key: string, name: string, address: ParsedAddress, line: number) => void): string[] {
   const fields = input.platform ?? {};
   const cloud = panCloud(device);
   const azure = device.cloudProvider === "Azure";
@@ -455,17 +459,17 @@ function interfaces(input: ProjectInput, device: DeviceCatalogEntry, report: Rep
   }
   if (!physicalRows.length && !aggregateRows.length && !vlanRows.length) return [];
   if (cloud) {
-    if (fields.defaults !== "reviewed") report("defaults", `Xác nhận candidate, MAC và IPv4/subnet của từng ${cloud.nic} đã gắn.`);
+    if (fields.defaults !== "reviewed") report("defaults", `Xác nhận candidate, MAC và IPv4/subnet của từng ${cloud.nic} đã gắn.`, undefined, true);
     if (aggregateRows.length) report("aggregate", "Profile cloud chỉ xuất Ethernet Layer 3 trực tiếp cho cổng đã gắn.");
     if (vlanRows.length) report("subinterfaces", "Profile cloud chỉ xuất Layer 3 trực tiếp trên ENI/VNIC của mô hình standalone.");
     if (azure && physicalRows.length && fields.azureNicReviewed !== "yes") {
-      report("azureNicReviewed", "Xác nhận VM Azure chạy trên phần cứng ngoài MANA, đối chiếu chính sách opt-out nếu áp dụng và kiểm tra NIC trước khi xuất CLI mạng.");
+      report("azureNicReviewed", "Xác nhận VM Azure chạy trên phần cứng ngoài MANA, đối chiếu chính sách opt-out nếu áp dụng và kiểm tra NIC trước khi xuất CLI mạng.", undefined, true);
     }
     if (aggregateRows.length || vlanRows.length) return [];
   } else if (device.hypervisor && fields.defaults !== "reviewed") {
-    report("defaults", "Xác nhận ánh xạ NIC, management interface chưa swap và các cổng ảo đã sẵn sàng.");
+    report("defaults", "Xác nhận ánh xạ NIC, management interface chưa swap và các cổng ảo đã sẵn sàng.", undefined, true);
   } else if (!device.hypervisor && fields.defaults !== "reviewed" && fields.defaults !== "removeFactoryVwire") {
-    report("defaults", "Xác nhận đã đối chiếu candidate, virtual wire xuất xưởng và các cổng còn trống.");
+    report("defaults", "Xác nhận đã đối chiếu candidate, virtual wire xuất xưởng và các cổng còn trống.", undefined, true);
   }
   if (device.hypervisor && aggregateRows.length) {
     report("aggregate", "Profile VM-Series hiện xuất Ethernet Layer 3 và subinterface. LACP cần thiết kế và kiểm tra riêng theo hypervisor.");
@@ -478,6 +482,7 @@ function interfaces(input: ProjectInput, device: DeviceCatalogEntry, report: Rep
   const router = fields.virtualRouter || "default";
   if (!objectName(router)) report("virtualRouter", "Virtual router cần có tên ASCII hợp lệ, dài tối đa 31 ký tự.");
   const physicalPorts = new Set(device.ports.filter(({ physical }) => physical).map(({ name }) => name));
+  const excludedPorts = new Map(device.ports.filter(({ physical, note }) => !physical && note).map(({ name, note }) => [name, note]));
   const layout = hardware.find(({ model }) => model === device.model);
   const aeLimit = layout?.aeLimit ?? 0;
   const nativeQsfp = new Set(layout?.qsfp?.map((port) => `ethernet1/${port}`));
@@ -501,6 +506,7 @@ function interfaces(input: ProjectInput, device: DeviceCatalogEntry, report: Rep
     if (networks.some(({ first, last }) => parsed.first <= last && first <= parsed.last)) {
       report(key, `${name}: subnet trùng hoặc chồng lấn với một cổng khác của virtual router.`, line);
     }
+    checkSubnet?.(key, name, parsed, line);
     networks.push({ first: parsed.first, last: parsed.last });
     interfacesToRoute.push(name);
     zones.set(zone, [...(zones.get(zone) ?? []), name]);
@@ -510,7 +516,7 @@ function interfaces(input: ProjectInput, device: DeviceCatalogEntry, report: Rep
   for (const { line, fields: row } of physicalRows) {
     const [name, cidr, zone] = row;
     if (row.length !== 3 || !physicalPorts.has(name) || parents.has(name)) {
-      report("layer3", "Mỗi dòng cần một cổng Ethernet trong catalog, duy nhất, theo cú pháp cổng IPv4/CIDR zone.", line);
+      report("layer3", excludedPorts.get(name) ?? "Mỗi dòng cần một cổng Ethernet trong catalog, duy nhất, theo cú pháp cổng IPv4/CIDR zone.", line);
       continue;
     }
     parents.add(name);
@@ -549,6 +555,11 @@ function interfaces(input: ProjectInput, device: DeviceCatalogEntry, report: Rep
       continue;
     }
     const members = list.split(",");
+    const excluded = members.find((port) => excludedPorts.has(port));
+    if (excluded) {
+      report("aggregate", excludedPorts.get(excluded)!, line);
+      continue;
+    }
     if (members.length < 2 || members.length > 8 || new Set(members).size !== members.length ||
         members.some((port) => !physicalPorts.has(port) || parents.has(port) || assignedMembers.has(port))) {
       report("aggregate", `${name}: cần 2–8 member hợp lệ, chưa dùng cho L3 hoặc AE khác.`, line);
@@ -573,7 +584,7 @@ function interfaces(input: ProjectInput, device: DeviceCatalogEntry, report: Rep
     const [parent, tag, cidr, zone] = row;
     const name = `${parent}.${tag}`;
     if (row.length !== 4 || !parents.has(parent) || !integerInRange(tag, 1, 4094) || units.has(name) || cidr === "-" || zone === "-") {
-      report("subinterfaces", "Subinterface cần parent L3/AE đã khai báo, tag 1–4094 không trùng, IPv4/CIDR và zone.", line);
+      report("subinterfaces", excludedPorts.get(parent) ?? "Subinterface cần parent L3/AE đã khai báo, tag 1–4094 không trùng, IPv4/CIDR và zone.", line);
       continue;
     }
     units.add(name);
@@ -775,8 +786,8 @@ export const paloalto: PlatformAdapter = {
       issues.push({ path: key === "hostname" ? "device.hostname" : `platform.${key}`,
         message: line === undefined ? message : `Dòng ${line}: ${message}`, section, severity: "error",
         ...(line !== undefined ? { line } : {}) });
-    const system = baseline(input, device, report("baseline"));
-    result.controls = system.controls;
+    const system = renderPanosBaseline(input, device, report("baseline"));
+    result.controls = baselineControlStatus(system.controls, issues.length === 0);
     if (!supportsNetwork) {
       result.controls.push({
         id: "pan12Network", code: "PAN-08", label: "Mạng PAN-OS 12.1", group: "PAN-OS · Thiết lập mạng",
@@ -786,9 +797,14 @@ export const paloalto: PlatformAdapter = {
       });
     }
     if (issues.length === 0) {
-      result.blocks.push({ title: "PAN-OS · Baseline quản trị", cli: configure(system.commands), file: "01-baseline.cli" });
+      result.blocks.push({ title: "PAN-OS · Baseline quản trị", cli: panosCandidate(system.commands), file: "01-baseline.cli" });
     }
-    const network = supportsNetwork ? interfaces(input, device, report("interfaces")) : [];
+    const networkIssues = report("interfaces");
+    let networkDesignValid = true;
+    const network = supportsNetwork ? renderPanosInterfaces(input, device, (key, message, line, requiresVerification) => {
+      if (!requiresVerification) networkDesignValid = false;
+      networkIssues(key, message, line);
+    }) : [];
     if (removeFactoryVwire && input.platform?.vwireConfirmed !== "yes") {
       report("interfaces")("vwireConfirmed", "Xác nhận đúng candidate xuất xưởng, các tham chiếu và bản sao lưu trước khi xuất tệp dọn virtual wire.");
     }
@@ -799,12 +815,15 @@ export const paloalto: PlatformAdapter = {
         }
       }
     }
-    if (removeFactoryVwire && issues.length === 0) {
-      result.blocks.unshift({ title: "PAN-OS · Dọn virtual wire xuất xưởng", cli: configure(factoryVirtualWireCommands), file: "00-factory-cleanup.cli" });
+    const networkReady = validHostname(input.device.hostname) && !issues.some(({ section }) => section === "interfaces");
+    if (removeFactoryVwire && networkReady) {
+      result.blocks.unshift({ title: "PAN-OS · Dọn virtual wire xuất xưởng", cli: panosCandidate(panosFactoryVirtualWireCommands), file: "00-factory-cleanup.cli" });
     }
-    if (network.length && issues.length === 0) {
-      result.blocks.push({ title: device.hypervisor || cloud ? "PAN-OS · vNIC Layer 3 và zone" : "PAN-OS · Interface L3, AE, zone",
-        cli: configure(network), file: "02-interfaces.cli" });
+    if (network.length) {
+      const block = { title: device.hypervisor || cloud ? "PAN-OS · vNIC Layer 3 và zone" : "PAN-OS · Interface L3, AE, zone",
+        cli: panosCandidate(network), file: "02-interfaces.cli" as const };
+      if (networkDesignValid && validHostname(input.device.hostname)) result.previewBlocks = [block];
+      if (networkReady) result.blocks.push(block);
     }
     if (cveGuidance) issues.push({ path: "device.version", section: "device", severity: "warning", message: cveGuidance });
     return result;

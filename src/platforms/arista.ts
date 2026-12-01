@@ -1,6 +1,7 @@
+import { baselineControlStatus } from "../platform.ts";
 import type { BaselineItem, Block, DeviceCatalogEntry, Issue, Port } from "../model.ts";
 import type { PlatformAdapter } from "../platform.ts";
-import { resolvePortSelection } from "../portRange.ts";
+import { portNameMap, resolvePortSelection, splitPortRow } from "../portRange.ts";
 import { integerInRange, isUnicastIpv4, parseCidr, validHostname } from "../validator.ts";
 
 const manual = "https://www.arista.com/en/um-eos";
@@ -153,8 +154,20 @@ function model7280(sku: string, sfp: 40 | 48): DeviceCatalogEntry {
   };
 }
 
-function block(title: string, lines: string[], file: Block["file"]): Block {
+export function eosBlock(title: string, lines: string[], file: Block["file"]): Block {
   return { title, cli: ["configure terminal", ...lines, "end", ""].join("\n"), file };
+}
+
+export function eosSwitchport([mode, native, allowed, ...extra]: string[], hasVlan: (id: string) => boolean) {
+  if (extra.length || !hasVlan(native)) return;
+  if (mode === "access" && allowed === undefined) {
+    return [" switchport", " switchport mode access", ` switchport access vlan ${native}`];
+  }
+  if (mode !== "trunk" || !allowed) return;
+  const members = allowed.split(",");
+  if (!members.includes(native) || new Set(members).size !== members.length || members.some((id) => !hasVlan(id))) return;
+  return [" switchport", " switchport mode trunk", ` switchport trunk native vlan ${native}`,
+    ` switchport trunk allowed vlan ${members.sort((a, b) => Number(a) - Number(b)).join(",")}`];
 }
 
 type Report = (key: string, message: string, line?: number) => void;
@@ -166,7 +179,7 @@ function rows(value: string | undefined, field: string, report: Report) {
     return [];
   }
   return value.split(/\r?\n/).flatMap((line, index) => line.trim() ? [{
-    line: index + 1, parts: line.trim().split(/[ \t]+/),
+    line: index + 1, parts: field === "ports" ? splitPortRow(line) : line.trim().split(/[ \t]+/),
   }] : []);
 }
 
@@ -204,18 +217,7 @@ function prepareNetwork(
     report("vlans", `Tối đa ${limits.activeVlans - 1} VLAN mới, dành một mục cho VLAN 1.`);
   }
 
-  function switchport([mode, native, allowed, ...extra]: string[]) {
-    if (extra.length || !configuredVlans.has(native)) return;
-    if (mode === "access" && allowed === undefined) {
-      return [" switchport", " switchport mode access", ` switchport access vlan ${native}`];
-    }
-    if (mode !== "trunk" || !allowed) return;
-    const members = allowed.split(",");
-    if (!members.includes(native) || new Set(members).size !== members.length ||
-      members.some((id) => !configuredVlans.has(id))) return;
-    return [" switchport", " switchport mode trunk", ` switchport trunk native vlan ${native}`,
-      ` switchport trunk allowed vlan ${members.sort((a, b) => Number(a) - Number(b)).join(",")}`];
-  }
+  const switchport = (tokens: string[]) => eosSwitchport(tokens, (id) => configuredVlans.has(id));
 
   const physical = new Map(device.ports.filter(({ lacp }) => lacp).map((port) => [port.name, port]));
   const groups = new Set<string>();
@@ -249,8 +251,7 @@ function prepareNetwork(
     report("lacp", `Tối đa ${limits.lagGroups} Port-Channel trên model đã chọn.`);
   }
 
-  const switchports = new Map(device.ports.filter(({ physical, vlan, cliNameVerified }) => physical && vlan && cliNameVerified !== false)
-    .map(({ name }) => [name, name]));
+  const switchports = portNameMap(device.ports);
   for (const { line, parts: [selection, ...vlan] } of rows(values.ports, "ports", report)) {
     const selected = resolvePortSelection(selection, switchports);
     if (typeof selected === "string") {
@@ -288,7 +289,7 @@ const fields: PlatformAdapter["fields"] = [
   { key: "dns", label: "Máy chủ DNS", hint: "Một hoặc hai IPv4 unicast trong default VRF, cách nhau bằng khoảng trắng." },
   { key: "ntp", label: "Máy chủ NTP", hint: "Một hoặc hai IPv4 unicast trong default VRF, cách nhau bằng khoảng trắng." },
   { key: "vlans", label: "VLAN và SVI", hint: "Mỗi dòng nhập VLAN ID, tên, IPv4/CIDR tùy chọn. Ví dụ 20 USERS 192.0.2.1/24.", multiline: true, section: "interfaces" },
-  { key: "ports", label: "Cổng access hoặc trunk", hint: "Nhập cổng hoặc dải, ví dụ Ethernet1-4 access 20 hoặc Ethernet3 trunk 20 20,30. VLAN native phải có trong danh sách VLAN trunk.", multiline: true, section: "interfaces" },
+  { key: "ports", label: "Cổng access hoặc trunk", hint: "VLAN native phải có trong danh sách VLAN trunk.", multiline: true, section: "interfaces" },
   { key: "lacp", label: "Nhóm LACP", hint: "Ví dụ 10 active Ethernet1,Ethernet2 trunk 20 20,30 hoặc 10 active Ethernet1,Ethernet2 access 20.", multiline: true, section: "interfaces" },
   { key: "factoryReviewed", label: "Xác nhận cổng Arista", hint: "Đối chiếu tên cổng, show port-channel limits, VLAN nội bộ và ZTP theo checklist.",
     options: [{ value: "yes", label: "Đã kiểm tra switch mới độc lập, cổng xuất xưởng và VLAN sẵn sàng" }], section: "interfaces" },
@@ -303,14 +304,6 @@ export const arista: PlatformAdapter = {
     model7050("DCS-7050SX3-48YC8", 48, 8), model7050("DCS-7050SX3-48YC12", 48, 12), model7050("DCS-7050TX3-48C8", 48, 8, "copper"),
     ...[...models7010, ...models7020].map(copperRackModel)],
   fields,
-  fieldsForDevice(device) {
-    const [first, second] = device.ports.filter(({ physical, vlan, cliNameVerified }) => physical && vlan && cliNameVerified !== false);
-    if (!first || !second) return fields;
-    const last = first.name.includes("/") ? second.name : second.name.match(/\d+$/)?.[0];
-    return fields.map((field) => field.key === "ports" ? { ...field,
-      hint: `Nhập cổng hoặc dải, ví dụ ${first.name}-${last ?? second.name} access 20 hoặc ${first.name} trunk 20 20,30. VLAN native phải có trong danh sách VLAN trunk.`,
-    } : field);
-  },
   generate(input, device) {
     const tx7010 = models7010.some((model) => model === device.model);
     const tr7020 = models7020.some((model) => model === device.model);
@@ -358,11 +351,13 @@ export const arista: PlatformAdapter = {
     control("provision", "Console, SSH và ZTP", "Hoàn tất bootstrap, tài khoản quản trị và mạng quản trị theo thiết kế",
       "Đối chiếu đường vào console, tài khoản đã duyệt và trạng thái ZTP trước khi nạp CLI.", bootstrap.url, "manual");
 
-    if ([values.vlans, values.ports, values.lacp].some((value) => value?.trim()) && values.factoryReviewed !== "yes") {
+    const waiting = [values.vlans, values.ports, values.lacp].some((value) => value?.trim()) && values.factoryReviewed !== "yes";
+    if (waiting) {
       report("factoryReviewed", "Xác nhận switch mới đã bootstrap, cổng mặc định chưa gán Port-Channel, VLAN và Port-Channel dự kiến còn trống, cáp dữ liệu chưa nối.");
     }
     const { lines, activation, switching } = prepareNetwork(values, device, report, tx7010 ? limits7010 : tr7020 ? limits7020 : undefined);
-    const blocks = hostnameValid ? [block("Arista EOS · Baseline", baseline, "01-baseline.cli")] : [];
+    const baselineReady = hostnameValid && !issues.some(({ section, severity }) => section === "baseline" && severity === "error");
+    const blocks = baselineReady ? [eosBlock("Arista EOS · Baseline", baseline, "01-baseline.cli")] : [];
     const checks = [
       "Dùng console trên switch mới. Nếu không sử dụng ZTP, hoàn tất zerotouch cancel theo quy trình Arista trước khi nạp CLI. Lệnh này khởi động lại thiết bị.",
       "Trước khi áp dụng baseline, xác nhận luồng bootstrap qua HTTPS, CloudVision và công cụ quản trị không cần eAPI HTTP/HTTPS trên switch.",
@@ -387,15 +382,19 @@ export const arista: PlatformAdapter = {
       checks.push("Cổng SFP28 37–40 chỉ hỗ trợ 10/25G. Dùng QSFP28 ở 40/100G nguyên cổng và kiểm tra hai cổng trong mỗi cặp lẻ/chẵn 41–46 trước khi áp dụng.");
     }
     if (multiGig) checks.push("Đối chiếu tốc độ thương lượng của từng cổng RJ45 qua show interfaces status, nhất là khi ghép hai nhóm cổng có tốc độ tối đa khác nhau. Kiểm tra ngân sách PoE theo thiết kế.");
-    if (hostnameValid && lines.length && !issues.some(({ section }) => section === "interfaces")) {
-      blocks.push(block("Arista EOS · VLAN, cổng, LACP và SVI", lines, "02-interfaces.cli"));
+    const networkDesigned = hostnameValid && lines.length > 0 &&
+      !issues.some(({ section, path }) => section === "interfaces" && path !== "platform.factoryReviewed");
+    const networkBlock = networkDesigned ? eosBlock("Arista EOS · VLAN, cổng, LACP và SVI", lines, "02-interfaces.cli") : undefined;
+    if (networkBlock && !waiting) {
+      blocks.push(networkBlock);
       const selected = [...activation.physical, ...activation.bundles, ...activation.svis];
       if (selected.length) {
         checks.push(`Khi sẵn sàng và có xác nhận, vào từng interface sau để chạy no shutdown theo thứ tự: ${selected.join(", ")}.`);
       }
       checks.push("Kiểm tra show interfaces status, show port-channel summary, show lacp neighbor, show spanning-tree và show ip interface brief sau khi kích hoạt.");
     }
-    return { issues, blocks, controls, checks, switching, preflight: [
+    return { issues, blocks, controls: baselineControlStatus(controls, baselineReady), checks, switching,
+      ...(networkBlock && waiting ? { previewBlocks: [{ ...networkBlock, file: "02-interfaces.cli" }] } : {}), preflight: [
       "show version", "show inventory", "show interfaces status", "show running-config", "show vlan", "show vlan internal usage",
       ...(optical ? ["show interfaces hardware", "show interfaces transceiver"] : []),
       "show port-channel limits", "show port-channel summary", "show spanning-tree", "show ip interface brief",

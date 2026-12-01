@@ -154,6 +154,22 @@ test("Catalyst diagnoses malformed ranges, mode and VLAN separately and blocks o
   assert.ok(conflict.issues.some(({ path, message }) => path === "platform.lacp" && message.includes("cổng gi1/0/12 đã được gán")));
 });
 
+test("Catalyst 1200 and 1300 LACP range input uses canonical ports and preserves staged shutdown", () => {
+  for (const device of [c1200, deviceByModel("C1300-24T-4X")]) {
+    const original = generate(device, { ...design, lacp: "1,gi1/0/1+gi1/0/2,access,20" });
+    assert.match(network(original) ?? "", /interface gi1\/0\/1\n shutdown[\s\S]*channel-group 1 mode auto/);
+    for (const memberSpec of ["1-2", "GE1/0/1 + GigabitEthernet 1/0/2"]) {
+      const result = generate(device, { ...design, lacp: "1," + memberSpec + ",access,20" });
+      assert.deepEqual(result.issues, []);
+      assert.equal(network(result), network(original));
+    }
+    const duplicate = generate(device, { ...design, lacp: "1,1-2+gi1/0/2,access,20" });
+    assert.equal(network(duplicate), undefined);
+    assert.ok(duplicate.issues.some(({ path, line, message }) => path === "platform.lacp" &&
+      line === 1 && message.includes("gi1/0/2 bị lặp")));
+  }
+});
+
 test("Catalyst 1200/1300 uses native baseline, DNS and SNTP and leaves HTTPS alone", () => {
   for (const device of catalystSmart.devices) {
     const result = generate(device, { dns: "192.0.2.53 192.0.2.54", sntp: "198.51.100.123" });

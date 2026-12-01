@@ -1,7 +1,10 @@
+import { baselineControlStatus } from "../platform.ts";
+import { cx6300fModels, cx6300mModels } from "../aruba6300Catalog.ts";
 import type { BaselineItem, Block, DeviceCatalogEntry, Issue, Port, ProjectInput } from "../model.ts";
 import type { PlatformAdapter, PlatformField, PlatformOutput } from "../platform.ts";
-import { resolvePortSelection } from "../portRange.ts";
+import { portNameMap, resolvePortSelection, splitPortRow } from "../portRange.ts";
 import { integerInRange, isFqdn, isUnicastIpv4, parseCidr, validHostname } from "../validator.ts";
+import { vsfDevice, vsfMadVlan, vsfPortsResolver, vsfTargetMessage } from "../vsfCatalog.ts";
 
 const hpe = "https://arubanetworking.hpe.com/techdocs";
 const cxDocs = `${hpe}/AOS-CX`;
@@ -17,16 +20,18 @@ const cx6200Series = {
   hardware: "https://www.hpe.com/int/en/collaterals/collateral.a00059762enw.html", release: "6200",
   guides: "5420-6200", security: "5420-6200-6300-6400", bridging: "4100i-5420-6000-6100-6200",
 } as const;
+const cx6300Series = {
+  mgmt: true, uplink: "SFP56", memberLimit: 16, lagLimit: 256, vlanLimit: 4094, sviLimit: 1024,
+  hardware: "https://www.hpe.com/int/en/collaterals/collateral.a00073540enw.html", release: "6300-6400",
+  guides: "6300-6400", security: "5420-6200-6300-6400", bridging: "6300-6400",
+} as const;
 const series = {
   "6000": { ...entrySeries, uplink: "SFP" },
   "6100": { ...entrySeries, uplink: "SFP+" },
   "6200F": cx6200Series,
   "6200M": cx6200Series,
-  "6300F": {
-    mgmt: true, uplink: "SFP56", memberLimit: 16, lagLimit: 256, vlanLimit: 4094, sviLimit: 1024,
-    hardware: "https://www.hpe.com/int/en/collaterals/collateral.a00073540enw.html", release: "6300-6400",
-    guides: "6300-6400", security: "5420-6200-6300-6400", bridging: "6300-6400",
-  },
+  "6300F": cx6300Series,
+  "6300M": cx6300Series,
   "8100": {
     mgmt: true, uplink: "QSFP28", memberLimit: 8, lagLimit: 52, vlanLimit: 1024, sviLimit: 1024,
     hardware: `${hpe}/hardware/switches/8100/IGSG/CX8100-IGSG.pdf`, release: "8100",
@@ -54,6 +59,10 @@ function isDataCenter(family: CxSeries): family is CxDataCenterSeries {
 
 function isCx6200(family: CxSeries) {
   return family === "6200F" || family === "6200M";
+}
+
+function isCx6300(family: CxSeries) {
+  return family === "6300F" || family === "6300M";
 }
 
 function maxVlanId(family: CxSeries) {
@@ -98,8 +107,7 @@ const modelProfiles: { family: CxAccessSeries; model: string; copper: number; ve
   ...([["R8N85", 48, 370], ["R8N86", 48], ["R8N87", 24, 370],
     ["R8N88", 24], ["R8N89", 12, 139], ["R9Y03", 48, 740]] as const).flatMap(([sku, copper, poe]) =>
     ["A", "B"].map((revision) => ({ family: "6000" as const, model: `${sku}${revision}`, copper, versions: [lsrVersion], poe }))),
-  { family: "6300F", model: "JL668A", copper: 24, versions: [lsrVersion] },
-  { family: "6300F", model: "JL667A", copper: 48, versions: [lsrVersion] },
+  ...cx6300fModels.map(({ model, downlinks, poe }) => ({ family: "6300F" as const, model, copper: downlinks, versions: [lsrVersion], poe })),
 ];
 
 const devices = modelProfiles.flatMap(({ model, family, copper, versions, poe }) => {
@@ -108,6 +116,11 @@ const devices = modelProfiles.flatMap(({ model, family, copper, versions, poe })
   const layout = `${family} ${copper}G ${uplinks}${poeLabel}`;
   return versions.map((version) => catalogEntry(family, model, layout, version, accessPorts(family, copper, Boolean(poe))));
 });
+
+for (const entry of cx6300mModels) {
+  const { model, downlinks, layout, media } = entry;
+  devices.push(catalogEntry("6300M", model, `6300M ${layout}`, lsrVersion, accessPorts("6300M", downlinks, "poe" in entry, media)));
+}
 
 for (const [model, shape] of [["JL624A", "48Y8C"], ["JL625A", "48Y8C"], ["JL626A", "32C"], ["JL627A", "32C"]] as const) {
   const chassis = shape === "48Y8C" ? "JL635A" : "JL636A";
@@ -144,7 +157,7 @@ function catalogEntry(family: CxSeries, model: string, layout: string, version: 
     ]
     : [
       { label: `Release Notes ${version} · CX ${family}`, url: `${release}/10-16-1060.html` },
-      { label: `Products Supported · CX ${family}`, url: `${release}/products-supported-2.html` },
+      { label: `Products Supported · CX ${family}`, url: `${release}/products-supported${isCx6300(family) ? "" : "-2"}.html` },
     ];
   const ports = [...dataPorts];
   if (profile.mgmt) ports.push({
@@ -182,27 +195,36 @@ function catalogEntry(family: CxSeries, model: string, layout: string, version: 
       url: `${cxDocs}/${version.slice(0, 5)}/PDF/monitoring_${version === existingVersion ? "6200" : "5420-6200"}.pdf`,
     }] : []),
   ] : [];
+  const cx6300Sources = isCx6300(family) ? [
+    { label: "CX 6300 · SKU áp dụng cho AOS-CX 10.16", url: `${cxDocs}/10.16/HTML/fundamentals_6300-6400/Content/GPL_Abt/app-pro-all-con1.htm` },
+    { label: "CX 6300 · Lịch sử phát hành 10.16", url: `${release}/version-history.html` },
+    { label: "CX 6300 · Tương thích cáp SFP56 50G", url: `${hpe}/Switches/xcvrs/xcvr_guide/Content/GUID-E049C532-4F45-4051-A3A3-9654FF00B184.html` },
+    ...(dataPorts.some(({ role }) => role === "Data PoE") ? [
+      { label: "CX 6300 · Ngân sách PoE theo SKU", url: `${hpe}/hardware/accessories/Power_Over_Ethernet_Guide-AOS-CX.pdf` },
+      { label: "CX 6300 · Kiểm tra công suất PoE", url: `${cxDocs}/10.16/PDF/monitoring_6300-6400.pdf` },
+    ] : []),
+  ] : [];
   const device: DeviceCatalogEntry = {
     vendor: "aruba", os: "AOS-CX", model, version, build: "",
     product: `Aruba CX ${layout} (${model})`,
     ports, reservedNames: profile.mgmt ? ["mgmt"] : [],
-    sources: [...releaseSources, { label: `Thông số phần cứng · CX ${family}`, url: profile.hardware }, ...Object.values(guides), ...nativeSources, ...entrySources, ...cx6200Sources],
+    sources: [...releaseSources, { label: `Thông số phần cứng · CX ${family}`, url: profile.hardware }, ...Object.values(guides),
+      ...nativeSources, ...entrySources, ...cx6200Sources, ...cx6300Sources],
   };
   return { ...device, family, guides, chassis };
 }
 
-function accessPorts(family: CxAccessSeries, copperCount: number, poe: boolean): Port[] {
-  const copperEnd = copperCount === 12 ? 14 : copperCount;
-  return Array.from({ length: copperCount + 4 }, (_, index): Port => {
+function accessPorts(family: CxAccessSeries, downlinks: number, poe: boolean, dataMedia = "1 GbE RJ45"): Port[] {
+  const dataMediaEnd = downlinks === 12 ? 14 : downlinks;
+  const uplinkMedia = family === "6000" ? "1 GbE SFP" : isCx6300(family) ? "1/10/25/50 GbE SFP56" : "1/10 GbE SFP/SFP+";
+  return Array.from({ length: downlinks + 4 }, (_, index): Port => {
     const number = index + 1;
-    const copper = number <= copperEnd;
-    const autoStack = family !== "6000" && (number === copperCount + 1 || number === copperCount + 2);
-    const uplinkMedia = family === "6000" ? "1 GbE SFP" : family === "6300F" ? "1/10/25/50 GbE SFP56" : "1/10 GbE SFP/SFP+";
+    const autoStack = family !== "6000" && (number === downlinks + 1 || number === downlinks + 2);
     return {
       name: `1/1/${number}`,
       label: String(number),
-      role: number > copperCount ? "Uplink" : poe ? "Data PoE" : "Data",
-      media: copper ? "1 GbE RJ45" : uplinkMedia,
+      role: number > downlinks ? "Uplink" : poe ? "Data PoE" : "Data",
+      media: number <= dataMediaEnd ? dataMedia : uplinkMedia,
       physical: true,
       vlan: true,
       lacp: true,
@@ -270,7 +292,7 @@ const fields: PlatformField[] = [
   { key: "stp", label: "Spanning Tree Protocol", options: [{ value: "enable", label: "Chọn MSTP và bật STP" }],
     hint: "Xác nhận chế độ STP và root bridge trước khi kết nối uplink." },
   { key: "vlans", label: "VLAN (mỗi dòng một mục)", hint: "Cú pháp: ID TÊN. Ví dụ: 20 USERS. VLAN 1 đã có sẵn.", multiline: true, section: "interfaces" },
-  { key: "ports", label: "Cổng access, trunk hoặc shutdown", hint: "Nhập cổng hoặc dải cổng. Ví dụ 1/1/1-4 access 20, 1/1/5-6 trunk 20 tagged 20,30 hoặc 1/1/7 shutdown. Trunk cần native VLAN và danh sách VLAN rõ ràng.", multiline: true, section: "interfaces" },
+  { key: "ports", label: "Cổng access, trunk hoặc shutdown", hint: "Để tắt cổng, nhập tên cổng hoặc dải cổng rồi thêm shutdown.", multiline: true, section: "interfaces" },
   { key: "lags", label: "LACP (mỗi dòng một nhóm)", hint: "ID MODE MEMBERS ACCESS/TRUNK … Ví dụ: 10 active 1/1/27,1/1/28 trunk 20 tagged 20,30. Nhập active hoặc passive.", multiline: true, section: "interfaces" },
   { key: "svis", label: "SVI IPv4 (tùy chọn)", hint: "Mỗi dòng: VLAN-ID IPv4/CIDR. Ví dụ: 30 192.0.2.10/24. SVI nằm trong VRF default.", multiline: true, section: "interfaces" },
 ];
@@ -281,15 +303,23 @@ function cli(lines: string[]) {
 
 type Report = (field: string, message: string, line?: number, severity?: Issue["severity"]) => void;
 
-function configureSwitch(fields: Record<string, string>, device: ReturnType<typeof catalogEntry>, report: Report) {
+function configureSwitch(
+  fields: Record<string, string>,
+  device: ReturnType<typeof catalogEntry>,
+  report: Report,
+  selectVsfPorts?: ReturnType<typeof vsfPortsResolver>,
+  madVlan?: string,
+) {
   const { family, version } = device;
   const profile = series[family];
   const lagLimit = version === existingVersion ? 32 : profile.lagLimit;
-  const layer2 = family === "6300F" || isDataCenter(family) ? [" no routing"] : [];
+  const layer2 = isCx6300(family) || isDataCenter(family) ? [" no routing"] : [];
   const vlanMax = maxVlanId(family);
-  const ports = new Map(device.ports.filter((port) => port.physical).map((port) => [port.name, port]));
-  const physicalNames = new Map([...ports.keys()].map((name) => [name, name]));
-  const vlanPortNames = new Map([...ports.values()].filter(({ vlan }) => vlan).map(({ name }) => [name, name]));
+  const ports = new Map(device.ports.filter((port) =>
+    port.physical && (!selectVsfPorts || (port.vlan && port.cliNameVerified !== false)),
+  ).map((port) => [port.name, port]));
+  const physicalNames = portNameMap(device.ports, false);
+  const vlanPortNames = portNameMap(device.ports);
   const vlans = new Map([["1", "Mặc định"]]);
   const names = new Set<string>(["default_vlan_1"]);
   const used = new Set<string>();
@@ -307,7 +337,10 @@ function configureSwitch(fields: Record<string, string>, device: ReturnType<type
       return;
     }
     raw.split(/\r?\n/).forEach((line, index) => {
-      if (line.trim()) parse(line.trim().split(/[ \t]+/), index + 1);
+      if (line.trim()) {
+        const hasPortSelection = field === "ports" || (selectVsfPorts && field === "lags");
+        parse(hasPortSelection ? splitPortRow(line) : line.trim().split(/[ \t]+/), index + 1);
+      }
     });
   }
 
@@ -324,21 +357,20 @@ function configureSwitch(fields: Record<string, string>, device: ReturnType<type
     report(field, `Dòng ${line}: VLAN phải có trong thiết kế. Với trunk, danh sách allowed phải có native VLAN, không nhập trùng hoặc all.`, line);
   }
 
-  function claimPort(name: string, field: string, line: number): Port | undefined {
-    const port = ports.get(name);
-    if (!port || used.has(name)) {
-      report(field, `Dòng ${line}: Cổng phải thuộc đúng SKU và chỉ xuất hiện một lần trong cổng vật lý hoặc nhóm LACP.`, line);
-      return;
-    }
+  function claimPort(name: string, field: string, line: number) {
     used.add(name);
-    if (port.note) report(field, `${name}: ${port.note}`, line, "warning");
-    return port;
+    const note = ports.get(name)?.note;
+    if (note) report(field, `${name}: ${note}`, line, "warning");
   }
 
   rows("vlans", (tokens, line) => {
     const [id, name] = tokens;
     if (tokens.length !== 2 || !integerInRange(id, 2, vlanMax) || !/^[A-Za-z0-9_-]{1,32}$/.test(name)) {
       report("vlans", `Dòng ${line}: Nhập ID 2–${vlanMax} và tên 1–32 ký tự ASCII gồm chữ, số, gạch ngang hoặc gạch dưới.`, line);
+      return;
+    }
+    if (id === madVlan) {
+      report("vlans", `Dòng ${line}: VLAN ${id} dành riêng cho MAD, không gán cho dữ liệu.`, line);
       return;
     }
     if (vlans.has(id) || names.has(name.toLowerCase())) {
@@ -349,11 +381,14 @@ function configureSwitch(fields: Record<string, string>, device: ReturnType<type
     names.add(name.toLowerCase());
     vlanCommands.push(`vlan ${id}`, ` name ${name}`, " exit");
   });
-  if (vlans.size > profile.vlanLimit) report("vlans", `Tối đa ${profile.vlanLimit} VLAN trên CX ${family}, kể cả VLAN 1.`);
+  if (vlans.size + Number(Boolean(madVlan)) > profile.vlanLimit) {
+    report("vlans", `Tối đa ${profile.vlanLimit} VLAN trên CX ${family}, kể cả VLAN 1${madVlan ? " và MAD VLAN" : ""}.`);
+  }
 
   rows("ports", ([selection, ...tokens], line) => {
     const shutdown = tokens.length === 1 && tokens[0] === "shutdown";
-    const selected = resolvePortSelection(selection, shutdown ? physicalNames : vlanPortNames);
+    const selected = selectVsfPorts ? selectVsfPorts(selection)
+      : resolvePortSelection(selection, shutdown ? physicalNames : vlanPortNames);
     if (typeof selected === "string") {
       report("ports", `Dòng ${line}: ${selected}`, line);
       return;
@@ -377,24 +412,46 @@ function configureSwitch(fields: Record<string, string>, device: ReturnType<type
       report("lags", `Dòng ${line}: Nhập ID LAG duy nhất từ 1–256, mode active/passive và danh sách member.`, line);
       return;
     }
-    const members = list.split(",");
-    if (members.length < 2 || members.length > profile.memberLimit || new Set(members).size !== members.length) {
-      report("lags", `Dòng ${line}: Nhập từ 2 đến ${profile.memberLimit} cổng khác nhau, phân cách bằng dấu phẩy.`, line);
+    const selection = selectVsfPorts?.(list.replaceAll(",", "+"));
+    if (typeof selection === "string") {
+      report("lags", `Dòng ${line}: ${selection}`, line);
       return;
     }
-    const memberPorts = members.map((name) => claimPort(name, "lags", line));
-    if (memberPorts.some((port) => !port)) return;
+    const members = selection?.names ?? list.split(",");
+    if (members.length < 2 || members.length > profile.memberLimit || new Set(members).size !== members.length) {
+      const separator = selectVsfPorts ? "dấu phẩy hoặc dấu +" : "dấu phẩy";
+      report("lags", `Dòng ${line}: Nhập từ 2 đến ${profile.memberLimit} cổng khác nhau, phân cách bằng ${separator}.`, line);
+      return;
+    }
+    const memberPorts = members.map((name) => ports.get(name));
+    const unavailable = memberPorts.some((port) => !port?.lacp || port.cliNameVerified === false);
+    if (unavailable) {
+      const target = selectVsfPorts ? "trên member 1 hoặc 2" : "theo SKU đang chọn";
+      report("lags", `Dòng ${line}: Chọn cổng data hỗ trợ LACP ${target}.`, line);
+      return;
+    }
+    const duplicate = members.find((name) => used.has(name));
+    if (duplicate) {
+      report("lags", `Dòng ${line}: cổng ${duplicate} đã được gán ở dải cổng hoặc nhóm LACP khác.`, line);
+      return;
+    }
     if (new Set(memberPorts.map((port) => port?.media)).size > 1) {
       report("lags", `Dòng ${line}: Dùng cổng cùng loại media. Đối chiếu tốc độ thực tế, duplex và cấu hình đầu đối diện.`, line);
       return;
     }
     const config = switchport(tokens, "lags", line);
     if (!config) return;
+    if (lags.size >= lagLimit) {
+      report("lags", `Dòng ${line}: tối đa ${lagLimit} nhóm LAG trên CX ${family} ${version}.`, line);
+      return;
+    }
     lags.add(id);
     lagCommands.push(`interface lag ${id}`, ...layer2, ` lacp mode ${mode}`, ...config, " no shutdown", " exit");
-    for (const member of members) lagCommands.push(`interface ${member}`, ` lag ${id}`, " no shutdown", " exit");
+    for (const member of members) {
+      claimPort(member, "lags", line);
+      lagCommands.push(`interface ${member}`, ` lag ${id}`, " no shutdown", " exit");
+    }
   });
-  if (lags.size > lagLimit) report("lags", `Tối đa ${lagLimit} nhóm LAG trên CX ${family} ${version}.`);
 
   rows("svis", (tokens, line) => {
     const [id, cidr] = tokens;
@@ -425,13 +482,46 @@ function configureSwitch(fields: Record<string, string>, device: ReturnType<type
   };
 }
 
+export function arubaChassis(device: DeviceCatalogEntry): readonly string[] {
+  const { vendor, model, version, build } = device;
+  return devices.find((entry) => entry.vendor === vendor && entry.model === model && entry.version === version &&
+    entry.build === build && entry.os === device.os)?.chassis ?? [];
+}
+
 function generate(input: ProjectInput): PlatformOutput {
+  const { vendor, model, version, build } = input.device;
+  const device = devices.find((entry) => entry.vendor === vendor && entry.model === model && entry.version === version && entry.build === build);
+  return render(input, device);
+}
+
+export function renderArubaVsf(input: ProjectInput, device: DeviceCatalogEntry): PlatformOutput {
+  const { vendor, model, version, build, hardwareRevision } = input.device;
+  const matchingTarget = device.vendor === vendor && device.model === model && device.version === version &&
+    device.build === build && device.hardwareRevision === hardwareRevision;
+  const canonical = matchingTarget && devices.find((entry) =>
+    entry.vendor === vendor && entry.model === model && entry.version === version && entry.build === build &&
+    entry.hardwareRevision === hardwareRevision && entry.os === device.os,
+  );
+  const selection = input.deployment?.kind === "aruba-vsf" ? input.deployment : undefined;
+  const inventory = canonical && vsfDevice(canonical, selection);
+  if (!canonical || !inventory) {
+    return {
+      issues: [{ path: "deployment.kind", section: "device", severity: "error",
+        message: vsfTargetMessage }],
+      blocks: [], preflight: [], checks: [],
+    };
+  }
+  return render(input, inventory, true, vsfMadVlan(canonical, selection));
+}
+
+function render(input: ProjectInput, device?: ReturnType<typeof catalogEntry>, vsf = false, madVlan?: string): PlatformOutput {
   const issues: Issue[] = [];
   const blocks: Block[] = [];
   const controls: BaselineItem[] = [];
   const preflight = ["show system", "show version", "show interface brief", "show vlan", "show lacp aggregates", "show capacities lag", "show capacities svi-count", "show checkpoint"];
   const checks = [
-    "Xác nhận thiết bị mới chạy độc lập. Kiểm tra cấu hình hiện tại trước khi kết nối Aruba Central.",
+    vsf ? "Xác nhận đúng hai switch mới đã ghép VSF và kiểm tra cấu hình stack trước khi kết nối Aruba Central."
+      : "Xác nhận thiết bị mới chạy độc lập. Kiểm tra cấu hình hiện tại trước khi kết nối Aruba Central.",
     "Dùng console, lưu checkpoint riêng và đối chiếu cấu hình hiện tại trước khi nhập từng tệp CLI. Áp dụng trước khi đấu nối các cổng data/uplink.",
     "Đối chiếu hostname, timeout CLI, chính sách mật khẩu và nhật ký bằng show hostname, show running-config, show aaa authentication và show accounting log last 10.",
     "Xác nhận đường quản trị, SSH/HTTPS theo VRF được phê duyệt và kế hoạch AAA/PKI trước khi kết nối uplink.",
@@ -440,8 +530,6 @@ function generate(input: ProjectInput): PlatformOutput {
   const data = input.platform ?? {};
   const report = (field: string, message: string, severity: Issue["severity"] = "error") =>
     issues.push({ path: `platform.${field}`, message, severity, section: "baseline" });
-  const { vendor, model, version, build } = input.device;
-  const device = devices.find((entry) => entry.vendor === vendor && entry.model === model && entry.version === version && entry.build === build);
   if (!device) {
     issues.push({ path: "device.version", severity: "error", section: "device", message: "Tổ hợp model và AOS-CX chưa được xác minh cho bộ sinh này." });
     return { issues, blocks, preflight: [], checks, controls };
@@ -459,17 +547,22 @@ function generate(input: ProjectInput): PlatformOutput {
     preflight.push("show vrf");
     if (device.chassis) checks.push(`Đối chiếu SKU bộ thiết bị ${device.model} với nhãn hoặc BOM. Kiểm tra mã chassis ${device.chassis.join(" hoặc ")} bằng show system.`);
     checks.push("Dùng cổng vật lý native chưa split. Kiểm tra tốc độ và transceiver thực tế trước khi gom LACP.");
+  } else if (vsf) {
+    preflight.push("show vsf", "show vsf link", "show vsf topology");
+    checks.push("Nạp cấu hình dùng chung trên Conductor. Đối chiếu cổng theo member và giữ các link VSF dành riêng cho stack.");
   } else if (family !== "6000") {
     preflight.push("show vsf");
     checks.push("Xác nhận member 1 và cổng chưa được dùng cho VSF.");
   }
   if (isCx6200(family) || maxVlanId(family) === 4040) preflight.push("show system internal-vlan-range");
-  if (isCx6200(family) && device.ports.some(({ role }) => role === "Data PoE")) {
+  if ((isCx6200(family) || isCx6300(family)) && device.ports.some(({ role }) => role.startsWith("Data PoE"))) {
     preflight.push("show power-over-ethernet brief");
-    checks.push("Đối chiếu ngân sách PoE và tải dự kiến qua show power-over-ethernet brief.");
+    checks.push(vsf ? "Đối chiếu ngân sách PoE và tải dự kiến trên từng member bằng show power-over-ethernet brief."
+      : "Đối chiếu ngân sách PoE và tải dự kiến qua show power-over-ethernet brief.");
     if (family === "6200M") checks.push("Xác nhận loại và số bộ nguồn đang lắp. Kiểm tra transceiver và cổng được hỗ trợ nếu thiết kế dùng LRM hoặc MACsec.");
+    if (family === "6300M") checks.push("Xác nhận loại, số bộ nguồn và ngân sách PoE thực tế trên từng chassis.");
   }
-  if (family === "6300F" || isDataCenter(family)) preflight.push("show vsx status");
+  if (!vsf && (isCx6300(family) || isDataCenter(family))) preflight.push("show vsx status");
   if (family === "8325" && device.chassis?.includes("JL635A")) {
     preflight.push("show system interface-group");
     checks.push("8325-48Y8C mặc định dùng profile-1. Bốn group SFP28 gồm 1–12, 13–24, 25–36 và 37–48 ở chế độ 25G. Đối chiếu tốc độ và profile đang chạy trước khi dùng optics 1G hoặc 10G.");
@@ -483,7 +576,7 @@ function generate(input: ProjectInput): PlatformOutput {
   const idle = data.idle || "5";
   const idleValid = integerInRange(idle, 1, 4320);
   if (!idleValid) report("idle", "Nhập thời gian chờ CLI từ 1 đến 4320 phút.");
-  else if (Number(idle) > 5) report("idle", "Giá trị vượt mức 5 phút của chuẩn nội bộ đề xuất.", "warning");
+  else if (Number(idle) > 5) report("idle", "Timeout cao hơn mức khuyến nghị 5 phút. Đối chiếu nhu cầu vận hành.", "warning");
   const vrf = data.serviceVrf || (hasManagementPort ? "mgmt" : "default");
   const vrfValid = vrf === "default" || (hasManagementPort && vrf === "mgmt");
   if (!vrfValid) report("serviceVrf", hasManagementPort ? "Chọn VRF mgmt hoặc default." : `CX ${family} chỉ hỗ trợ VRF default.`);
@@ -516,7 +609,8 @@ function generate(input: ProjectInput): PlatformOutput {
   if (idleValid) baseline.push("cli-session", ` timeout ${idle}`, " exit");
   baseline.push("aaa authentication minimum-password-length 14", "aaa accounting all-mgmt default start-stop local");
   if (stp) baseline.push("spanning-tree mode mstp", "spanning-tree");
-  blocks.push({ title: "Aruba CX · Baseline", cli: cli(baseline) });
+  const baselineReady = !issues.some(({ severity }) => severity === "error");
+  if (baselineReady) blocks.push({ title: "Aruba CX · Baseline", cli: cli(baseline) });
 
   const services: string[] = [];
   if (vrfValid) {
@@ -533,7 +627,7 @@ function generate(input: ProjectInput): PlatformOutput {
       checks.push("Gây một sự kiện thử được phép và đối chiếu bản ghi tại collector đã chọn.");
     }
   }
-  if (services.length) blocks.push({ title: "Aruba CX · Dịch vụ quản trị", cli: cli(services) });
+  if (baselineReady && services.length) blocks.push({ title: "Aruba CX · Dịch vụ quản trị", cli: cli(services) });
   if (stp) checks.push("Kiểm tra show spanning-tree, root bridge và trạng thái cổng sau khi bật MSTP.");
 
   controls.push(
@@ -572,17 +666,19 @@ function generate(input: ProjectInput): PlatformOutput {
       evidence: "show spanning-tree", url: bridging.url },
   );
 
-  const network = configureSwitch(data, device, (field, message, line, severity = "error") =>
-    issues.push({ path: `platform.${field}`, message, severity, section: "interfaces", ...(line === undefined ? {} : { line }) }));
+  const network = configureSwitch(data, device, (field, message, line, severity = "error") => {
+    issues.push({ path: `platform.${field}`, message, severity, section: "interfaces", ...(line === undefined ? {} : { line }) });
+  }, vsf ? vsfPortsResolver(device) : undefined, madVlan);
   if (network.commands.length && !issues.some(({ section, severity }) => section === "interfaces" && severity === "error")) {
     blocks.push({ title: "Aruba CX · VLAN và cổng", file: "02-interfaces.cli", cli: cli(network.commands) });
     checks.push("Đối chiếu VLAN, native/tagged VLAN ở đầu đối diện và trạng thái cổng bằng show vlan và show interface brief.");
     if (network.lags) checks.push("Khi gia nhập LAG, AOS-CX bỏ cấu hình riêng của cổng member. Kiểm tra show capacities lag trước khi nhập. Sau khi đấu nối, đối chiếu tốc độ, LACP actor/partner và forwarding bằng show lacp interfaces và show lacp aggregates. Ít nhất một đầu LACP phải ở mode active.");
+    if (vsf && network.lags) checks.push("Khi cần chịu lỗi một switch, chọn cổng LACP ở cả hai member và xác nhận các link dùng cùng tốc độ.");
     if (network.svis) checks.push("Kiểm tra IP và trạng thái từng SVI bằng show interface vlan, rồi kiểm tra kết nối và chính sách định tuyến giữa các VLAN trong VRF default.");
     if (isCx6200(family) || family === "8100") checks.push("Xác nhận các VLAN trong thiết kế không nằm trong dải dành riêng bằng show system internal-vlan-range.");
-    if (family === "6300F" || isDataCenter(family)) checks.push("Đối chiếu vai trò Layer 2 của cổng và LAG. Xác nhận switch chưa tham gia VSX.");
+    if (!vsf && (isCx6300(family) || isDataCenter(family))) checks.push("Đối chiếu vai trò Layer 2 của cổng và LAG. Xác nhận switch chưa tham gia VSX.");
   }
-  return { issues, blocks, preflight, checks, controls, switching: network.switching };
+  return { issues, blocks, preflight, checks, controls: baselineControlStatus(controls, baselineReady), switching: network.switching };
 }
 
 export const aruba: PlatformAdapter = {

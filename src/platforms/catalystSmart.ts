@@ -1,6 +1,7 @@
 import type { BaselineItem, Block, DeviceCatalogEntry, Issue, Port, ProjectInput, Source } from "../model.ts";
 import type { PlatformAdapter, PlatformOutput } from "../platform.ts";
-import { resolvePortSelection } from "../portRange.ts";
+import { catalyst1300StackDevice, catalyst1300PortsResolver } from "../catalyst1300Catalog.ts";
+import { compactPortRange, portNameMap, resolvePortSelection } from "../portRange.ts";
 import { integerInRange, isUnicastIpv4, parseCidr, validHostname, type ParsedAddress } from "../validator.ts";
 
 const root = "https://www.cisco.com/c/en/us/td/docs/switches/campus-lan-switches-access";
@@ -200,7 +201,7 @@ function switchport(mode: string, vlanSpec: string, native: string, vlans: Map<s
   return [" switchport mode trunk", ` switchport trunk native vlan ${native}`, ` switchport trunk allowed vlan ${list}`];
 }
 
-function network(values: Record<string, string>, variant: Variant, report: Report) {
+function network(values: Record<string, string>, variant: Variant, report: Report, stacked: boolean) {
   const vlans = new Map<string, { name: string; address?: ParsedAddress }>();
   const names = new Set(["default"]);
   for (const { line, parts } of rows(values.vlans ?? "", "vlans", report)) {
@@ -224,16 +225,20 @@ function network(values: Record<string, string>, variant: Variant, report: Repor
   if (sviCount > variant.maxSvi) {
     report("vlans", `Tối đa ${variant.maxSvi} SVI IPv4 mới để dành chỗ cho interface quản trị mặc định.`);
   }
-  if ((values.routingIntent && values.routingIntent !== "enabled") || (sviCount > 1 && values.routingIntent !== "enabled")) {
-    report("routingIntent", "IP routing bật mặc định. Xác nhận thiết kế cho phép định tuyến IPv4 trước khi xuất nhiều SVI.");
+  if ((values.routingIntent && values.routingIntent !== "enabled") || (sviCount > (stacked ? 0 : 1) && values.routingIntent !== "enabled")) {
+    report("routingIntent", stacked
+      ? "IP routing bật mặc định. Xác nhận thiết kế cho phép định tuyến IPv4, kể cả từ VLAN quản trị mặc định."
+      : "IP routing bật mặc định. Xác nhận thiết kế cho phép định tuyến IPv4 trước khi xuất nhiều SVI.");
   }
 
   const lines: string[] = [];
   if (vlans.size) {
     lines.push("vlan database", ...[...vlans].map(([id, { name }]) => ` vlan ${id} name ${name}`), " exit");
   }
-  const allowedPorts = new Map(variant.device.ports.filter(({ physical }) => physical).map(({ name, media }) => [name, media]));
-  const eligibleNames = new Map(variant.device.ports.filter(({ physical, vlan }) => physical && vlan).map(({ name }) => [name, name]));
+  const allowedPorts = new Map(variant.device.ports.filter(({ physical, lacp }) => physical && lacp).map(({ name, media }) => [name, media]));
+  const eligibleNames = portNameMap(variant.device.ports);
+  const selectPorts = stacked ? catalyst1300PortsResolver(variant.device)
+    : (value: string) => resolvePortSelection(value, eligibleNames, variant.device.os);
   const usedPorts = new Set<string>();
   const trunks: string[] = [];
   let hasPortRange = false;
@@ -243,7 +248,7 @@ function network(values: Record<string, string>, variant: Variant, report: Repor
       continue;
     }
     const [selection, mode, id, native = ""] = parts;
-    const ports = resolvePortSelection(selection, eligibleNames, (name) => name.toLowerCase().replace(/^g(?=\d)/, "gi"));
+    const ports = selectPorts(selection);
     const commands = switchport(mode, id, native, vlans);
     if (typeof ports === "string") report("ports", `Dòng ${line}: ${ports}`, line);
     if (typeof commands === "string") report("ports", `Dòng ${line}: ${commands}`, line);
@@ -255,11 +260,16 @@ function network(values: Record<string, string>, variant: Variant, report: Repor
       continue;
     }
     ports.names.forEach((port) => usedPorts.add(port));
-    const first = ports.names[0];
-    if (ports.end) hasPortRange = true;
     if (mode === "trunk") trunks.push(...ports.names);
-    const selectors = ports.end && first.replace(/\d+$/, "") === ports.end.replace(/\d+$/, "")
-      ? [`range ${first}-${ports.end.split("/").at(-1)}`] : ports.names;
+    const selectors = ports.ranges.flatMap((range) => {
+      const first = range[0];
+      const last = range.at(-1)!;
+      if (range.length === 1 || first.replace(/\d+$/, "") !== last.replace(/\d+$/, "")) return range;
+      const compact = compactPortRange(range, eligibleNames);
+      if (!compact) return range;
+      hasPortRange = true;
+      return [`range ${compact}`];
+    });
     for (const selector of selectors) lines.push(`interface ${selector}`, ...(mode === "trunk" ? [" shutdown"] : []), ...commands, " exit");
   }
 
@@ -268,11 +278,16 @@ function network(values: Record<string, string>, variant: Variant, report: Repor
   const assignments: string[] = [];
   for (const { line, parts } of rows(values.lacp ?? "", "lacp", report)) {
     const [id, list = "", mode, vlanSpec = "", native = ""] = parts;
-    const members = list.split("+");
+    const selection = selectPorts(list);
+    if (typeof selection === "string") {
+      report("lacp", `Dòng ${line}: ${selection}`, line);
+      continue;
+    }
+    const { names: members } = selection;
     const commands = switchport(mode, vlanSpec, native, vlans);
     const assigned = members.find((member) => usedPorts.has(member));
     if (parts.length > 5 || !integerInRange(id, 1, variant.maxLag) || groups.has(id) ||
-      members.length < 2 || members.length > 8 || new Set(members).size !== members.length ||
+      members.length < 2 || members.length > 8 ||
       members.some((member) => !allowedPorts.has(member)) ||
       new Set(members.map((member) => allowedPorts.get(member))).size !== 1) {
       report("lacp", `Dòng ${line}: chọn nhóm 1–${variant.maxLag} chưa dùng và 2–8 cổng khác nhau, cùng loại trong danh mục.`, line);
@@ -292,9 +307,10 @@ function network(values: Record<string, string>, variant: Variant, report: Repor
       staged.push(member);
       assignments.push(`interface ${member}`, ` channel-group ${id} mode auto`, " exit");
     }
-    assignments.push(`interface port-channel ${id}`, ...commands, " exit");
+    assignments.push(`interface port-channel ${id}`, ...(stacked ? [" shutdown"] : []), ...commands, " exit");
   }
-  lines.push(...staged.flatMap((port) => [`interface ${port}`, " shutdown", " exit"]), ...assignments);
+  if (!stacked) lines.push(...staged.flatMap((port) => [`interface ${port}`, " shutdown", " exit"]));
+  lines.push(...assignments);
   for (const [id, { address }] of vlans) {
     if (address) lines.push(`interface vlan ${id}`, ` ip address ${address.address} ${address.mask}`, " exit");
   }
@@ -313,9 +329,18 @@ function block(title: string, lines: string[], file?: Block["file"]): Block {
 }
 
 function generate(input: ProjectInput, target: DeviceCatalogEntry): PlatformOutput {
+  return render(input, target, false);
+}
+
+export function renderCatalyst1300Stack(input: ProjectInput, target: DeviceCatalogEntry): PlatformOutput {
+  return render(input, target, true);
+}
+
+function render(input: ProjectInput, target: DeviceCatalogEntry, stacked: boolean): PlatformOutput {
   const variant = variants.find(({ device }) => [input.device, target].every((entry) =>
     entry.vendor === device.vendor && entry.model === device.model && entry.version === device.version && entry.build === device.build));
-  if (!variant || target.os !== os) {
+  const stackDevice = stacked && variant ? catalyst1300StackDevice(variant.device) : undefined;
+  if (!variant || target.os !== os || (stacked && !stackDevice)) {
     return { issues: [{ path: "device.version", section: "device", severity: "error", message: "Tổ hợp Catalyst và firmware này chưa được hỗ trợ." }],
       blocks: [], preflight: [], checks: [] };
   }
@@ -324,7 +349,8 @@ function generate(input: ProjectInput, target: DeviceCatalogEntry): PlatformOutp
   const report = (section: Issue["section"]): Report => (key, message, line) =>
     issues.push({ path: `platform.${key}`, section, severity: "error", message, ...(line === undefined ? {} : { line }) });
   const hostname = input.device.hostname;
-  if (!validHostname(hostname) || !/^[A-Za-z]/.test(hostname)) {
+  const hostnameValid = validHostname(hostname) && /^[A-Za-z]/.test(hostname);
+  if (!hostnameValid) {
     issues.push({ path: "device.hostname", section: "device", severity: "error", message: "Nhập hostname 1–24 ký tự ASCII, bắt đầu bằng chữ cái." });
   }
   const dns = servers(values.dns ?? "", 8, "dns", report("baseline"));
@@ -334,15 +360,18 @@ function generate(input: ProjectInput, target: DeviceCatalogEntry): PlatformOutp
   if (dns.length) baseline.push(`ip name-server ${dns.join(" ")}`, "ip domain lookup");
   if (sntp.length) baseline.push("no sntp server", ...sntp.map((address) => `sntp server ${address} poll`),
     "sntp unicast client enable", "clock source sntp");
-  const product = variant.xSeries ? "Catalyst 1300X" : "Catalyst 1200/1300";
+  const product = stacked ? "Catalyst 1300 Stack" : variant.xSeries ? "Catalyst 1300X" : "Catalyst 1200/1300";
   const blocks = baselineReady ? [block(`Cisco · Baseline ${product}`, baseline)] : [];
   const requestedNetwork = [values.vlans, values.ports, values.lacp].some((value) => value?.trim());
-  const { lines, staged, trunks, hasPortRange, switching } = network(values, variant, report("interfaces"));
-  if (requestedNetwork && values.factoryReviewed !== "yes") {
+  const { lines, staged, trunks, hasPortRange, switching } = network(values, { ...variant, device: stackDevice ?? variant.device }, report("interfaces"), stacked);
+  if (requestedNetwork && !stacked && values.factoryReviewed !== "yes") {
     report("interfaces")("factoryReviewed", "Xác nhận switch xuất xưởng, console độc lập, cáp dữ liệu đang rời và các cổng đã chọn ở chế độ network.");
   }
-  const networkReady = baselineReady && lines.length > 0 && !issues.some(({ section }) => section === "interfaces");
-  if (networkReady) blocks.push(block(`Cisco · VLAN, SVI và LACP ${product}`, lines, "02-interfaces.cli"));
+  const networkReady = hostnameValid && lines.length > 0 && !issues.some(({ section }) => section === "interfaces");
+  const networkDesigned = hostnameValid && lines.length > 0 &&
+    !issues.some(({ section, path }) => section === "interfaces" && path !== "platform.factoryReviewed" && path !== "platform.routingIntent");
+  const networkBlock = networkDesigned ? block(`Cisco · VLAN, SVI và LACP ${product}`, lines, "02-interfaces.cli") : undefined;
+  if (networkReady && networkBlock) blocks.push(networkBlock);
   if (networkReady && staged.length && target.model === "C1300-48P-4X") {
     issues.push({ path: "platform.lacp", section: "interfaces", severity: "warning",
       message: "Cisco CSCww15606 ghi nhận LAG trên C1300-48P-4X có thể mất khoảng 5 phút để chuyển tiếp lại sau chuyển trạng thái STP." });
@@ -352,7 +381,7 @@ function generate(input: ProjectInput, target: DeviceCatalogEntry): PlatformOutp
   const control = (code: string, label: string, value: string, evidence: string, url: string,
     status: BaselineItem["status"] = baselineReady ? "emit" : "missing"): BaselineItem => ({
     id: code, code, label, group: product, value, status,
-    source: status === "manual" ? "Thiết kế quản trị" : "Baseline nội bộ", criterion: value, evidence, url,
+    source: status === "manual" ? "Thiết kế quản trị" : "Baseline khuyến nghị", criterion: value, evidence, url,
   });
   const controls = [
     control("CAT-SYS-01", "Hostname", hostname, "Đối chiếu prompt và running-config.", docs.system),
@@ -367,15 +396,17 @@ function generate(input: ProjectInput, target: DeviceCatalogEntry): PlatformOutp
   ];
   return {
     issues, blocks, controls, switching,
+    ...(networkBlock && !networkReady ? { previewBlocks: [{ ...networkBlock, file: "02-interfaces.cli" }] } : {}),
     preflight: ["show version", "show inventory", ...(variant.stackable ? ["show stack", "show stack configuration"] : []),
       "show interfaces status", "show vlan", "show vlan internal usage", "show interfaces port-channel",
-      "show running-config", "show ip route", "show ip http", "show ip https", "show sntp configuration"],
+      "show running-config", ...(stacked ? ["show ip interface"] : []), "show ip route", "show ip http", "show ip https", "show sntp configuration"],
     checks: [
-      `Xác nhận ${target.model}, firmware ${target.version}, unit 1/slot 0 và trạng thái xuất xưởng. Nạp qua console, giữ cáp dữ liệu rời và kiểm tra truy cập HTTPS trước khi chuyển sang quản trị từ xa.`,
-      ...(variant.stackable ? ["Dùng show stack và show stack configuration để xác nhận switch standalone và các cổng đã chọn ở chế độ network."] : []),
+      stacked ? "Nạp một lần qua console của unit Active. Giữ cáp dữ liệu rời và kiểm tra truy cập HTTPS trước khi chuyển sang quản trị từ xa."
+        : `Xác nhận ${target.model}, firmware ${target.version}, unit 1/slot 0 và trạng thái xuất xưởng. Nạp qua console, giữ cáp dữ liệu rời và kiểm tra truy cập HTTPS trước khi chuyển sang quản trị từ xa.`,
+      ...(variant.stackable && !stacked ? ["Dùng show stack và show stack configuration để xác nhận switch standalone và các cổng đã chọn ở chế độ network."] : []),
       ...(variant.uplink === "sfpPlus" ? [
         variant.stackable
-          ? `Dùng show interfaces status để đối chiếu tên te1/0 và tốc độ 10 GbE của uplink ${variant.xSeries ? "SFP28" : "SFP+"}. Với LACP, kiểm tra module và tốc độ từng member ở cả hai đầu.`
+          ? `Dùng show interfaces status để đối chiếu ${stacked ? "tên uplink theo unit" : "tên te1/0"} và tốc độ 10 GbE của uplink ${variant.xSeries ? "SFP28" : "SFP+"}. Với LACP, kiểm tra module và tốc độ từng member ở cả hai đầu.`
           : "Dùng show interfaces status để đối chiếu tên CLI của SFP+. Profile này xuất CLI cho cổng RJ45.",
       ] : []),
       ...(variant.mixed5G ? ["Đối chiếu ánh xạ CLI của các cổng RJ45 1/5 GbE bằng show interfaces status. Wizard xuất CLI cho uplink 10 GbE đã đối chiếu."] : []),
@@ -398,7 +429,11 @@ function generate(input: ProjectInput, target: DeviceCatalogEntry): PlatformOutp
       ...(networkReady && trunks.length ? [
         `Các cổng trunk ${trunks.join(", ")} đang shutdown. Đối chiếu mode, native VLAN và allowed VLAN ở hai đầu trước khi bật từng cổng bằng no shutdown.`,
       ] : []),
-      ...(networkReady && staged.length ? [
+      ...(networkReady && staged.length && stacked ? [
+        `Đã sinh shutdown trên Port-Channel. Giữ cáp dữ liệu của các cổng ${staged.join(", ")} rời trong lúc tạo nhóm và đối chiếu VLAN/LACP ở hai đầu.`,
+        "Chuẩn bị đầu đối diện phát LACP. Nối cáp đầu tiên, bật Port-Channel bằng no shutdown rồi kiểm tra show interfaces port-channel po<ID>. Đối chiếu LACP Partner System ID và trạng thái synchronization, collecting, distributing bằng show lacp ethernet <cổng> và show lacp ethernet <cổng> protocol-state. Xác minh từng đường trước khi nối đường tiếp theo.",
+        "Nếu LACP hoặc VLAN không khớp, rút cáp vừa nối. Nếu cần cô lập cả nhóm, shutdown Port-Channel và kiểm tra link đã ngừng chuyển tiếp.",
+      ] : networkReady && staged.length ? [
         `Các cổng ${staged.join(", ")} đang shutdown. Cisco có thể cho một cổng tham gia nhóm khi chưa nhận LACP PDU. Chuẩn bị peer chủ động phát LACP rồi bật một cổng bằng interface <cổng> và no shutdown.`,
         "Dùng show lacp ethernet <cổng> để xác nhận Partner System ID đúng thiết kế và khác 0, cùng trạng thái synchronization, collecting và distributing trên liên kết. Chỉ bật cổng tiếp theo khi kiểm tra đạt. Nếu kiểm tra thất bại, shutdown cổng vừa bật và kiểm tra cấu hình hai đầu.",
       ] : []),
@@ -418,9 +453,9 @@ const fields: PlatformAdapter["fields"] = [
       hint: "IP routing bật mặc định. Xác nhận theo thiết kế khi khai báo nhiều SVI IPv4.",
       options: [{ value: "enabled", label: "Cho phép định tuyến IPv4 giữa các SVI" }] },
     { key: "ports", label: "Cổng access hoặc trunk", section: "interfaces", multiline: true,
-      hint: "Cổng hoặc dải,mode,VLAN[+VLAN][,native]. Ví dụ gi1/0/1-4,access,20 hoặc gi1/0/5,trunk,20+30,30." },
+      hint: "Cổng hoặc dải,mode,VLAN[+VLAN][,native]." },
     { key: "lacp", label: "Nhóm LACP", section: "interfaces", multiline: true,
-      hint: "ID,cổng+cổng,mode,VLAN[+VLAN],native. Ví dụ 1,gi1/0/1+gi1/0/2,trunk,20+30,20." },
+      hint: "ID,cổng hoặc dải,mode,VLAN[+VLAN][,native]. Ví dụ 1,1-2,trunk,20+30,20. Dùng + giữa các cổng hoặc dải rời." },
     { key: "factoryReviewed", label: "Xác nhận thiết bị xuất xưởng", section: "interfaces",
       options: [{ value: "yes", label: "Đã kiểm tra switch standalone, cổng ở chế độ network, console và cáp rời" }] },
 ];
@@ -431,10 +466,8 @@ export const catalystSmart: PlatformAdapter = {
   fieldsForDevice(device) {
     const [first, second] = device.ports.filter(({ physical }) => physical);
     return fields.map((field) => {
-      if (field.key === "ports" && first && second) return { ...field,
-        hint: `Cổng hoặc dải,mode,VLAN[+VLAN][,native]. Ví dụ ${first.name}-${second.name.split("/").at(-1)},access,20 hoặc ${first.name},trunk,20+30,30.` };
       if (field.key === "lacp" && first && second) return { ...field,
-        hint: `ID,cổng+cổng,mode,VLAN[+VLAN],native. Ví dụ 1,${first.name}+${second.name},trunk,20+30,20.` };
+        hint: `ID,cổng hoặc dải,mode,VLAN[+VLAN][,native]. Ví dụ 1,${first.name}+${second.name},trunk,20+30,20. Dùng + giữa các cổng hoặc dải rời.` };
       return field;
     });
   },

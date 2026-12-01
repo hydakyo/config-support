@@ -28,13 +28,38 @@ test("NX-OS expands access/trunk ranges per port before staging, capacity and LA
   assert.ok(capacity.issues.some(({ message }) => /Vượt giới hạn Rapid PVST/.test(message)));
 });
 
+test("NX-OS LACP aliases and faceplate ranges produce canonical members and enforce conflicts", () => {
+  const render = (members: string, ports = "") => nxos.generate(input({
+    factoryReviewed: "yes", vlans: "20,USERS", ports, lacp: "10,active," + members + ",access,20",
+  }), device);
+  const canonical = render("Ethernet1/1+Ethernet1/2");
+  assert.equal(canonical.blocks.length, 2);
+  for (const members of ["Eth1/1 + Ethernet 1/2", "1-2"]) {
+    const result = render(members);
+    assert.deepEqual(result.issues, []);
+    assert.deepEqual(result.blocks, canonical.blocks);
+  }
+  for (const [members, ports, message] of [
+    ["1-2+Eth1/2", "", /Ethernet1\/2 bị lặp/],
+    ["54-55", "", /Cổng 55 chưa hỗ trợ/],
+    ["48-49", "", /cổng cùng loại/],
+    ["1-2", "Ethernet1/2,access,20", /Ethernet1\/2 đã được gán/],
+  ] as const) {
+    const result = render(members, ports);
+    assert.equal(result.blocks.length, 1);
+    assert.ok(result.issues.some((issue) => issue.line === 1 && issue.path === "platform.lacp" && message.test(issue.message)));
+  }
+});
+
 test("NX-OS registers exact models, releases, and model-specific port media", () => {
   const layouts = {
     "N9K-C93180YC-FX3": [54, "SFP28 · 100M/1/10/25 GbE", "QSFP28 · 10/25/40/50/100 GbE"],
     "N9K-C93108TC-FX3": [54, "BASE-T · 100M/1/10 GbE", "QSFP28 · 40/100 GbE"],
     "N9K-C93180YC-FX": [54, "SFP28 · 1/10/25 GbE", "QSFP28 · 40/100 GbE"],
     "N9K-C93180YC-EX": [54, "SFP28 · 1/10/25 GbE", "QSFP28 · 40/100 GbE"],
+    "N9K-C93108TC-EX": [54, "BASE-T · 100M/1/10 GbE", "QSFP28 · 40/100 GbE"],
     "N9K-C93240YC-FX2": [60, "SFP28 · 1/10/25 GbE", "QSFP28 · 40/100 GbE"],
+    "N9K-C9336C-FX2": [36, undefined, "QSFP28 · 40/100 GbE"],
   } as const;
   const releaseSlugs: Record<string, string> = { "10.3(9)M": "1039", "10.4(8)M": "1048", "10.6(4)M": "1064M" };
   assert.deepEqual(nxos.devices.map(({ model, version }) => [model, version]), [
@@ -42,7 +67,9 @@ test("NX-OS registers exact models, releases, and model-specific port media", ()
     ["N9K-C93108TC-FX3", "10.4(8)M"], ["N9K-C93108TC-FX3", "10.6(4)M"],
     ["N9K-C93180YC-FX", "10.4(8)M"], ["N9K-C93180YC-FX", "10.6(4)M"],
     ["N9K-C93180YC-EX", "10.3(9)M"],
+    ["N9K-C93108TC-EX", "10.3(9)M"],
     ["N9K-C93240YC-FX2", "10.4(8)M"], ["N9K-C93240YC-FX2", "10.6(4)M"],
+    ["N9K-C9336C-FX2", "10.4(8)M"], ["N9K-C9336C-FX2", "10.6(4)M"],
   ]);
   for (const target of nxos.devices) {
     const [count, downlink, uplink] = layouts[target.model as keyof typeof layouts];
@@ -51,8 +78,9 @@ test("NX-OS registers exact models, releases, and model-specific port media", ()
     assert.equal(target.ports.length, count);
     assert.deepEqual(target.ports.map(({ name }) => name),
       Array.from({ length: count }, (_, index) => `Ethernet1/${index + 1}`));
-    assert.ok(target.ports.slice(0, 48).every(({ media, role }) => media === downlink && role === "Downlink"));
-    assert.ok(target.ports.slice(48).every(({ media, role }) => media === uplink && role === "Uplink"));
+    const downlinks = downlink ? 48 : 0;
+    assert.ok(target.ports.slice(0, downlinks).every(({ media, role }) => media === downlink && role === "Downlink"));
+    assert.ok(target.ports.slice(downlinks).every(({ media, role }) => media === uplink && role === "Uplink"));
     assert.ok(target.sources.some(({ url }) => url.includes(`release-notes-${releaseSlugs[target.version]}.html`)));
   }
   const unsupported = input();
@@ -65,8 +93,9 @@ test("NX-OS registers exact models, releases, and model-specific port media", ()
 
 test("NX-OS generates new profiles with release-specific references and factory port checks", () => {
   for (const target of nxos.devices) {
+    const member = Math.min(target.ports.length, 48);
     const platform = {
-      vlans: "20,Users,192.0.2.1/24", lacp: "10,active,Ethernet1/1+Ethernet1/48,access,20",
+      vlans: "20,Users,192.0.2.1/24", lacp: `10,active,Ethernet1/1+Ethernet1/${member},access,20`,
       dns: "192.0.2.53", ntp: "198.51.100.123",
     };
     const unconfirmed = nxos.generate(input(platform, target), target);
@@ -81,15 +110,16 @@ test("NX-OS generates new profiles with release-specific references and factory 
     assert.ok(baselineDocs.every((url) => url?.includes(train)));
     const network = confirmed.blocks.find(({ file }) => file === "02-interfaces.cli")?.cli ?? "";
     assert.match(network, /interface port-channel 10\n shutdown/);
-    assert.match(network, /interface Ethernet1\/48\n shutdown[^]* channel-group 10 mode active/);
-    assert.match(network, /interface vlan 20\n shutdown\n ip address 192\.0\.2\.1\/24[^]*interface Ethernet1\/48\n no shutdown/);
+    assert.match(network, new RegExp(`interface Ethernet1/${member}\n shutdown[^]* channel-group 10 mode active`));
+    assert.match(network, new RegExp(`interface vlan 20\n shutdown\n ip address 192\\.0\\.2\\.1/24[^]*interface Ethernet1/${member}\n no shutdown`));
   }
 });
 
 test("NX-OS keeps legacy EX on its exact train and validates the larger FX2 uplink range", () => {
-  const ex = nxos.devices.find(({ model }) => model === "N9K-C93180YC-EX")!;
-  const wrongEx = { ...ex, version: "10.4(8)M" };
-  assert.equal(nxos.generate(input({}, wrongEx), wrongEx).blocks.length, 0);
+  for (const target of nxos.devices.filter(({ model }) => model.endsWith("-EX"))) {
+    const wrongEx = { ...target, version: "10.4(8)M" };
+    assert.equal(nxos.generate(input({}, wrongEx), wrongEx).blocks.length, 0);
+  }
 
   for (const target of nxos.devices.filter(({ model }) => model === "N9K-C93240YC-FX2")) {
     const platform = { vlans: "20,Users", factoryReviewed: "yes",
@@ -102,13 +132,26 @@ test("NX-OS keeps legacy EX on its exact train and validates the larger FX2 upli
     assert.match(bad.issues.find(({ path }) => path === "platform.ports")!.message, /Ethernet1\/1–60/);
     assert.equal(bad.blocks.length, 1);
   }
+
+  for (const target of nxos.devices.filter(({ model }) => model === "N9K-C9336C-FX2")) {
+    const platform = { vlans: "20,Users", factoryReviewed: "yes", ports: "33-36,access,20" };
+    const good = nxos.generate(input(platform, target), target);
+    assert.deepEqual(good.issues, []);
+    assert.match(good.blocks[1].cli, /interface Ethernet1\/36\n shutdown[^]*switchport access vlan 20/);
+    assert.doesNotMatch(good.blocks[1].cli, /^interface Ethernet1\/37$/m);
+    const bad = nxos.generate(input({ ...platform, ports: "33-37,access,20" }, target), target);
+    assert.match(bad.issues.find(({ path }) => path === "platform.ports")!.message, /Ethernet1\/1–36/);
+    assert.equal(bad.blocks.length, 1);
+  }
 });
 
 test("NX-OS applies model-specific SVI scale while reserving the VLAN 1 SVI", () => {
   const fx = nxos.devices.find(({ model }) => model === "N9K-C93180YC-FX")!;
+  const tcEx = nxos.devices.find(({ model }) => model === "N9K-C93108TC-EX")!;
+  const allQsfp = nxos.devices.find(({ model }) => model === "N9K-C9336C-FX2")!;
   const vlans = Array.from({ length: 1000 }, (_, index) =>
     `${index + 2},VLAN${index + 2},10.${Math.floor(index / 256)}.${index % 256}.1/24`);
-  for (const [target, allowed] of [[device, 509], [fx, 999]] as const) {
+  for (const [target, allowed] of [[device, 509], [fx, 999], [tcEx, 999], [allQsfp, 999]] as const) {
     const valid = nxos.generate(input({ factoryReviewed: "yes", vlans: vlans.slice(0, allowed).join("\n") }, target), target);
     assert.deepEqual(valid.issues, []);
     assert.equal(valid.blocks.length, 2);

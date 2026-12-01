@@ -36,6 +36,82 @@ test("IOS and IOS XE validate the entire access/trunk range against the selected
   }
 });
 
+test("Catalyst maps interface aliases to native names and rejects gaps and wrong port types", () => {
+  const generate = (model: string, ports: string) => {
+    const target = cisco.devices.find((entry) => entry.model === model)!;
+    return cisco.generate(input({ vlans: "20,USERS\n30,VOICE", factoryReviewed: "yes", ports }, target), target);
+  };
+  const fast = generate("C1000FE-24P-4G-L", "FastEthernet 1/0/1 - Fa1/0/2+fa1/0/24,trunk,20+30,30");
+  assert.deepEqual(fast.issues, []);
+  assert.deepEqual([...fast.switching!.usedPorts], ["Fa1/0/1", "Fa1/0/2", "Fa1/0/24"]);
+  const gigabit = generate("C1000-24T-4X-L", "g1/0/1-GigabitEthernet 1/0/2+TenGigabitEthernet 1/0/1-2,access,20");
+  assert.deepEqual(gigabit.issues, []);
+  assert.deepEqual([...gigabit.switching!.usedPorts], ["Gi1/0/1", "Gi1/0/2", "Te1/0/1", "Te1/0/2"]);
+  const multigig = generate("C9300X-24Y", "TwentyFiveGigE 1/0/1-2,access,20");
+  assert.deepEqual(multigig.issues, []);
+  assert.deepEqual([...multigig.switching!.usedPorts], ["Twe1/0/1", "Twe1/0/2"]);
+  const mixedBanks = generate("C9500X-60L4D", "FiftyGigabitEthernet 1/0/29-30+FourHundredGigE 1/0/31-32,trunk,20+30,30");
+  assert.deepEqual(mixedBanks.issues, []);
+  assert.deepEqual([...mixedBanks.switching!.usedPorts], ["Fif1/0/29", "Fif1/0/30", "Fou1/0/31", "Fou1/0/32"]);
+  for (const [model, ports, missing] of [
+    ["C1000FE-24P-4G-L", "Gi1/0/1-24,access,20", "Gi1/0/1"],
+    ["C1000FE-24P-4G-L", "Fa1/0/23-25,access,20", "Fa1/0/25"],
+    ["C9500X-60L4D", "FiftyGigabitEthernet 1/0/30-Fif1/0/35,access,20", "Fif1/0/31"],
+    ["C1000-24T-4X-L", "Gi1/0/1-02,access,20", "Gi1/0/02"],
+  ]) {
+    const rejected = generate(model, ports);
+    assert.ok(rejected.issues.some(({ path, message, line }) =>
+      path === "platform.ports" && message.includes(`Cổng ${missing} chưa hỗ trợ`) && line === 1), ports);
+    assert.deepEqual([...rejected.switching!.usedPorts], []);
+    assert.ok(rejected.blocks.every(({ file }) => file !== "02-interfaces.cli"));
+  }
+});
+
+test("Catalyst access/trunk ranges use verified faceplate numbers across native port banks", () => {
+  for (const [model, range, expected] of [
+    ["C1000-8T-2G-L", "9-10", ["Gi1/0/9", "Gi1/0/10"]],
+    ["C1000-16P-2G-L", "17-18", ["Gi1/0/17", "Gi1/0/18"]],
+    ["C1000-24T-4G-L", "25-28", ["Gi1/0/25", "Gi1/0/26", "Gi1/0/27", "Gi1/0/28"]],
+    ["C1000-48FP-4G-L", "49-50", ["Gi1/0/49", "Gi1/0/50"]],
+    ["C9500-24Y4C", "24-25", ["Twe1/0/24", "Hu1/0/25"]],
+    ["C9500X-28C8D", "14-16", ["Hu1/0/14", "Fou1/0/15", "Fou1/0/16"]],
+    ["C9500X-60L4D", "30-35", ["Fif1/0/30", "Fou1/0/31", "Fou1/0/32", "Fou1/0/33", "Fou1/0/34", "Fif1/0/35"]],
+    ["C1000-24T-4X-L", "1-2", ["Gi1/0/1", "Gi1/0/2"]],
+    ["C9200L-24T-4X", "1-2", ["Gi1/0/1", "Gi1/0/2"]],
+  ] as const) {
+    const target = cisco.devices.find((entry) => entry.model === model)!;
+    const result = cisco.generate(input({ factoryReviewed: "yes", vlans: "20,USERS\n30,VOICE",
+      ports: range + ",trunk,20+30,30" }, target), target);
+    assert.deepEqual(result.issues, [], model);
+    const cli = result.blocks.find(({ file }) => file === "02-interfaces.cli")?.cli ?? "";
+    assert.deepEqual([...cli.matchAll(/^interface (\S+)$/gm)].map((match) => match[1]), expected, model);
+  }
+});
+
+test("Catalyst LACP uses the same names and ranges as access/trunk and checks canonical conflicts", () => {
+  const target = cisco.devices.find(({ model }) => model === "C1000-24T-4G-L")!;
+  const generate = (members: string, ports = "") => cisco.generate(input({
+    vlans: "20,USERS", factoryReviewed: "yes", ports, lacp: "1,active," + members + ",access,20",
+  }, target), target);
+  const canonical = generate("Gi1/0/25+Gi1/0/26");
+  assert.equal(canonical.blocks.length, 2);
+  for (const members of ["25-26", "g1/0/25 + GigabitEthernet 1/0/26"]) {
+    const result = generate(members);
+    assert.deepEqual(result.issues, []);
+    assert.deepEqual(result.blocks, canonical.blocks);
+  }
+  for (const [members, ports, message] of [
+    ["25-26+gi1/0/25", "", /Gi1\/0\/25 bị lặp/],
+    ["27-29", "", /Cổng 29 chưa hỗ trợ/],
+    ["24-25", "", /cổng cùng loại/],
+    ["25-26", "Gi1/0/25,access,20", /Gi1\/0\/25 đã được gán/],
+  ] as const) {
+    const result = generate(members, ports);
+    assert.equal(result.blocks.length, 1);
+    assert.ok(result.issues.some((issue) => issue.line === 1 && issue.path === "platform.lacp" && message.test(issue.message)));
+  }
+});
+
 test("Cisco registers exact releases and fixed port ranges for each Catalyst SKU family", () => {
   assert.deepEqual(cisco.devices.filter(({ os }) => os === "IOS XE").map(({ model, version, build, ports }) =>
     [model, version, build, ports.length, ports.at(-1)?.name]),
@@ -66,18 +142,22 @@ test("Cisco registers exact releases and fixed port ranges for each Catalyst SKU
           ["C9300-48U", version, "", 48, "Gi1/0/48"],
         ] : []),
       ]),
-      ...["17.15.6", "17.18.4"].flatMap((version) => [24, 48].flatMap((count) => [
-        [`C9200L-${count}T-4G`, version, "", count + 4, "Gi1/1/4"],
-        [`C9200L-${count}T-4X`, version, "", count + 4, "Te1/1/4"],
-        [`C9200L-${count}P-4G`, version, "", count + 4, "Gi1/1/4"],
-        [`C9200L-${count}P-4X`, version, "", count + 4, "Te1/1/4"],
-      ])),
-      ["C9200-24T", "17.18.5", "", 24, "Gi1/0/24"],
-      ["C9200-24P", "17.18.5", "", 24, "Gi1/0/24"],
-      ["C9200-48T", "17.18.5", "", 48, "Gi1/0/48"],
-      ["C9200-48P", "17.18.5", "", 48, "Gi1/0/48"],
-      ["C9200CX-8P-2X2G", "17.18.5", "", 12, "uplink-2-2"],
-      ["C9200CX-12P-2X2G", "17.18.5", "", 16, "uplink-2-2"],
+      ...["17.15.6", "17.18.4", "17.18.5"].flatMap((version) => [
+        ...[24, 48].flatMap((count) => [
+          [`C9200L-${count}T-4G`, version, "", count + 4, "Gi1/1/4"],
+          [`C9200L-${count}T-4X`, version, "", count + 4, "Te1/1/4"],
+          [`C9200L-${count}P-4G`, version, "", count + 4, "Gi1/1/4"],
+          [`C9200L-${count}P-4X`, version, "", count + 4, "Te1/1/4"],
+        ]),
+        ...[24, 48].flatMap((count) => [
+          [`C9200-${count}T`, version, "", count, `Gi1/0/${count}`],
+          [`C9200-${count}P`, version, "", count, `Gi1/0/${count}`],
+        ]),
+        ...(version === "17.18.5" ? [
+          ["C9200CX-8P-2X2G", version, "", 12, "uplink-2-2"],
+          ["C9200CX-12P-2X2G", version, "", 16, "uplink-2-2"],
+        ] : []),
+      ]),
       ["C9500-24Y4C", "17.18.5", "", 28, "Hu1/0/28"],
       ["C9500-48Y4C", "17.18.5", "", 52, "Hu1/0/52"],
       ["C9500X-28C8D", "17.18.5", "", 36, "Hu1/0/36"],
@@ -130,8 +210,8 @@ test("Catalyst 9200 and 9300 power variants retain the native copper range and f
     assert.deepEqual(result.issues, []);
     assert.match(result.blocks[1].cli, new RegExp(`channel-group ${group} mode active`));
     assert.ok(result.preflight.includes("show switch"));
-    const old = { ...device, version: "17.18.4" };
-    assert.equal(cisco.generate(input(platform, old), old).blocks.length, 0);
+    const older = { ...device, version: "17.18.4" };
+    assert.equal(cisco.generate(input(platform, older), older).blocks.length, model.startsWith("C9200-") ? 2 : 0);
   }
 });
 
@@ -302,9 +382,9 @@ test("Catalyst 9200L accepts fixed SFP uplinks and applies its distinct EtherCha
   assert.equal(accepted.blocks.length, 2);
 });
 
-test("Catalyst 9200L distinguishes fixed 4G and 4X uplinks across both supported releases", () => {
+test("Catalyst 9200L distinguishes fixed 4G and 4X uplinks across supported releases", () => {
   const variants = cisco.devices.filter(({ model }) => model.startsWith("C9200L-"));
-  assert.equal(variants.length, 16);
+  assert.equal(variants.length, 24);
   for (const device of variants) {
     const isSfpPlus = device.model.endsWith("4X");
     const isPoe = device.model.includes("P-");
@@ -332,7 +412,7 @@ test("Catalyst 9200L distinguishes fixed 4G and 4X uplinks across both supported
     const invalid = cisco.generate(input({ ...design, lacp: `48,active,${wrongPrefix}1+${wrongPrefix}4,trunk,20+30,30` }, device), device);
     assert.ok(invalid.issues.some(({ path }) => path === "platform.lacp"));
     assert.equal(invalid.blocks.length, 1);
-    assert.equal(cisco.generate(input({}, { ...device, version: "17.18.5" }), device).blocks.length, 0);
+    assert.equal(cisco.generate(input({}, { ...device, version: "17.18.3" }), device).blocks.length, 0);
   }
 });
 

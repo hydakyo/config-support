@@ -1,6 +1,6 @@
 import type { BaselineItem, DeviceCatalogEntry, Issue, Port, ProjectInput } from "../model.ts";
 import type { PlatformAdapter, PlatformOutput } from "../platform.ts";
-import { resolvePortSelection } from "../portRange.ts";
+import { portNameMap, resolvePortSelection, splitPortRow } from "../portRange.ts";
 import { integerInRange, isUnicastIpv4, parseCidr, validHostname } from "../validator.ts";
 
 const docs = "https://arubanetworking.hpe.com/techdocs/Switches/FlexNetwork/5140-EI";
@@ -119,28 +119,39 @@ function rows(raw: string, key: string, report: Report): string[][] {
     report(key, "Chỉ nhập ký tự ASCII in được và dùng một dòng cho mỗi mục.");
     return [];
   }
-  return raw.split(/\r?\n/).map((line) => line.trim()).map((line) => line ? line.split(/[ \t]+/) : []);
+  return raw.split(/\r?\n/).map((line) => {
+    const trimmed = line.trim();
+    if (!trimmed) return [];
+    return key === "ports" ? splitPortRow(trimmed) : trimmed.split(/[ \t]+/);
+  });
 }
 
-function configureNetwork(values: Record<string, string>, device: DeviceCatalogEntry, report: Report) {
+export function configureComwareNetwork(
+  values: Record<string, string>, device: DeviceCatalogEntry, report: Report,
+  irf?: { madVlan: string; madSubnet?: Address },
+) {
   const stageLag = is5510Device(device);
   const vlanRows = rows(values.vlans ?? "", "vlans", report);
   const portRows = rows(values.ports ?? "", "ports", report);
   const lagRows = rows(values.lacp ?? "", "lacp", report);
   const requested = [values.vlans, values.ports, values.lacp].some((value) => value?.trim());
-  if (requested && values.factoryReviewed !== "yes") {
+  if (requested && !irf && values.factoryReviewed !== "yes") {
     report("factoryReviewed", "Xác nhận switch mới độc lập member ID 1, cổng/VLAN sẵn sàng, chưa có LAG động và chưa nối cáp dữ liệu.");
   }
 
   const vlanIds = new Map([["1", "Mặc định"]]);
   const vlanNames = new Set<string>();
-  const addresses: Address[] = [];
+  const addresses: Address[] = irf?.madSubnet ? [irf.madSubnet] : [];
   const vlans: string[] = [];
   const svis: string[] = [];
   for (const [index, [id, name, cidr, ...extra]] of vlanRows.entries()) {
     if (!id) continue;
     const line = index + 1;
     const address = cidr ? parseCidr(cidr) : undefined;
+    if (id === irf?.madVlan) {
+      report("vlans", `Dòng ${line}: VLAN ${id} được giữ riêng cho BFD MAD.`, line);
+      continue;
+    }
     if (!integerInRange(id, 2, 4094) || vlanIds.has(id) || !name ||
       !/^[A-Za-z][A-Za-z0-9_-]{0,31}$/.test(name) || vlanNames.has(name.toLowerCase()) || extra.length) {
       report("vlans", `Dòng ${line}: VLAN ID 2–4094 và tên ASCII 1–32 ký tự phải hợp lệ, không trùng.`, line);
@@ -148,6 +159,10 @@ function configureNetwork(values: Record<string, string>, device: DeviceCatalogE
     }
     if (cidr && (!address || addresses.some((other) => address.first <= other.last && other.first <= address.last))) {
       report("vlans", `Dòng ${line}: IPv4/CIDR SVI không hợp lệ hoặc subnet chồng lấn.`, line);
+      continue;
+    }
+    if (address && irf && addresses.length - Number(Boolean(irf.madSubnet)) >= 31) {
+      report("vlans", `Dòng ${line}: tối đa 31 SVI dữ liệu. Một VLAN-interface được dành cho BFD MAD.`, line);
       continue;
     }
     vlanIds.set(id, name);
@@ -175,13 +190,13 @@ function configureNetwork(values: Record<string, string>, device: DeviceCatalogE
   }
 
   const ports = new Map(device.ports.filter((port) => port.physical).map((port) => [port.name.toLowerCase(), port]));
-  const vlanPortNames = new Map([...ports].filter(([, { vlan }]) => vlan).map(([key, { name }]) => [key, name]));
+  const vlanPortNames = portNameMap(device.ports);
   const usedPorts = new Set<string>();
   const portCommands: string[] = [];
   for (const [index, [selection, ...tokens]] of portRows.entries()) {
     if (!selection) continue;
     const line = index + 1;
-    const selected = resolvePortSelection(selection, vlanPortNames, (name) => name.toLowerCase());
+    const selected = resolvePortSelection(selection, vlanPortNames);
     if (typeof selected === "string") {
       report("ports", `Dòng ${line}: ${selected}`, line);
       continue;
@@ -203,6 +218,7 @@ function configureNetwork(values: Record<string, string>, device: DeviceCatalogE
   }
 
   const groups = new Set<string>();
+  const localGroups = new Map<string, number>();
   const lagCommands: string[] = [];
   for (const [index, [id, list, ...tokens]] of lagRows.entries()) {
     if (!id) continue;
@@ -216,6 +232,18 @@ function configureNetwork(values: Record<string, string>, device: DeviceCatalogE
       new Set(members.map((port) => port?.media)).size !== 1) {
       report("lacp", `Dòng ${line}: cần ID nhóm duy nhất (1–1024), 2–8 cổng rảnh cùng loại và VLAN/PVID hợp lệ.`, line);
       continue;
+    }
+    if (irf) {
+      const memberIds = new Set(members.map((port) => /([12])\/0\//.exec(port?.name ?? "")?.[1]));
+      const [memberId] = memberIds;
+      if (memberIds.size === 1 && memberId) {
+        const localCount = localGroups.get(memberId) ?? 0;
+        if (localCount >= 14) {
+          report("lacp", `Dòng ${line}: tối đa 14 nhóm LACP cục bộ cho member ${memberId}.`, line);
+          continue;
+        }
+        localGroups.set(memberId, localCount + 1);
+      }
     }
     groups.add(id);
     lagCommands.push(`interface bridge-aggregation ${id}`, ...(stageLag ? [" shutdown"] : []), " link-aggregation mode dynamic", " quit");
@@ -351,10 +379,18 @@ function generate(input: ProjectInput, device: DeviceCatalogEntry): PlatformOutp
       evidence: "Kiểm tra display sntp sessions và display clock.", url: references.monitoring.url },
   ];
 
-  const { lines, groups, switching: choices } = configureNetwork(values, target, report("interfaces"));
+  const { lines, groups, switching: choices } = configureComwareNetwork(values, target, report("interfaces"));
   output.switching = choices;
-  if (ready && lines.length && !issues.some(({ section }) => section === "interfaces")) {
-    output.blocks.push({ title: "Comware · VLAN, SVI và LACP", cli: cli(lines), file: "02-interfaces.cli" });
+  const waiting = issues.some(({ path }) => path === "platform.factoryReviewed");
+  const networkDesigned = lines.length > 0 &&
+    !issues.some(({ section, path }) => section === "interfaces" && path !== "platform.factoryReviewed");
+  if (networkDesigned) {
+    const network = { title: "Comware · VLAN, SVI và LACP", cli: cli(lines), file: "02-interfaces.cli" as const,
+      ...(!ready && { detail: "Kiểm tra display stp và xác nhận STP toàn cục đã bật trước khi nối các đường Layer 2." }) };
+    if (waiting) output.previewBlocks = [network];
+    else output.blocks.push(network);
+  }
+  if (networkDesigned && !waiting) {
     if (is5510 && groups.size) {
       const interfaces = [...groups].map((id) => `Bridge-Aggregation${id}`).join(", ");
       output.checks.push(`Sau khi đối chiếu VLAN, PVID và LACP ở đầu kia, chạy undo shutdown trong từng interface ${interfaces}. Kiểm tra peer, trạng thái Selected và cờ Synchronization/Collecting/Distributing qua display link-aggregation verbose trước khi nghiệm thu.`);
@@ -370,7 +406,7 @@ const fields: PlatformAdapter["fields"] = [
     { key: "vlans", label: "VLAN và SVI", section: "interfaces", multiline: true,
       hint: "Mỗi dòng: ID TÊN [IPv4/CIDR]. Ví dụ: 20 USERS 192.0.2.1/24. VLAN 1 đã có sẵn." },
     { key: "ports", label: "Cổng access hoặc trunk", section: "interfaces", multiline: true,
-      hint: "Nhập cổng hoặc dải cổng. Ví dụ GigabitEthernet1/0/1-4 access 20, GigabitEthernet1/0/5-6 trunk 20 20,30 hoặc GigabitEthernet1/0/7 shutdown. Số sau trunk là PVID rồi tới danh sách VLAN." },
+      hint: "Trunk nhập PVID rồi tới danh sách VLAN. Để tắt cổng, nhập tên cổng hoặc dải cổng rồi thêm shutdown." },
     { key: "lacp", label: "Nhóm LACP", section: "interfaces", multiline: true,
       hint: "Ví dụ: 1 GigabitEthernet1/0/1,GigabitEthernet1/0/2 trunk 20 20,30. Nhóm chạy dynamic và yêu cầu nhận LACPDU để chuyển tiếp." },
     { key: "factoryReviewed", label: "Xác nhận cổng Comware", section: "interfaces",

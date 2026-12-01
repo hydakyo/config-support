@@ -1,6 +1,11 @@
 import type { BaselineItem, Block, DeviceCatalogEntry, Issue, Port, ProjectInput, Source } from "../model.ts";
 import type { PlatformAdapter, PlatformField, PlatformOutput } from "../platform.ts";
-import { resolvePortSelection } from "../portRange.ts";
+import { catalyst1000SimDevice } from "../catalyst1000Catalog.ts";
+import { catalystNativeReviewKey, catalystUplinkFields, invalidCatalystUplinkFields, observedCatalystUplinks, requiredCatalystUplinks, unmatchedCatalystUplinks,
+  withCatalystUplinks } from "../catalystUplinks.ts";
+import { portNameMap, resolvePortSelection } from "../portRange.ts";
+import { stackPortsResolver, stackwiseDevice } from "../stackwiseCatalog.ts";
+import { stackwiseVirtualPortsResolver, svlMaxUserPortChannel, svlReservedVlan } from "../stackwiseVirtualCatalog.ts";
 import { integerInRange, isUnicastIpv4, parseCidr, validHostname, type ParsedAddress } from "../validator.ts";
 
 const hardware = {
@@ -17,10 +22,12 @@ const c9300Architecture = "https://www.cisco.com/c/en/us/products/collateral/swi
 const c9300xCopperFrontPanels = "https://www.cisco.com/c/dam/m/cs_cz/training-events/webinars/tech-club-webinars/techclub-catalyst-9000-switching-update-may23.pdf";
 const c9500xHardware = "https://www.cisco.com/c/en/us/td/docs/switches/lan/catalyst9500/hardware/install/b-c9500x-hig/9500x_product-overview.html";
 const c9500xPortGroups = "https://www.cisco.com/c/en/us/support/docs/switches/catalyst-9600-series-switches/222066-understand-port-group-restrictions-on-c9.html";
+const c9500Routing = "https://www.cisco.com/c/en/us/td/docs/switches/lan/catalyst9500/software/release/17-18/configuration_guide/rtng/b_1718_rtng_9500_cg/configuring_ip_unicast_routing.html";
 const catalystRecommendedReleases = "https://www.cisco.com/c/en/us/support/docs/switches/catalyst-9300-series-switches/214814-recommended-releases-for-catalyst-9200-9.html";
-const c9200lReleases = [
+const c9200Releases = [
   { family: "9200", version: "17.15.6", minor: "15", maxGroup: 48, maxStp: 128 },
   { family: "9200", version: "17.18.4", minor: "18", maxGroup: 48, maxStp: 128 },
+  { family: "9200", version: "17.18.5", minor: "18", maxGroup: 48, maxStp: 128 },
 ] as const;
 const c9300RecommendedReleases = [
   { family: "9300", version: "17.15.6", minor: "15", maxGroup: 128, maxStp: 300 },
@@ -34,8 +41,7 @@ const c1000Lifecycle = "https://www.cisco.com/c/en/us/products/collateral/switch
 const releases = [
   ...c9300RecommendedReleases,
   { family: "9300", version: "17.18.5", minor: "18", maxGroup: 128, maxStp: 300 },
-  ...c9200lReleases,
-  { family: "9200", version: "17.18.5", minor: "18", maxGroup: 48, maxStp: 128 },
+  ...c9200Releases,
   { family: "9500", version: "17.18.5", minor: "18", maxGroup: 128, maxStp: 1000 },
   ...["15.2(7)E14", "15.2(7)E13", "15.2(7)E12"].map((version) =>
     ({ family: "1000", version, minor: "7", maxGroup: 6, maxStp: 64 }) as const),
@@ -103,6 +109,7 @@ function references({ family, minor, version }: (typeof releases)[number], model
       { label: "Cisco · Mặt trước các SKU Catalyst 9300X Multigigabit", url: c9300xCopperFrontPanels },
     ] : []),
     ...(model === "C9500X-60L4D" ? [{ label: "Cisco · Nhóm cổng SFP56 và tốc độ Catalyst 9500X", url: c9500xPortGroups }] : []),
+    ...(defaultSviRouting(model) ? [{ label: "Cisco · Định tuyến IPv4 mặc định trên Catalyst 9500 High Performance", url: c9500Routing }] : []),
     { label: "Cisco · Interface và SVI", url: docs.interfaces },
     { label: "Cisco · NTP và DNS", url: docs.management },
     { label: "Cisco · System logging", url: docs.logs },
@@ -131,6 +138,7 @@ function portsIn(range: PortRange): Port[] {
   return Array.from({ length: count }, (_, index) => ({
     name: `${prefix}${first + index}`,
     label: `${role === "Uplink" ? media.split(" ").at(-1) + " " : ""}${first + index}`,
+    ...(role === "Uplink" && first > 1 ? { frontPanelNumber: String(first + index) } : {}),
     media, role, physical: true, vlan: true, lacp: true,
     verification: "Cổng tích hợp · switch number 1 · đối chiếu module và tốc độ thực tế",
   }));
@@ -178,16 +186,16 @@ const layouts = {
     }))),
   ],
   "9200": [
-    ...c9200lReleases.flatMap(({ version }) => [24, 48].flatMap((count) => [
+    ...c9200Releases.flatMap(({ version }) => [24, 48].flatMap((count) => [
       { model: `C9200L-${count}T-4G`, version, ranges: [copper(count), fixedSfp] },
       { model: `C9200L-${count}T-4X`, version, ranges: [copper(count), fixedSfpPlus] },
       { model: `C9200L-${count}P-4G`, version, ranges: [copper(count, "PoE+"), fixedSfp] },
       { model: `C9200L-${count}P-4X`, version, ranges: [copper(count, "PoE+"), fixedSfpPlus] },
     ])),
-    ...[24, 48].flatMap((count) => [
-      { model: `C9200-${count}T`, version: "17.18.5", ranges: [copper(count)] },
-      { model: `C9200-${count}P`, version: "17.18.5", ranges: [copper(count, "PoE+")] },
-    ]),
+    ...[24, 48].flatMap((count) => c9200Releases.flatMap(({ version }) => [
+      { model: `C9200-${count}T`, version, ranges: [copper(count)] },
+      { model: `C9200-${count}P`, version, ranges: [copper(count, "PoE+")] },
+    ])),
     ...[8, 12].map((count) => ({ model: `C9200CX-${count}P-2X2G`, version: "17.18.5", ranges: [copper(count, "PoE+")] })),
   ],
   "9300": [
@@ -304,14 +312,26 @@ function descriptionValid(value: string): boolean {
   return /^[A-Za-z0-9_. -]{0,64}$/.test(value);
 }
 
-function renderNetwork(input: Record<string, string>, variant: Variant, report: Report) {
+type CiscoTopology = true | "single-ip" | "stackwise-virtual";
+
+function defaultSviRouting(model: string): boolean {
+  return model === "C9500-24Y4C" || model === "C9500-48Y4C";
+}
+
+function renderNetwork(input: Record<string, string>, variant: Variant, report: Report, topology?: CiscoTopology) {
+  const virtual = topology === "stackwise-virtual";
+  const stacked = Boolean(topology);
+  const singleIp = topology === "single-ip";
+  const maxGroup = virtual ? svlMaxUserPortChannel : variant.maxGroup;
   const setMembershipFirst = variant.family === "1000";
   const vlans = new Map<string, { name: string; address?: ParsedAddress }>();
   const names = new Set(["default", "fddi-default", "token-ring-default", "fddinet-default", "trnet-default"]);
   for (const { row, parts } of parseRows(input.vlans ?? "", "vlans", report)) {
     const [id, name = "", cidr = ""] = parts;
     const address = parseCidr(cidr);
-    if (variant.isC1000Fe && validVlan(id) && Number(id) > 1001) {
+    if (virtual && !variant.isC9500x && id === svlReservedVlan) {
+      report("vlans", `Dòng ${row}: VLAN ${svlReservedVlan} dành riêng cho StackWise Virtual.`, row);
+    } else if (variant.isC1000Fe && validVlan(id) && Number(id) > 1001) {
       report("vlans", `Dòng ${row}: profile C1000FE hỗ trợ VLAN ID 2–1001.`, row);
     } else if (parts.length > 3 || !validVlan(id) || !/^[A-Za-z0-9_.-]{1,32}$/.test(name) || (cidr && !address)) {
       report("vlans", `Dòng ${row}: nhập VLAN ID, tên ASCII 1–32 ký tự và IPv4/CIDR nếu cần. VLAN 1 và 1002–1005 dành riêng.`, row);
@@ -333,20 +353,31 @@ function renderNetwork(input: Record<string, string>, variant: Variant, report: 
     report("vlans", `Tối đa ${variant.maxStp - 1} VLAN tùy chỉnh để dành chỗ cho VLAN 1 trong giới hạn ${variant.maxStp} phiên PVST+/Rapid PVST+.`);
   }
 
-  const available = new Map(variant.device.ports.filter(({ physical, vlan }) => physical && vlan)
-    .map(({ name }) => [name.toLowerCase(), name]));
+  let selectPorts: ReturnType<typeof stackPortsResolver>;
+  if (virtual) selectPorts = stackwiseVirtualPortsResolver(variant.device);
+  else if (stacked) selectPorts = stackPortsResolver(variant.device);
+  else {
+    const available = portNameMap(variant.device.ports);
+    selectPorts = (value) => resolvePortSelection(value, available, variant.device.os);
+  }
   const memberMedia = new Map(variant.device.ports.filter(({ lacp }) => lacp).map(({ name, media }) => [name, media]));
   const assigned = new Set<string>();
   const portConfig: string[] = [];
   for (const { row, parts } of parseRows(input.ports ?? "", "ports", report)) {
     const [selection, mode, id = "", native = "", description = ""] = parts;
-    const ports = resolvePortSelection(selection, available, (name) => name.toLowerCase().replace(/^g(?=\d)/, "gi"));
+    const ports = selectPorts(selection);
     const settings = parseSwitchport(mode, id, native, declared);
     if (typeof ports === "string") report("ports", `Dòng ${row}: ${ports}`, row);
     if (mode !== "access" && mode !== "trunk") {
       report("ports", `Dòng ${row}: nhập đúng mode access hoặc trunk.`, row);
     } else if (!settings) {
-      report("ports", `Dòng ${row}: dùng VLAN đã khai báo. Access dùng một VLAN. Trunk cần native VLAN trong danh sách allowed.`, row);
+      const missing = [...new Set(id.split("+").filter((vlan) => validVlan(vlan) &&
+        !(variant.isC1000Fe && Number(vlan) > 1001) && !(virtual && !variant.isC9500x && vlan === svlReservedVlan) && !declared.has(vlan)))];
+      const reason = missing.length
+        ? `VLAN ${missing.join(", ")} chưa được khai báo hợp lệ trong mục VLAN và SVI.`
+        : mode === "access" ? "Access dùng một VLAN đã khai báo và để trống native VLAN."
+        : "Trunk cần danh sách VLAN đã khai báo, mỗi ID xuất hiện một lần và native VLAN nằm trong danh sách.";
+      report("ports", `Dòng ${row}: ${reason}`, row);
     }
     if (parts.length > 5 || !descriptionValid(description)) {
       report("ports", `Dòng ${row}: kiểm tra số trường và giới hạn mô tả ASCII 64 ký tự.`, row);
@@ -371,19 +402,28 @@ function renderNetwork(input: Record<string, string>, variant: Variant, report: 
   const groupConfig: string[] = [];
   for (const { row, parts } of parseRows(input.lacp ?? "", "lacp", report)) {
     const [id, mode, memberSpec, type, vlanSpec = "", native = "", description = ""] = parts;
-    const members = (memberSpec ?? "").split("+");
+    const selection = selectPorts(memberSpec ?? "");
+    if (typeof selection === "string") {
+      report("lacp", `Dòng ${row}: ${selection}`, row);
+      continue;
+    }
+    const { names: members } = selection;
+    if (singleIp && new Set(members.map((name) => name.split("/")[0].at(-1))).size > 1) {
+      report("lacp", `Dòng ${row}: trên Catalyst 1000, mỗi nhóm LACP chỉ dùng cổng của một member.`, row);
+      continue;
+    }
     const settings = parseSwitchport(type, vlanSpec, native, declared);
     const conflict = members.find((member) => assigned.has(member));
     if (conflict) {
       report("lacp", `Dòng ${row}: cổng ${conflict} đã được gán ở cấu hình access/trunk hoặc nhóm LACP khác.`, row);
       continue;
     }
-    if (parts.length > 7 || !integerInRange(id, 1, variant.maxGroup) || groups.has(id) ||
+    if (parts.length > 7 || !integerInRange(id, 1, maxGroup) || groups.has(id) ||
       (mode !== "active" && mode !== "passive") || !settings || !descriptionValid(description) ||
-      members.length < 2 || members.length > 8 || new Set(members).size !== members.length ||
+      members.length < 2 || members.length > 8 ||
       members.some((member) => !memberMedia.has(member)) ||
       new Set(members.map((member) => memberMedia.get(member))).size !== 1) {
-      report("lacp", `Dòng ${row}: nhập nhóm 1–${variant.maxGroup} chưa dùng, mode active/passive, 2–8 cổng cùng loại chưa được gán và VLAN đã khai báo.`, row);
+      report("lacp", `Dòng ${row}: nhập nhóm 1–${maxGroup} chưa dùng, mode active/passive, 2–8 cổng cùng loại chưa được gán và VLAN đã khai báo.`, row);
       continue;
     }
     groups.add(id);
@@ -408,10 +448,11 @@ function renderNetwork(input: Record<string, string>, variant: Variant, report: 
   }
   return {
     commands: [...vlanConfig, ...portConfig, ...groupConfig, ...sviConfig],
+    hasSviAddresses: sviConfig.length > 0,
     switching: {
       vlans: [...vlans].map(([id, { name }]) => ({ id, name })),
       usedPorts: assigned,
-      lag: { groups, minId: 1, maxId: variant.maxGroup, maxMembers: 8 },
+      lag: { groups, minId: 1, maxId: maxGroup, maxMembers: 8 },
     },
   };
 }
@@ -427,20 +468,65 @@ function ipv4Servers(raw: string, maximum: number, field: string, report: Report
   return servers;
 }
 
-function generate(input: ProjectInput, device: DeviceCatalogEntry): PlatformOutput {
-  const variant = variants.find(({ device: entry }) =>
+function findVariant(input: ProjectInput, device: DeviceCatalogEntry) {
+  return variants.find(({ device: entry }) =>
     entry.model === device.model && entry.version === device.version && entry.build === device.build &&
     entry.vendor === device.vendor && entry.os === device.os &&
     input.device.model === entry.model && input.device.version === entry.version &&
     input.device.build === entry.build && input.device.vendor === entry.vendor,
   );
+}
+
+function generate(input: ProjectInput, device: DeviceCatalogEntry): PlatformOutput {
+  const variant = findVariant(input, device);
   if (!variant) {
     return {
       issues: [{ path: "device.version", message: "Tổ hợp Catalyst và phiên bản IOS/IOS XE chưa được hỗ trợ.", severity: "error", section: "device" }],
       blocks: [], preflight: [], checks: [],
     };
   }
-  const { docs } = variant;
+  return render(input, variant);
+}
+
+export function renderCiscoStackwise(input: ProjectInput, device: DeviceCatalogEntry): PlatformOutput {
+  const variant = findVariant(input, device);
+  const inventory = variant && stackwiseDevice(variant.device);
+  if (!variant || !inventory) {
+    return {
+      issues: [{ path: "deployment.kind", message: "Chọn hai Catalyst cùng model và phiên bản có profile StackWise.", severity: "error", section: "device" }],
+      blocks: [], preflight: [], checks: [],
+    };
+  }
+  return render(input, { ...variant, device: inventory }, true);
+}
+
+export function renderCatalyst1000Sim(input: ProjectInput, device: DeviceCatalogEntry): PlatformOutput {
+  const variant = findVariant(input, device);
+  const inventory = variant && catalyst1000SimDevice(variant.device);
+  if (!variant || !inventory) {
+    return { issues: [{ path: "deployment.kind", severity: "error", section: "device",
+      message: "Chọn Catalyst 1000 Gigabit 24/48 cổng đúng model và IOS có profile Single IP Management." }],
+    blocks: [], preflight: [], checks: [] };
+  }
+  return render(input, { ...variant, device: inventory }, "single-ip");
+}
+
+export function renderCiscoStackwiseVirtual(input: ProjectInput, device: DeviceCatalogEntry, inventory: DeviceCatalogEntry): PlatformOutput {
+  const variant = findVariant(input, device);
+  if (!variant) return {
+    issues: [{ path: "deployment.kind", section: "device", severity: "error",
+      message: "Chọn Catalyst 9500 và phiên bản IOS XE có profile StackWise Virtual." }],
+    blocks: [], preflight: [], checks: [],
+  };
+  return render(input, { ...variant, device: inventory }, "stackwise-virtual");
+}
+
+function render(input: ProjectInput, variant: Variant, topology?: CiscoTopology): PlatformOutput {
+  const { device, docs } = variant;
+  const stacked = Boolean(topology);
+  const singleIp = topology === "single-ip";
+  const virtual = topology === "stackwise-virtual";
+  const scope = virtual ? "StackWise Virtual" : singleIp ? "Single IP Management" : stacked ? "StackWise" : "Cisco";
   const isC1000 = variant.family === "1000";
   const values = input.platform ?? {};
   const issues: Issue[] = [];
@@ -468,16 +554,42 @@ function generate(input: ProjectInput, device: DeviceCatalogEntry): PlatformOutp
     lines.push("line console 0", ` exec-timeout ${timeout} 0`, " exit", "line vty 0 15", ` exec-timeout ${timeout} 0`);
     if (values.ssh === "ready") lines.push(" transport input ssh");
     lines.push(" exit");
-    blocks.push(cliBlock(`Cisco · Baseline ${device.os}`, lines));
+    blocks.push(cliBlock(`${scope} · Baseline ${device.os}`, lines, stacked ? "01-baseline.cli" : undefined));
   }
-  const { commands: network, switching } = renderNetwork(values, variant, report("interfaces"));
-  if (isC1000 && [values.vlans, values.ports, values.lacp].some((value) => value?.trim()) && values.factoryReviewed !== "yes") {
+  const modular = !topology || topology === true;
+  const inventory = modular ? withCatalystUplinks(device, values, stacked) : device;
+  const { commands: network, switching, hasSviAddresses } = renderNetwork(values,
+    inventory === device ? variant : { ...variant, device: inventory }, report("interfaces"), topology);
+  if (modular) for (const field of invalidCatalystUplinkFields(device, values, stacked)) {
+    report("interfaces")(field, "Chọn uplink module tương thích với chassis.");
+  }
+  if (isC1000 && !singleIp && [values.vlans, values.ports, values.lacp].some((value) => value?.trim()) && values.factoryReviewed !== "yes") {
     report("interfaces")("factoryReviewed", variant.isC1000Fe
       ? "Xác nhận C1000FE, cổng Fast Ethernet đã đối chiếu, VLAN/nhóm dự kiến còn trống và chưa nối cáp dữ liệu."
       : "Xác nhận C1000 độc lập, cổng uplink đang ở chế độ network, VLAN/nhóm dự kiến còn trống và chưa nối cáp dữ liệu.");
   }
-  const networkReady = network.length > 0 && !issues.some(({ section }) => section === "interfaces");
-  if (baselineReady && networkReady) blocks.push(cliBlock("Cisco · VLAN, SVI và LACP", network, "02-interfaces.cli"));
+  const networkDesigned = hostnameValid && network.length > 0 &&
+    !issues.some(({ section, path }) => section === "interfaces" && path !== "platform.factoryReviewed");
+  const requiredUplinks = modular && networkDesigned ? requiredCatalystUplinks(device, values, stacked, switching.usedPorts) : [];
+  const missingUplinks = unmatchedCatalystUplinks(input, stacked, requiredUplinks);
+  const observedUplinks = observedCatalystUplinks(input, stacked);
+  if (missingUplinks.length) issues.push({ path: stacked ? "deployment.observation" : "platform.uplinkInventory",
+    section: "interfaces", severity: "error", pending: true,
+    message: `Đối chiếu ${missingUplinks.map(({ member, pid }) => `${stacked ? `member ${member} · ` : ""}${pid}${
+      observedUplinks ? ` (đã đọc ${observedUplinks[member] || "chưa có PID"})` : ""}`).join(", ")} bằng show inventory trước khi tải tệp VLAN và cổng.` });
+  const nativeReviewKey = stacked || missingUplinks.length ? "" : catalystNativeReviewKey(requiredUplinks);
+  if (nativeReviewKey && input.catalystUplinkObservation?.nativeReviewKey !== nativeReviewKey) {
+    issues.push({ path: "platform.uplinkNative", section: "interfaces", severity: "error", pending: true,
+      message: `Đối chiếu ${nativeReviewKey} đang ở chế độ nguyên cổng trước khi tải tệp VLAN và cổng.` });
+  }
+  const networkReady = networkDesigned && !issues.some(({ section }) => section === "interfaces");
+  const networkDetail = [
+    !baselineReady && "Kiểm tra show vtp status và xác nhận VTP ở chế độ Off trước khi nạp VLAN.",
+    requiredUplinks.length > 0 && "Đối chiếu PID, cổng nguyên module và tốc độ mỗi liên kết trước khi nạp.",
+  ].filter(Boolean).join(" ");
+  const networkBlock = networkDesigned ? { ...cliBlock(`${scope} · VLAN, SVI và LACP`, network, "02-interfaces.cli"),
+    ...(networkDetail && { detail: networkDetail }) } : undefined;
+  if (networkReady && networkBlock) blocks.push(networkBlock);
 
   const controls: BaselineItem[] = [
     { id: "cisco-vty", code: "IOS-ADM-01", group: "Quản trị", label: "Timeout console và VTY", value: `${timeout} phút`,
@@ -511,34 +623,50 @@ function generate(input: ProjectInput, device: DeviceCatalogEntry): PlatformOutp
 
   return {
     issues, blocks, controls, switching,
-    preflight: ["show version", "show inventory", ...(variant.isC9200cx || variant.isC1000Fe ? [] : [isC1000 ? "show switch hstack-ports" : "show switch"]), "show interfaces status", "show vtp status",
+    ...(networkBlock && !networkReady ? { previewBlocks: [{ ...networkBlock, file: "02-interfaces.cli" }] } : {}),
+    preflight: ["show version", "show inventory",
+      ...(virtual ? [] : singleIp ? ["show switch detail", "show switch hstack-ports"]
+        : stacked ? ["show switch detail", "show switch stack-ports summary", "show redundancy"]
+        : variant.isC9200cx || variant.isC1000Fe ? [] : [isC1000 ? "show switch hstack-ports" : "show switch"]),
+      "show interfaces status", "show vtp status",
       ...(device.model === "C9500X-60L4D" ? ["show hw-module slot 1 port-group speed"] : []),
       "show vlan brief", "show etherchannel summary", "show ip ssh", "show ip http server status"],
     checks: [
-      `Xác nhận ${device.model} mới, chạy độc lập với ${device.os} ${device.version} và switch number 1. Profile hỗ trợ ${variant.portSummary}. Dùng console trước khi đổi VTY hoặc tắt HTTP.`,
+      ...(requiredUplinks.length ? ["Đối chiếu uplink module bằng show inventory và tên cổng, transceiver, tốc độ bằng show interfaces status. Với LACP, dùng các liên kết cùng tốc độ."] : []),
+      virtual
+        ? "Nạp baseline và cấu hình VLAN/SVI, cổng/MEC một lần qua console Active đã xác minh. Giữ cáp dữ liệu rời khi nạp."
+        : singleIp
+        ? `Xác nhận hai ${device.model} mới chạy IOS ${device.version}, cả hai Ready. Nạp cấu hình một lần qua console Master hiện tại.`
+        : stacked
+        ? `Xác nhận hai ${device.model} mới cùng ${device.os} ${device.version}, member 1 và 2 đều Ready và cả hai cáp StackWise hoạt động. Nạp cấu hình một lần qua console của stack active. Profile hỗ trợ ${variant.portSummary} trên mỗi member.`
+        : `Xác nhận ${device.model} mới, chạy độc lập với ${device.os} ${device.version} và switch number 1. Profile hỗ trợ ${variant.portSummary}. Dùng console trước khi đổi VTY hoặc tắt HTTP.`,
       ...(variant.isC9200cx ? [
         "Xác nhận tên cổng bằng show interfaces status. Catalyst 9200CX không hỗ trợ stack. Hai uplink RJ45 và hai uplink SFP+ cần đối chiếu tên CLI trên thiết bị trước khi cấu hình riêng.",
       ] : []),
-      ...(device.model.startsWith("C9200L-") ? [
+      ...(!stacked && device.model.startsWith("C9200L-") ? [
         "Đối chiếu uplink cố định và tốc độ module bằng show interfaces status. StackWise-80 hỗ trợ tối đa 8 switch 9200L cùng cấp license. Cấu hình stack cần thiết kế riêng.",
       ] : []),
-      ...(device.model.startsWith("C9300L-") ? [
+      ...(!stacked && device.model.startsWith("C9300L-") ? [
         "Đối chiếu uplink cố định và tốc độ module bằng show interfaces status. StackWise-320 hỗ trợ tối đa 8 switch tương thích cùng cấp license. Cấu hình stack cần thiết kế riêng.",
       ] : []),
-      ...(device.model.startsWith("C9300X-") ? [
-        `Đối chiếu tên cổng downlink tích hợp và tốc độ ${device.model.endsWith("Y") ? "SFP28" : "RJ45 Multigigabit"} bằng show interfaces status. Thiết kế riêng cho module uplink, breakout và StackWise-1T.`,
+      ...(stacked && /^C(?:9200|9300)L-.*-4X$/.test(device.model) ? [
+        "Profile dùng tên uplink Te ở 10 GbE. Đối chiếu media và tên interface thực tế trước khi cấu hình.",
       ] : []),
-      ...(/^C(?:9200|9300)-(?:24|48)[TPU]$/.test(device.model) ? [
-        "Profile dùng các cổng RJ45 tích hợp. Xác nhận module uplink và tên cổng trên thiết bị trước khi cấu hình uplink riêng.",
+      ...(device.model.startsWith("C9300X-") ? [
+        `Đối chiếu tên cổng downlink tích hợp và tốc độ ${device.model.endsWith("Y") ? "SFP28" : "RJ45 Multigigabit"} bằng show interfaces status. Kiểm tra riêng module uplink, breakout và vòng StackWise-1T nếu ghép cặp.`,
       ] : []),
       ...(isC1000 ? [
         variant.isC1000Fe
           ? "Đối chiếu cổng Fa bằng show interfaces status. Profile xuất CLI trên cổng Fast Ethernet. Uplink combo và SFP cần đối chiếu tên CLI trên thiết bị để cấu hình riêng."
-          : "Đối chiếu show switch hstack-ports để xác nhận cổng uplink là N/W Port ở cả Operational Status và Next Reload Status. Với uplink combo, chỉ cắm một đầu RJ45 hoặc SFP trên mỗi cổng và dùng cùng loại môi trường truyền dẫn cho cả nhóm.",
+          : singleIp ? "Dùng show switch hstack-ports để xác nhận các uplink dành cho dữ liệu vẫn là N/W Port ở cả Operational Status và Next Reload Status."
+            : "Đối chiếu show switch hstack-ports để xác nhận cổng uplink là N/W Port ở cả Operational Status và Next Reload Status. Với uplink combo, chỉ cắm một đầu RJ45 hoặc SFP trên mỗi cổng và dùng cùng loại môi trường truyền dẫn cho cả nhóm.",
         "Giữ cáp dữ liệu rời khi nạp cấu hình. Trước khi kết nối, đối chiếu cổng chưa dùng và shutdown theo thiết kế.",
       ] : []),
       ...(isC1000 && device.model.endsWith("-4X-L") ? ["Profile xuất CLI uplink cho cổng Te khi dùng SFP+ 10G. Uplink lắp SFP 1G có tên Gi tương ứng, cần đối chiếu và cấu hình riêng."] : []),
-      ...(variant.isC9500x ? [
+      ...(virtual ? [variant.isC9500x
+        ? `Đối chiếu số member và cổng native theo dây đã đấu. Wizard dùng nhóm Port-channel 1–${svlMaxUserPortChannel}.`
+        : "Đối chiếu số member và cổng native theo dây đã đấu. Dành riêng VLAN 4094 và Port-channel 127–128 cho StackWise Virtual."]
+        : variant.isC9500x ? [
         "Giữ cáp dữ liệu rời khi nạp cấu hình. Đối chiếu tên cổng, transceiver và tốc độ hai đầu trước khi nối cáp. Profile dùng cổng mặt trước ở chế độ native. Thiết kế riêng cho breakout, QSA và StackWise Virtual.",
       ] : variant.family === "9500" ? ["Đối chiếu tên cổng native, transceiver và tốc độ hai đầu. Profile dùng SFP28 và QSFP28 theo sơ đồ mặt trước. Kiểm tra riêng chế độ breakout, QSA và StackWise Virtual."] : []),
       ...(device.model === "C9500X-28C8D" ? [
@@ -552,7 +680,10 @@ function generate(input: ProjectInput, device: DeviceCatalogEntry): PlatformOutp
       ...(networkReady ? [
         "Nạp baseline và xác nhận VTP off bằng show vtp status trước Interfaces. Dùng VLAN, cổng và Port-channel ID chưa được gán cho thiết kế khác. Xác nhận STP, native VLAN và allowed VLAN trùng hai đầu trước khi kết nối uplink.",
         "Kiểm tra show vlan brief, show interfaces trunk, show etherchannel summary, show spanning-tree và show ip interface brief. Xác nhận LACP có ít nhất một đầu active và các member cùng tốc độ/duplex.",
-        "SVI chỉ lên khi VLAN có cổng hoạt động theo thiết kế. Tệp Interfaces không bật ip routing hoặc cấu hình default gateway.",
+        ...(stacked && !singleIp && switching.lag.groups.size ? ["Với LACP đi qua cả hai member, xác nhận cổng của từng member đã tham gia cùng Port-channel bằng show etherchannel summary."] : []),
+        ...(hasSviAddresses && defaultSviRouting(device.model)
+          ? ["IP routing bật mặc định. Các SVI có địa chỉ trong cùng bảng định tuyến có thể chuyển tiếp giữa các VLAN. Kiểm tra phân đoạn và các đường IP được phép trước khi nối cáp dữ liệu."]
+          : ["SVI chỉ lên khi VLAN có cổng hoạt động theo thiết kế. Tệp Interfaces giữ trạng thái IP routing hiện tại."]),
       ] : []),
       "Lưu cấu hình sau khi review và xác nhận truy cập. Kiểm tra lại running-config và startup-config theo quy trình bàn giao.",
     ],
@@ -572,24 +703,23 @@ const fields: PlatformField[] = [
     { key: "ports", label: "Cổng access hoặc trunk", multiline: true, section: "interfaces",
       hint: "Cổng hoặc dải,mode,VLAN[+VLAN][,native][,mô tả]." },
     { key: "lacp", label: "Nhóm LACP", multiline: true, section: "interfaces",
-      hint: "Nhóm,active/passive,member+member,mode,VLAN[+VLAN],native[,mô tả]. Ví dụ 10,active,Gi1/0/1+Gi1/0/2,trunk,20+30,30,Uplink." },
+      hint: "Nhóm,active/passive,cổng hoặc dải,mode,VLAN[+VLAN][,native][,mô tả]. Ví dụ 10,active,1-2,trunk,20+30,30. Dùng + giữa các cổng hoặc dải rời." },
 ];
 
 export const cisco: PlatformAdapter = {
   devices: variants.map(({ device }) => device),
   fields,
   fieldsForDevice: (device) => {
-    const [first, second] = device.ports.filter(({ physical, vlan }) => physical && vlan);
-    const portType = device.model.startsWith("C1000FE-") ? "Fa" : "Gi";
     return [
       ...fields.map((field) => {
-        if (field.key === "ports" && first && second) return { ...field,
-          hint: `${field.hint} Ví dụ ${first.name}-${second.name.split("/").at(-1)},access,20 hoặc ${first.name},trunk,20+30,30,Uplink.` };
         if (field.key === "lacp" && device.os === "IOS") return { ...field,
-          hint: `Nhóm 1–6,active/passive,member+member,mode,VLAN[+VLAN],native[,mô tả]. Ví dụ 1,active,${portType}1/0/1+${portType}1/0/2,access,20.` };
-        if (field.key === "vlans" && portType === "Fa") return { ...field, hint: `${field.hint} VLAN ID 2–1001.` };
+          hint: "Nhóm 1–6,active/passive,cổng hoặc dải,mode,VLAN[+VLAN][,native][,mô tả]. Ví dụ 1,active,1-2,access,20. Dùng + giữa các cổng hoặc dải rời." };
+        if (field.key === "vlans" && device.model.startsWith("C1000FE-")) return { ...field, hint: `${field.hint} VLAN ID 2–1001.` };
+        if (field.key === "vlans" && defaultSviRouting(device.model)) return { ...field,
+          hint: `${field.hint} IP routing bật mặc định. Khi gán IP cho nhiều SVI, đối chiếu định tuyến giữa các VLAN với thiết kế phân đoạn.` };
         return field;
       }),
+      ...catalystUplinkFields(device),
       ...(device.os === "IOS" ? [{ key: "factoryReviewed", label: "Xác nhận cổng Catalyst 1000", section: "interfaces" as const, options: [
         { value: "", label: "Chưa đối chiếu" },
         { value: "yes", label: "Switch độc lập, cổng đã đối chiếu, cáp dữ liệu chưa nối" },

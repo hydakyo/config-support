@@ -1,3 +1,4 @@
+import { forti200gLegacyRelease } from "./forti200gBranch.ts";
 import type { DeviceCatalogEntry, DeviceInput, Port } from "./model.ts";
 import { adapters } from "./platforms/index.ts";
 import { sources } from "./sources.ts";
@@ -63,9 +64,10 @@ function fortiVersionSources(entries: typeof fg201g.sources, version: string) {
   }));
 }
 
-const forti200g = fortiReleases.flatMap(({ version, build, ztp20xg }) =>
+const forti200g = [...fortiReleases, { ...forti200gLegacyRelease, ztp20xg: false }].flatMap(({ version, build, ztp20xg }) =>
   ["FG-201G", "FG-200G"].map((model): DeviceCatalogEntry => {
-    const checkDhcp = version === "8.0.0";
+    const legacyBranch = build === forti200gLegacyRelease.build;
+    const checkDhcp = version === "8.0.0" || legacyBranch;
     return {
       ...fg201g, model, product: `FortiGate ${model.slice(3)}`, version, build,
       fortios: {
@@ -87,7 +89,9 @@ const forti200g = fortiReleases.flatMap(({ version, build, ztp20xg }) =>
       sources: [
         ...releaseSources(version, build),
         ...(ztp20xg ? [sources.factoryChanges] : []),
-        ...fortiVersionSources(fg201g.sources.filter((source) => source !== sources.release && source !== sources.factoryChanges), version),
+        ...fortiVersionSources(fg201g.sources.filter((source) =>
+          source !== sources.release && source !== sources.factoryChanges && !(legacyBranch && source === sources.hardware)), version),
+        ...(legacyBranch ? [sources.hardware] : []),
       ],
     };
   }),
@@ -377,13 +381,19 @@ const forti2600f = [...fortiReleases, { version: "7.2.13", build: "1762" }].flat
   }));
 });
 
-const forti120g = fortiReleases.flatMap(({ version, build }) => ["FG-120G", "FG-121G"].map((model): DeviceCatalogEntry => {
+const forti120g = [...fortiReleases, { version: "7.2.13", build: "1762" }].flatMap(({ version, build }) => ["FG-120G", "FG-121G"].map((model): DeviceCatalogEntry => {
   const copper = dataPorts("port", 1, 16, "1 GbE RJ45", "Data", "Đối chiếu membership LAN switch mặc định.");
-  const sfp = dataPorts("port", 17, 24, "100M/1 GbE SFP", "Data", "100 Mbps cần transceiver SGMII phù hợp.");
+  const sfp = version === "7.2.13" ? dataPorts("port", 17, 24, "1 GbE SFP", "Data")
+    : dataPorts("port", 17, 24, "100M/1 GbE SFP", "Data", "100 Mbps cần transceiver SGMII phù hợp.");
   const optical = dataPorts("x", 1, 4, "10 GbE SFP+", "FortiLink / data", "Đối chiếu membership FortiLink.");
+  const dedicated = reservedPorts.map((port) => ({ ...port, cliNameVerified: undefined,
+    verification: "Tên CLI theo Fortinet · cổng riêng",
+    note: port.name === "ha" ? "Cổng heartbeat HA riêng." : "Dành riêng cho quản trị OOB.",
+  }));
+  const hardwareRelease = version === "7.2.13" ? "7.2.11" : version;
   return {
     vendor: "fortinet", model, version, build, os: "FortiOS", product: `FortiGate ${model.slice(3)}`,
-    ports: [...copper, ...sfp, ...optical, ...reservedPorts], reservedNames: fg201g.reservedNames,
+    ports: [...copper, ...sfp, ...optical, ...dedicated], reservedNames: fg201g.reservedNames,
     fortios: {
       logStorage: model === "FG-121G" ? "disk" : "memory",
       lanCandidates: copper.map(({ name }) => name), ztpPorts: [],
@@ -391,8 +401,9 @@ const forti120g = fortiReleases.flatMap(({ version, build }) => ["FG-120G", "FG-
     },
     sources: [
       ...releaseSources(version, build),
-      { label: `${model} · Fast path và tên cổng`, url: `https://docs.fortinet.com/document/fortigate/${version}/hardware-acceleration/221839` },
+      { label: `${model} · Fast path và tên cổng`, url: `https://docs.fortinet.com/document/fortigate/${hardwareRelease}/hardware-acceleration/221839/fortigate-120g-and-121g-fast-path-architecture` },
       { label: "FortiGate 120G Series · QuickStart", url: "https://fortinetweb.s3.amazonaws.com/docs.fortinet.com/v2/attachments/f9fb064a-a672-11ee-8673-fa163e15d75b/FG-120G-QSG.pdf" },
+      { label: "Fortinet · CLI HA và lỗi 1056138 đã xử lý", url: "https://community.fortinet.com/fortigate-3/technical-tip-ha-issues-after-upgrade-to-v7-2-9-for-fortigate-120g-121g-182279" },
       ...fortiVersionSources([sources.interface, sources.hardwareSwitch, sources.aggregation, sources.vlan], version),
     ],
   };

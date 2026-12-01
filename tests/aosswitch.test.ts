@@ -222,6 +222,23 @@ test("AOS-Switch blocks unsafe or inconsistent network rows but keeps baseline",
   }
 });
 
+test("AOS-Switch leaves ports and trunk IDs available when VLAN membership is invalid", () => {
+  const result = platform({
+    factoryReviewed: "yes",
+    vlans: "20 USERS\n30 VOICE",
+    ports: "1-3 trunk 20 999\n2-4 access 20",
+    lags: "10 6,7 access 999\n10 7,8 trunk 20 30",
+  });
+  assert.deepEqual(result.issues.map(({ path, line }) => [path, line]), [
+    ["platform.ports", 1], ["platform.lags", 1],
+  ]);
+  assert.ok(result.issues.every(({ message }) => /VLAN đã khai báo/.test(message)));
+  assert.deepEqual([...result.switching!.usedPorts], ["2", "3", "4", "7", "8"]);
+  assert.deepEqual([...result.switching!.lag.groups], ["10"]);
+  assert.equal(getNetwork(result), undefined);
+  assert.ok(getBaseline(result));
+});
+
 test("AOS-Switch bounds each port in a range and emits tagged and untagged port lists", () => {
   const design = { vlans: "20 USERS\n30 VOICE", factoryReviewed: "yes" };
   const result = platform({ ...design, ports: "1-24 access 20\n25-28 trunk 20 30" });

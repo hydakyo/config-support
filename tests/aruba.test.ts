@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import type { ProjectInput } from "../src/model.ts";
-import { aruba } from "../src/platforms/aruba.ts";
+import { aruba, renderArubaVsf } from "../src/platforms/aruba.ts";
 
 const target = (model: string, version = "10.16.1060") => {
   const device = aruba.devices.find((entry) => entry.model === model && entry.version === version);
@@ -59,7 +59,7 @@ test("Aruba CX optional services select VRF and validate every inserted value", 
   ].join("\n"));
   const invalid = aruba.generate(project({ ...values, dns: "192.0.2.10\nno vlan 1", syslogPort: "0" }), cx24);
   assert.deepEqual(invalid.issues.map(({ path }) => path), ["platform.dns", "platform.ntp", "platform.syslog"]);
-  assert.equal(invalid.blocks.length, 1);
+  assert.equal(invalid.blocks.length, 0);
 });
 
 test("Aruba CX builds VLANs, tagged LACP trunk, access and shutdown ports, and optional SVI", () => {
@@ -106,6 +106,56 @@ test("Aruba CX rejects missing VLANs, overlapping SVIs, port collisions and inva
   }
 });
 
+test("Aruba CX claims LACP ports and IDs only for valid rows", () => {
+  const result = aruba.generate(project({
+    vlans: "20 USERS",
+    ports: "1/1/1 access 20",
+    lags: [
+      "10 active 1/1/25,1/1/26 access 999",
+      "10 active 1/1/25,1/1/27 access 20",
+      "11 active 1/1/4,1/1/1,1/1/2 access 20",
+      "11 active 1/1/2,1/1/3 access 20",
+      "12 active 1/1/5,1/1/28 access 20",
+    ].join("\n"),
+  }), cx24);
+  const issues = result.issues.filter(({ severity }) => severity === "error");
+  assert.deepEqual(issues.map(({ path, line }) => [path, line]), [
+    ["platform.lags", 1], ["platform.lags", 3], ["platform.lags", 5],
+  ]);
+  assert.match(issues[0].message, /VLAN phải có/);
+  assert.match(issues[1].message, /1\/1\/1 đã được gán/);
+  assert.match(issues[2].message, /cùng loại media/);
+  assert.deepEqual(result.issues.filter(({ severity }) => severity === "warning").map(({ line }) => line), [2]);
+  assert.deepEqual([...result.switching!.usedPorts], ["1/1/1", "1/1/25", "1/1/27", "1/1/2", "1/1/3"]);
+  assert.deepEqual([...result.switching!.lag.groups], ["10", "11"]);
+  assert.equal(result.blocks.length, 1);
+  assert.match(result.blocks[0].cli, /hostname cx-access-01/);
+});
+
+test("Aruba VSF keeps ports available when an earlier LACP row has an invalid VLAN", () => {
+  const device = target("JL724A");
+  const result = renderArubaVsf(project({
+    vlans: "20 USERS",
+    lags: "10 active 1:1+2:1 access 999\n10 active 1:1+2:2 access 20",
+  }, device), device);
+  assert.deepEqual(result.issues.map(({ path, line }) => [path, line]), [["platform.lags", 1]]);
+  assert.deepEqual([...result.switching!.usedPorts], ["1/1/1", "2/1/2"]);
+  assert.deepEqual([...result.switching!.lag.groups], ["10"]);
+  assert.equal(result.blocks.some(({ file }) => file === "02-interfaces.cli"), false);
+});
+
+test("Aruba CX leaves ports available when the next LAG would exceed the group limit", () => {
+  const device = target("R8N87A");
+  const lags = Array.from({ length: 9 }, (_, index) =>
+    `${index + 1} active 1/1/${2 * index + 1},1/1/${2 * index + 2} access 1`).join("\n");
+  const result = aruba.generate(project({ lags }, device), device);
+  assert.deepEqual(result.issues.map(({ path, line }) => [path, line]), [["platform.lags", 9]]);
+  assert.match(result.issues[0].message, /tối đa 8 nhóm LAG/);
+  assert.deepEqual([...result.switching!.lag.groups], ["1", "2", "3", "4", "5", "6", "7", "8"]);
+  assert.deepEqual([...result.switching!.usedPorts], Array.from({ length: 16 }, (_, index) => `1/1/${index + 1}`));
+  assert.equal(result.blocks.length, 1);
+});
+
 test("Aruba CX expands validated access and trunk ranges and keeps port-level commands", () => {
   const ports = "1/1/1-3 access 20\n1/1/25-1/1/26 trunk 20 tagged 20,30\n1/1/4-5 shutdown";
   const result = aruba.generate(project({ vlans: "20 USERS\n30 VOICE", ports }), cx24);
@@ -148,6 +198,9 @@ test("Aruba CX 10.16.1060 profiles reflect all exact SKU port boundaries and OOB
     ["JL725A", 28, true], ["JL725B", 28, true],
     ["JL727A", 52, true], ["JL727B", 52, true], ["JL728A", 52, true], ["JL728B", 52, true],
     ["R8Q68A", 28, true], ["R8Q70A", 52, true],
+    ["JL666A", 28, true], ["JL665A", 52, true],
+    ["JL658A", 28, true], ["JL659A", 52, true], ["JL660A", 28, true], ["JL661A", 52, true],
+    ["JL662A", 28, true], ["JL663A", 52, true], ["JL664A", 28, true], ["JL762A", 52, true],
   );
   assert.equal(aruba.devices.filter(({ version }) => version === "10.16.1060").length, expected.length);
   for (const [model, count, mgmt] of expected) {
@@ -161,7 +214,7 @@ test("Aruba CX 10.16.1060 profiles reflect all exact SKU port boundaries and OOB
     const cx6000 = /^R(?:8N8|9Y03)/.test(model);
     assert.equal(valid.preflight.includes("show vsf"), !dataCenterModels.has(model) && !cx6000);
     assert.equal(valid.preflight.includes("show interface mgmt"), mgmt);
-    assert.equal(valid.preflight.includes("show vsx status"), dataCenterModels.has(model) || model === "JL667A" || model === "JL668A");
+    assert.equal(valid.preflight.includes("show vsx status"), dataCenterModels.has(model) || /^JL(?:65[89]|66[0-8]|762)A$/.test(model));
     assert.match(valid.blocks[0].cli, /aaa authentication minimum-password-length 14/);
     assert.ok(valid.blocks.some(({ file }) => file === "02-interfaces.cli"));
     const outOfBounds = aruba.generate(project({ ports: `1/1/${count + 1} access 1` }, device), device);
@@ -235,7 +288,7 @@ test("CX 6000 and 6100 compact SKUs separate PoE, copper uplink and optical port
     const invalid = aruba.generate(project({ ...values, serviceVrf: "mgmt", lags: "10 active 1/1/14,1/1/15 access 20" }, device), device);
     assert.ok(invalid.issues.some(({ path }) => path === "platform.serviceVrf"));
     assert.ok(invalid.issues.some(({ path, severity }) => path === "platform.lags" && severity === "error"));
-    assert.equal(invalid.blocks.length, 1);
+    assert.equal(invalid.blocks.length, 0);
   }
 });
 
@@ -372,7 +425,7 @@ test("CX 6100 restricts management services to its in-band VRF", () => {
   assert.match(valid.blocks[1].cli, /ip dns server-address 192\.0\.2\.53 vrf default\nntp vrf default/);
   assert.match(valid.blocks[1].cli, /logging 192\.0\.2\.11 udp 514 severity info vrf default include-auditable-events/);
   const invalid = aruba.generate(project({ ...values, serviceVrf: "mgmt" }, cx6100), cx6100);
-  assert.equal(invalid.blocks.length, 1);
+  assert.equal(invalid.blocks.length, 0);
   assert.ok(invalid.issues.some(({ path }) => path === "platform.serviceVrf"));
   for (const device of [target("JL724A"), cx6300]) {
     assert.ok(aruba.fieldsForDevice?.(device).find(({ key }) => key === "serviceVrf")?.options?.some(({ value }) => value === "mgmt"));
@@ -408,4 +461,28 @@ test("CX 6300F explicitly sets physical and LACP interfaces to Layer 2", () => {
   assert.match(result.blocks[1].cli, /interface 1\/1\/27\n lag 10/);
   assert.match(result.blocks[1].cli, /interface 1\/1\/1\n no routing\n vlan access 20/);
   assert.equal(cx6300.ports.find(({ name }) => name === "1/1/27")?.media, "1/10/25/50 GbE SFP56");
+});
+
+test("CX 6300M exposes model-specific copper, optical and PoE ports in standalone mode", () => {
+  for (const [model, downlinks, dataMedia, poe] of [
+    ["JL658A", 24, "1/10 GbE SFP/SFP+", false], ["JL659A", 48, "1/2.5/5 GbE Smart Rate RJ45", true],
+    ["JL660A", 24, "1/2.5/5 GbE Smart Rate RJ45", true], ["JL661A", 48, "1 GbE RJ45", true],
+    ["JL662A", 24, "1 GbE RJ45", true], ["JL663A", 48, "1 GbE RJ45", false],
+    ["JL664A", 24, "1 GbE RJ45", false], ["JL762A", 48, "1 GbE RJ45", false],
+  ] as const) {
+    const device = target(model);
+    const data = device.ports.filter(({ physical }) => physical);
+    assert.equal(data.length, downlinks + 4, model);
+    assert.ok(data.slice(0, downlinks).every(({ media, role }) => media === dataMedia && role === (poe ? "Data PoE" : "Data")), model);
+    assert.ok(data.slice(downlinks).every(({ media, role }) => media === "1/10/25/50 GbE SFP56" && role === "Uplink"), model);
+    assert.equal(device.ports.at(-1)?.name, "mgmt", model);
+    assert.equal(device.ports.at(-1)?.vlan, false, model);
+    const uplink = downlinks + 1;
+    const result = aruba.generate(project({ vlans: "20 USERS", ports: `1/1/${uplink} access 20` }, device), device);
+    assert.ok(result.issues.every(({ severity }) => severity !== "error"), model);
+    const network = result.blocks.find(({ file }) => file === "02-interfaces.cli");
+    assert.ok(network?.cli.includes(`interface 1/1/${uplink}\n no routing\n vlan access 20`), model);
+    assert.equal(result.preflight.includes("show power-over-ethernet brief"), poe, model);
+    assert.ok(!aruba.devices.some((entry) => entry.model === model && entry.version !== "10.16.1060"), model);
+  }
 });

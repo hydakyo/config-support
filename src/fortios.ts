@@ -1,4 +1,4 @@
-import type { prepareBaseline } from "./baseline.ts";
+import { fortiSyslogFilename, type prepareBaseline } from "./baseline.ts";
 import type { FactoryPlan } from "./factory.ts";
 import type { Block } from "./model.ts";
 import type { ValidInterface } from "./validator.ts";
@@ -45,8 +45,10 @@ export const fortios = {
     ].join("\n");
   },
 
-  baseline(values: BaselineValues, logStorage: "disk" | "memory"): Block[] {
-    const lines = [`set hostname "${values.hostname}"`, `set admintimeout ${values.idleMinutes}`];
+  baseline(values: BaselineValues, logStorage: "disk" | "memory", { includeHostname = true } = {}): Block[] {
+    const lines = includeHostname ? [`set hostname "${values.hostname}"`] : [];
+    lines.push(`set admintimeout ${values.idleMinutes}`);
+    if (values.timezone) lines.push(`set timezone ${values.timezone}`);
     if (values.enforceModernTls) lines.push("set admin-https-ssl-versions tlsv1-2 tlsv1-3");
     lines.push(
       "set admin-ssh-v1 disable",
@@ -69,21 +71,48 @@ export const fortios = {
       ].join("\n") },
     ];
     if (values.dns) {
+      const { primary, secondary, transport, hostnames } = values.dns;
       blocks.push({ title: "Baseline · DNS", cli: config("system dns", [
-        `set primary ${values.dns[0]}`, `set secondary ${values.dns[1]}`, "set protocol cleartext",
+        `set primary ${primary}`, `set secondary ${secondary}`, `set protocol ${transport}`,
+        ...(hostnames.length ? [`set server-hostname ${hostnames.map((name) => `"${name}"`).join(" ")}`] : []),
       ]) });
     }
     if (values.ntp) {
       blocks.push({ title: "Baseline · NTP", cli: config("system ntp", [
-        "set type custom", "set ntpsync enable", "set server-mode disable", "config ntpserver",
+        "set type custom", "set ntpsync enable", "config ntpserver",
         ...values.ntp.flatMap((server, index) => [`    edit ${index + 1}`, `        set server "${server}"`, "    next"]),
         "end",
+      ]) });
+    }
+    if (values.fortianalyzer) {
+      const { server, serial } = values.fortianalyzer;
+      blocks.push({ title: "Baseline · FortiAnalyzer", cli: config("log fortianalyzer setting", [
+        "set status enable",
+        `set server "${server}"`,
+        `set serial "${serial}"`,
+        "set certificate-verification enable",
+        "set access-config disable",
+        "set reliable enable",
+        "set upload-option realtime",
+        "set ssl-min-proto-version TLSv1-2",
+        "set enc-algorithm high",
       ]) });
     }
     return blocks;
   },
 
-  interfaces(interfaces: ValidInterface[]) {
+  syslog({ server, port, format }: NonNullable<ReturnType<typeof prepareBaseline>["syslog"]>): Block {
+    return { title: "Baseline · Syslog TLS", file: fortiSyslogFilename, cli: config("log syslogd setting", [
+      "set status enable", `set server "${server}"`, "set mode reliable", `set port ${port}`,
+      "set enc-algorithm high", "set ssl-min-proto-version TLSv1-2", `set format ${format}`,
+    ]) };
+  },
+
+  adminCertificate(name: string): Block {
+    return { title: "Baseline · Chứng thư HTTPS quản trị", cli: config("system global", [`set admin-server-cert "${name}"`]) };
+  },
+
+  interfaces(interfaces: ValidInterface[], lacpSecondary?: "enable" | "disable") {
     const order = { physical: 0, aggregate: 1, vlan: 2 };
     const sorted = [...interfaces].sort((a, b) =>
       order[a.kind] - order[b.kind] || (a.name < b.name ? -1 : a.name > b.name ? 1 : 0),
@@ -96,6 +125,7 @@ export const fortios = {
         set("type aggregate");
         set(`member ${entry.members.map((name) => `"${name}"`).join(" ")}`);
         set(`lacp-mode ${entry.mode}`);
+        if (lacpSecondary) set(`lacp-ha-secondary ${lacpSecondary}`);
       }
       if (entry.kind === "vlan") {
         set("type vlan");

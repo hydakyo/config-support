@@ -55,7 +55,9 @@ lab-fgt #`;
     fortilink: ["x1", "x2", "x3"], dhcp: [{ id: "7", interface: "lan" }, { id: "13", interface: "Office LAN" }],
     hasHardwareLanOutput: true, hasSoftwareLanOutput: true,
     hasHardwareLanTable: true, hasSoftwareLanTable: true, hasBothLanTables: true, hasLanTable: true,
-    fortilinkObject: { members: ["x1", "x2", "x3"], active: true }, hasDhcpTable: true, interfaceObjects: ["fortilink"],
+    fortilinkObject: { members: ["x1", "x2", "x3"], active: true }, hasBoundedFortilinkObject: true, hasDhcpTable: true, interfaceObjects: ["fortilink"],
+    physicalInterfaces: [{ name: "fortilink", mode: "other" }],
+    sourceHost: "lab-fgt",
   });
 });
 
@@ -66,7 +68,9 @@ test("pasted FortiGate output rejects incomplete, repeated, or unsafe structure 
     assert.ok(readFortiDiscovery(input).error, input.slice(-150));
   }
   const quoted = 'config system interface\n edit "port1"\n set description "test\\\"\nnext\nend\n' + config.replaceAll('"', '\\"') + '\n"\n next\nend';
-  assert.deepEqual(readFortiDiscovery(quoted), { switches: [], fortilink: undefined, dhcp: [], interfaceObjects: ["port1"] });
+  assert.deepEqual(readFortiDiscovery(quoted), {
+    switches: [], fortilink: undefined, dhcp: [], interfaceObjects: ["port1"], partialPhysicalInterfaces: [{ name: "port1" }],
+  });
   assert.equal(readFortiDiscovery(config.replace(' set type aggregate', ' set vdom "other"\n set type aggregate')).fortilinkObject, undefined);
   assert.equal(readFortiDiscovery(config.replace('fortilink enable', 'fortilink disable')).fortilink, undefined);
   assert.deepEqual(readFortiDiscovery(config.replace('fortilink enable', 'fortilink disable')).fortilinkObject,
@@ -79,6 +83,7 @@ test("partial and failed FortiGate show results provide no complete-table eviden
   const targetedDhcp = 'FGT (root) # show system dhcp server 7\nconfig system dhcp server\n edit 7\n set interface "lan"\n next\nend';
   assert.deepEqual(readFortiDiscovery(targetedDhcp).dhcp, [{ id: "7", interface: "lan" }]);
   assert.equal(readFortiDiscovery(targetedDhcp).hasDhcpTable, undefined);
+  assert.ok(readFortiDiscovery(targetedDhcp.replace("server 7", "server 8")).error);
   assert.equal(readFortiDiscovery(targetedDhcp.replace("server 7", "server")).hasDhcpTable, true);
   const hardware = 'config system virtual-switch\n edit "lan"\n config port\n edit "port1"\n next\n end\n next\nend';
   const targetedHardware = readFortiDiscovery(`FGT # show system virtual-switch lan\n${hardware}`);
@@ -212,12 +217,102 @@ test("FortiGate interface reads distinguish targeted refresh from partial pipe o
   const targeted = readFortiDiscovery(`FGT # show system interface fortilink\n${single}`);
   assert.deepEqual(targeted.interfaceObjects, ["fortilink"]);
   assert.equal(targeted.hasFullInterfaceTable, undefined);
+  assert.ok(readFortiDiscovery(`FGT # show system interface wan1\n${single}`).error);
+  assert.ok(readFortiDiscovery('FGT # show system interface fortilink\nconfig system interface\nend').error);
+  assert.ok(readFortiDiscovery(`FGT # show system interface fortilink extra\n${single}`).error);
+  assert.deepEqual(readFortiDiscovery(`FGT # show system interface "Guest VLAN"\n${single.replace('"fortilink"', '"Guest VLAN"')}`).interfaceObjects,
+    ["Guest VLAN"]);
   const filtered = readFortiDiscovery(`FGT # show system interface | grep -f x1\n${single}`);
   assert.equal(filtered.interfaceObjects, undefined);
   assert.equal(filtered.fortilinkObject, undefined);
   assert.deepEqual(filtered.otherMembership, [{ source: "interface", name: "fortilink", members: ["x1"] }]);
   assert.equal(readFortiDiscovery(`FGT # show system interface\n${single}`).hasFullInterfaceTable, true);
   assert.ok(readFortiDiscovery(single.replace(' set member "x1"\n', '')).error);
+});
+
+test("FortiGate console evidence preserves matching host identity and rejects known other VDOMs", () => {
+  const dhcp = 'config system dhcp server\n edit 31\n set interface fortilink\n next\nend';
+  const ntp = 'config system ntp\n set server-mode disable\nend';
+  const result = readFortiDiscovery(`FGT-01 (root) # show system dhcp server\n${dhcp}\nfgt-01 (global) # show system ntp\n${ntp}`);
+  assert.equal(result.sourceHost, "FGT-01");
+  assert.equal(result.hasDhcpTable, true);
+  assert.ok(result.ntp);
+  assert.equal(readFortiDiscovery(`FGT (ntp) # show full-configuration\n${ntp}`).sourceHost, "FGT");
+  assert.equal(readFortiDiscovery(`FGT(root) (ntp) # show\n${ntp}`).sourceHost, "FGT");
+  assert.equal(readFortiDiscovery(`FGT (global) $ show system ntp\n${ntp}`).sourceHost, "FGT");
+  assert.match(readFortiDiscovery(`FGT (interface) # show system ntp\n${ntp}`).error ?? '', /VDOM root/);
+  assert.match(readFortiDiscovery(`FGT (ntp) # show system ntp\n${ntp}`).error ?? '', /VDOM root/);
+  assert.match(readFortiDiscovery(`FGT (global) # show system dhcp server\n${dhcp}`).error ?? '', /VDOM root/);
+  assert.equal(readFortiDiscovery(`(root) # show system ntp\n${ntp}`).sourceHost, undefined);
+  assert.equal(readFortiDiscovery(ntp).sourceHost, undefined);
+  assert.match(readFortiDiscovery(`FGT-01 # show system dhcp server\n${dhcp}\nFGT-02 # show system ntp\n${ntp}`).error ?? '', /nhiều hostname/);
+  for (const context of ["tenant", "vdom DEV", "VDOM: Network Lab", "vdom=other", "vdom"])
+    assert.match(readFortiDiscovery(`FGT (${context}) # show system ntp\n${ntp}`).error ?? '', /VDOM root/);
+  assert.match(readFortiDiscovery(`FGT (tenant) # show system dhcp server\n${dhcp}`).error ?? '', /VDOM root/);
+  assert.match(readFortiDiscovery(`FGT(tenant) # show system dhcp server\n${dhcp}`).error ?? '', /VDOM root/);
+  assert.match(readFortiDiscovery(`FGT(tenant) (ntp) # show\n${ntp}`).error ?? '', /VDOM root/);
+  assert.match(readFortiDiscovery(`FGT # config vdom\nFGT (vdom) # edit DEV\nFGT (DEV) # show system dhcp server\n${dhcp}`).error ?? '', /VDOM root/);
+  assert.match(readFortiDiscovery(`config vdom\n edit "DEV"\n${dhcp}\n next\nend`).error ?? '', /VDOM root/);
+  assert.equal(readFortiDiscovery(`FGT (vdom: root) # show system dhcp server\n${dhcp}`).hasDhcpTable, true);
+});
+
+test("unrecognized console commands cannot make snippets count as whole tables or exact entries", () => {
+  const dhcp = 'config system dhcp server\n edit 31\n set interface fortilink\n next\nend';
+  const interfaces = 'config system interface\n edit "fortilink"\n set type aggregate\n set fortilink enable\n set member "x1"\n next\nend';
+  for (const cmd of ["sh sys dhcp server 31", "sh sys dhcp server | grep -f fortilink", "show sys dhcp serv 31", "get system dhcp server", "config system dhcp server"]) {
+    const result = readFortiDiscovery(`FGT # ${cmd}\n${dhcp}`);
+    assert.ok(result.error, cmd);
+    assert.equal(result.hasDhcpTable, undefined, cmd);
+  }
+  assert.ok(readFortiDiscovery(`sh sys dhcp server 31\n${dhcp}`).error);
+  assert.ok(readFortiDiscovery(`FGT $ sh sys dhcp server 31\n${dhcp}`).error);
+  assert.ok(readFortiDiscovery(`FGT # sh sys int fortilink\n${interfaces}`).error);
+  const filtered = readFortiDiscovery(`FGT # show system dhcp server|grep -f fortilink\n${dhcp}`);
+  assert.equal(filtered.sourceHost, "FGT");
+  assert.equal(filtered.hasDhcpTable, undefined);
+  assert.deepEqual(filtered.dhcp, [{ id: "31", interface: "fortilink" }]);
+});
+
+test("FortiGate interface discovery retains positive parent dependencies only from direct logical bindings", () => {
+  const input = `config system interface
+    edit "port1"
+        set type physical
+        set interface ""
+    next
+    edit "port2"
+        set type physical
+        set interface "port3"
+    next
+    edit "Guest VLAN"
+        set vdom "root"
+        set interface "lan"
+        set vlanid 20
+    next
+    edit "NTP tunnel"
+        set type tunnel
+        set interface "fortilink"
+        config ipv6
+            set interface "nested-ignore"
+        end
+    next
+    edit "uplink.30"
+        set type vlan
+        set interface "wan1"
+        set vlanid 30
+    next
+end`;
+  const result = readFortiDiscovery(input);
+  assert.deepEqual(result.interfaceParents, [
+    { name: "Guest VLAN", parent: "lan" },
+    { name: "NTP tunnel", parent: "fortilink" },
+    { name: "uplink.30", parent: "wan1" },
+  ]);
+  assert.doesNotMatch(JSON.stringify(result), /nested-ignore/);
+  const filtered = readFortiDiscovery(`FGT # show system interface|grep -f fortilink\n${input}`);
+  assert.deepEqual(filtered.interfaceParents, result.interfaceParents);
+  assert.equal(filtered.interfaceObjects, undefined);
+  assert.ok(readFortiDiscovery(input.replace('set interface "lan"', 'set interface "lan" "internal"')).error);
+  assert.ok(readFortiDiscovery(input.replace('set interface "lan"', 'set interface "lan"\n        set interface "internal"')).error);
 });
 
 test("changing targets clears imported factory evidence and preserves manually entered DHCP IDs", () => {
@@ -259,4 +354,27 @@ test("multi-switch LAN cleanup releases both selected ports and blocks unresolve
     assert.ok(generate({ ...project, factory: { ...factory, ...patch } }).files.every(({ name }) =>
       name !== "00-factory-cleanup.cli" && name !== "02-interfaces.cli"));
   }
+});
+test("reads named session helpers by ID, protocol and port from a top-level FortiGate console", () => {
+  const body = [
+    "config system session-helper", "edit 24", "set name sip", "set protocol 17", "set port 5060", "next",
+    "edit 2", "set name h323", "set protocol 6", "set port 1720", "next",
+    "edit 12", "set name sip", "set port 5064", "next", "end",
+  ].join("\n");
+  const result = readFortiDiscovery(`FGT # show full-configuration system session-helper\n${body}\nFGT #`);
+  assert.equal(result.error, undefined);
+  assert.equal(result.sourceHost, "FGT");
+  assert.deepEqual(result.sessionHelpers, [
+    { id: "24", name: "sip", protocol: "17", port: "5060" },
+    { id: "2", name: "h323", protocol: "6", port: "1720" },
+    { id: "12", name: "sip", protocol: undefined, port: "5064" },
+  ]);
+  const prefix = "FGT # show system session-helper\n";
+  for (const capture of [
+    body, prefix + body.replace("edit 2\n", "edit 24\n"), prefix + body.replace("edit 2\n", "edit 0\n"),
+    prefix + body.replace("set protocol 17", "set protocol 256"), prefix + body.replace("set port 5060", "set port 65536"),
+    prefix + body.replace("set port 5060", "set port 5060\nset port 5061"), prefix + body + "\nOther #",
+    prefix + body + "\nFGT (global) #", "FGT (root) # show system session-helper\n" + body,
+    "FGT (global) # show system session-helper\n" + body, "FGT # show system session-helper | grep sip\n" + body,
+  ]) assert.ok(readFortiDiscovery(capture).error, capture);
 });

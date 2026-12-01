@@ -7,7 +7,6 @@ end
 config system ntp
     set type custom
     set ntpsync enable
-    set server-mode disable
     config ntpserver
         edit 1
             set server "ntp1.example.test"

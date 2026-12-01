@@ -10,6 +10,7 @@ import { readAssistantPlan, containsConfigurationText } from './assistantPlanVal
 import { checkAssistantDesignFacts, checkAssistantNetworkIntent, checkCompiledVlanCoverage, checkFortiRowAssignments } from './assistantDesignFacts.ts';
 import { buildAssistantContext, applyAssistantWorkspacePatch, applyAssistantSwitchBatchPatch, assistantHasBlockingErrors } from './assistantPatch.ts';
 import { encodeAssistantTurn } from './assistantTurn.ts';
+import { fetchAssistantApi } from './assistantSession.ts';
 import type { AssistantProgress } from './assistantStore.ts';
 import type { WorkspaceDraft } from './draft.ts';
 import { emptySwitchBatch, type SwitchBatchWorkspace } from './switchFleet.ts';
@@ -31,7 +32,7 @@ export type AssistantTurnResult = {
 type RequestPlan = (messages: AssistantMessage[], context: ReturnType<typeof buildAssistantContext>) => Promise<AssistantPlan>;
 
 async function hostedPlan(messages: AssistantMessage[], context: ReturnType<typeof buildAssistantContext>) {
-  const response = await fetch('/api/assistant/turn', {
+  const response = await fetchAssistantApi('/api/assistant/turn', {
     method: 'POST', headers: { 'content-type': 'application/json', accept: 'application/json' },
     body: encodeAssistantTurn(messages, context),
   });

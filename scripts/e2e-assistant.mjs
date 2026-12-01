@@ -19,8 +19,30 @@ if (!executablePath) throw new Error('Set BROWSER_PATH to a local Chrome, Edge o
 
 const indexHtml = await readFile(resolve('dist/index.html'));
 let submitted;
+let accountScope = 'a'.repeat(64);
+let expiredSession = false;
+let signedOut = false;
+let loginPosts = 0;
 const server = createServer(async (request, response) => {
+  if (request.url === '/api/assistant/session') {
+    if (signedOut) {
+      response.writeHead(401).end();
+      return;
+    }
+    response.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify({ scope: accountScope }));
+    return;
+  }
+  if (request.url === '/mock-login' && request.method === 'POST') {
+    loginPosts++;
+    response.writeHead(401).end();
+    return;
+  }
   if (request.url === '/api/assistant/turn' && request.method === 'POST') {
+    if (expiredSession) {
+      response.writeHead(307, { location: '/mock-login' }).end();
+      return;
+    }
+    assert.equal(request.headers['x-assistant-session'], accountScope);
     const chunks = [];
     for await (const chunk of request) chunks.push(chunk);
     submitted = JSON.parse(Buffer.concat(chunks).toString('utf8'));
@@ -69,6 +91,7 @@ try {
   const requests = [];
   page.on('request', (item) => { if (/^https?:/.test(item.url())) requests.push(item.url()); });
   await page.goto(url);
+  assert.equal(await page.getByRole('link', { name: 'Đăng xuất', exact: true }).getAttribute('href'), '/cdn-cgi/access/logout');
   await page.getByRole('heading', { name: 'Thiết kế mạng, nhận CLI ngay', exact: true }).waitFor();
   async function send(text) {
     await page.getByLabel('Mô tả thiết kế mạng').fill(text);
@@ -98,6 +121,18 @@ try {
   await page.getByText(design, { exact: true }).waitFor();
   await page.getByText('Đã dựng thiết kế FortiGate HA theo catalog.', { exact: true }).waitFor();
   assert.ok((await page.locator('.cli-filename').allTextContents()).includes('02-interfaces.cli'), 'the design and preview survive reload');
+  const firstAccount = accountScope;
+  accountScope = 'b'.repeat(64);
+  const otherTab = await context.newPage();
+  await otherTab.goto(url);
+  await otherTab.getByRole('button', { name: 'Cuộc trò chuyện mới' }).waitFor();
+  await otherTab.waitForFunction(() => !document.querySelector('#assistant-session').disabled);
+  assert.equal(await otherTab.getByText(design, { exact: true }).count(), 0);
+  await page.getByRole('heading', { name: 'Đăng nhập Network Config Assistant' }).waitFor();
+  await otherTab.close();
+  accountScope = firstAccount;
+  await page.reload();
+  await page.getByText(design, { exact: true }).waitFor();
   const haDownload = page.waitForEvent('download');
   await page.getByRole('button', { name: 'Tải gói review ZIP' }).click();
   const archive = unzipSync(await readFile(await (await haDownload).path()));
@@ -114,7 +149,19 @@ try {
   assert.equal(await page.locator('.cli-filename').count(), 0, 'prior CLI is hidden when a new target is rejected');
   assert.match(await page.locator('.assistant-message').last().innerText(), /SKU|catalog/i);
   await page.getByRole('button', { name: 'Cuộc trò chuyện mới', exact: true }).click();
+  expiredSession = true;
+  await page.getByLabel('Mô tả thiết kế mạng').fill(design);
+  await page.getByRole('button', { name: 'Tạo / cập nhật CLI', exact: true }).click();
+  await page.getByText(/Tải lại trang để đăng nhập lại/).waitFor();
+  await page.getByRole('heading', { name: 'Đăng nhập Network Config Assistant' }).waitFor();
+  assert.equal(await page.getByLabel('Mô tả thiết kế mạng').count(), 0, 'an expired session must lock the previous workspace');
+  assert.equal(loginPosts, 0, 'an Access redirect must never receive the conversation POST body');
+  signedOut = true;
+  await page.reload();
+  await page.getByRole('alert').filter({ hasText: /đăng nhập lại/ }).waitFor();
+  assert.equal(await page.getByLabel('Mô tả thiết kế mạng').count(), 0, 'the hosted UI stays locked on a 401');
   await page.goto(new URL('../dist/index.html', import.meta.url).href);
+  assert.equal(await page.getByRole('link', { name: 'Đăng xuất' }).count(), 0);
   const beforeOffline = requests.length;
   await send('Tạo baseline FortiGate 201G, múi giờ Việt Nam, timeout 10 phút, NTP 192.0.2.10.');
   assert.match(await page.locator('.assistant-message').last().innerText(), /phiên bản nào/);
@@ -147,6 +194,8 @@ try {
   assert.match(await page.locator('[data-cli-file="01-baseline.cli"] pre').innerText(), /hostname SW-LAB/i);
   assert.equal(requests.length, beforeOffline, 'file mode makes zero HTTP requests');
   // Work orders run locally from the same chat entry, including when served online.
+  signedOut = false;
+  expiredSession = false;
   await page.goto(url);
   await page.getByRole('button', {name:'Cuộc trò chuyện mới',exact:true}).click();
   const lastHosted = submitted;

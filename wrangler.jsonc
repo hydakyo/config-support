@@ -5,12 +5,5 @@
   "compatibility_date": "2026-11-27",
   "vars": {
     "ASSISTANT_APP_ORIGIN": "https://config.kelvin.io.vn"
-  },
-  "ratelimits": [
-    {
-      "name": "ASSISTANT_RATE_LIMITER",
-      "namespace_id": "6402811307",
-      "simple": { "limit": 10, "period": 60 }
-    }
-  ]
+  }
 }

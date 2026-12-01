@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type Dispatch, type FormEvent, type SetStateAction } from 'react';
+import { notifyAssistantLogout } from './assistantSession.ts';
 import { strToU8, zipSync, unzipSync } from 'fflate';
 import { parseAssistantBaselineInput } from './assistantBaselineInput';
 import { readAssistantAttachment, type AssistantAttachment } from './assistantAttachments';
@@ -389,7 +390,9 @@ export default function AssistantView({ fromEditor, workspace, setWorkspace, bat
         <span className="app-section">Soạn bằng hội thoại</span>
         <button type="button" className="mode-switch" disabled={busy || !storageReady} onClick={() => void openWizard()}>Trình soạn chi tiết</button>
         <button type="button" className="mode-switch" disabled={busy || !storageReady} onClick={() => void openBatch()}>Bảng switch</button>
-        <span className="offline assistant-access"><span aria-hidden="true" /> {location.protocol === 'file:' ? 'Bản offline' : 'Trợ lý cấu hình'}</span>
+        {location.protocol === 'file:'
+          ? <span className="offline assistant-access"><span aria-hidden="true" /> Bản offline</span>
+          : <a className="mode-switch" href="/cdn-cgi/access/logout" onClick={notifyAssistantLogout}>Đăng xuất</a>}
       </div>
     </header>
     <main className="assistant-workspace">

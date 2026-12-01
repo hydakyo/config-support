@@ -1,4 +1,5 @@
 import type { DeviceInput } from './model.ts';
+import { assistantStorageName } from './assistantSession.ts';
 import { changeKeys, changePlatform, parseChangeTarget, validateChangeValue, type ChangeKey, type ChangeValues } from './assistantChangeParser.ts';
 
 export const baselineLevels = ['vendor', 'personal', 'project', 'device'] as const;
@@ -103,8 +104,8 @@ export function resolveChangeBaselines(device: DeviceInput, project: string | un
 
 // One key per immutable payload. Concurrent writes cannot silently replace another author's baseline.
 // A read detects colliding versions even if two tabs raced to create them at the same time.
-const prefix = 'nca-reviewed-baseline-v1/';
-const versionPrefix = (id: string, version: string) => prefix + encodeURIComponent(id) + '/' + encodeURIComponent(version) + '/';
+const prefix = () => assistantStorageName('nca-reviewed-baseline-v1') + '/';
+const versionPrefix = (id: string, version: string) => prefix() + encodeURIComponent(id) + '/' + encodeURIComponent(version) + '/';
 const canonical = (b: ChangeBaseline) => JSON.stringify({ id:b.id, version:b.version, level:b.level,
   scope:Object.fromEntries(Object.entries(b.scope).sort(([a],[z]) => a.localeCompare(z))),
   values:Object.fromEntries(Object.entries(b.values).sort(([a],[z]) => a.localeCompare(z))), locked:[...b.locked].sort() });
@@ -118,7 +119,7 @@ function storageKeys(storage: Storage, startsWith: string) {
 }
 export function listChangeBaselines(storage: Storage = localStorage): ChangeBaseline[] {
   const ids = new Set<string>();
-  return storageKeys(storage, prefix).sort().map(key => {
+  return storageKeys(storage, prefix()).sort().map(key => {
     const start = key.lastIndexOf('/') + 1;
     const item = readChangeBaseline(JSON.parse(decodeURIComponent(key.slice(start))));
     const identity = versionPrefix(item.id, item.version);

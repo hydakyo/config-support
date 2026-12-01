@@ -29,6 +29,8 @@ before(async () => {
   server = createServer((request, response) => {
     if (request.url === '/') {
       response.writeHead(200, { 'content-type': 'text/html; charset=utf-8' }).end(html);
+    } else if (request.url === '/api/assistant/session') {
+      response.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify({ scope: 'a'.repeat(64) }));
     } else {
       response.writeHead(404).end();
     }

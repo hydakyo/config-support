@@ -48,6 +48,7 @@ const html = `<!doctype html>
 `;
 
 await writeFile("dist/index.html", html, "utf8");
+await writeFile("dist/_routes.json", JSON.stringify({ version: 1, include: ["/*"], exclude: [] }) + '\n', "utf8");
 await writeFile("dist/_headers", [
   '/*',
   `  Content-Security-Policy: ${csp}; frame-ancestors 'none'`,

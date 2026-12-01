@@ -24,7 +24,7 @@ async function accessToken(kid: string, claims: Record<string, unknown>, private
   return `${header}.${payload}.${urlsafe(signature)}`;
 }
 
-test('Pages assistant protects its API and forwards non-API requests to static assets', async () => {
+test('Pages assistant checks method, origin and authentication before processing API requests', async () => {
   const api = await assistantWorker.fetch(new Request('https://config.test/api/assistant/turn', { method: 'GET' }), {
     ASSETS: { fetch: async () => new Response('asset') },
   });
@@ -41,15 +41,85 @@ test('Pages assistant protects its API and forwards non-API requests to static a
   }), { ASSETS: { fetch: async () => new Response('asset') }, ASSISTANT_APP_ORIGIN: 'https://config.test' });
   assert.equal(wrongOrigin.status, 403);
 
-  const assets = await assistantWorker.fetch(new Request('https://config.test/'), {
-    ASSETS: { fetch: async () => new Response('static app') },
-  });
-  assert.equal(await assets.text(), 'static app');
-
   const pagesDev = await assistantWorker.fetch(new Request('https://network-baseline-config.pages.dev/'), {
     ASSETS: { fetch: async () => new Response('asset') }, ASSISTANT_APP_ORIGIN: 'https://config.test',
   });
   assert.equal(pagesDev.status, 404, 'the Pages hostname must not bypass the canonical Access-protected domain');
+});
+
+test('Pages never serves a static file without its canonical host and valid Access identity', async () => {
+  const blockedAssets = { fetch: async () => assert.fail('A denied request reached static assets') };
+  const env = { ASSETS: blockedAssets, ASSISTANT_APP_ORIGIN: 'https://config.test',
+    ACCESS_TEAM_DOMAIN: 'asset-tests.cloudflareaccess.com', ACCESS_AUD: 'pages-audience' };
+  for (const path of ['/', '/index.html', '/assets/config.js']) {
+    for (const method of ['GET', 'HEAD']) {
+      const response = await assistantWorker.fetch(new Request(`https://config.test${path}`, { method }), env);
+      assert.equal(response.status, 401);
+    }
+  }
+  for (const origin of [undefined, '', 'https://config.test/nested']) {
+    const response = await assistantWorker.fetch(new Request('https://config.test/'), { ...env, ASSISTANT_APP_ORIGIN: origin });
+    assert.ok(response.status >= 400);
+  }
+});
+
+test('only an authorized Access user receives a private, non-cacheable Pages asset', async (t) => {
+  const issuer = 'https://asset-tests.cloudflareaccess.com';
+  const pair = await crypto.subtle.generateKey({ name: 'RSASSA-PKCS1-v1_5', modulusLength: 2048,
+    publicExponent: new Uint8Array([1, 0, 1]), hash: 'SHA-256' }, true, ['sign', 'verify']);
+  const kid = 'asset-key';
+  const jwk = await crypto.subtle.exportKey('jwk', pair.publicKey);
+  t.mock.method(globalThis, 'fetch', async (address: string) => {
+    assert.equal(address, issuer + '/cdn-cgi/access/certs');
+    return Response.json({ keys: [{ ...jwk, kid, use: 'sig', alg: 'RS256' }] });
+  });
+  const now = Math.floor(Date.now() / 1000);
+  const claims = { iss: issuer, aud: ['pages-audience'], exp: now + 600, sub: 'staff-id', email: 'staff@example.com' };
+  const env = {
+    ASSETS: { fetch: async () => new Response('private application', { headers: {
+      'content-type': 'text/html', 'cache-control': 'public, max-age=600', 'cdn-cache-control': 'public',
+    } }) },
+    ASSISTANT_APP_ORIGIN: 'https://config.test', ACCESS_TEAM_DOMAIN: issuer, ACCESS_AUD: 'pages-audience',
+    ACCESS_ALLOWED_EMAILS: 'staff@example.com',
+  };
+  const request = (host: string, token: string) => new Request(`https://${host}/index.html`, {
+    headers: { 'cf-access-jwt-assertion': token },
+  });
+  const token = await accessToken(kid, claims, pair.privateKey);
+  const sessionRequest = (assertion: string) => new Request('https://config.test/api/assistant/session', {
+    headers: { 'cf-access-jwt-assertion': assertion },
+  });
+  const session = await assistantWorker.fetch(sessionRequest(token), env);
+  assert.equal(session.status, 200);
+  assert.match(session.headers.get('cache-control') ?? '', /no-store/);
+  const identity = await session.json() as { scope: string };
+  assert.deepEqual(Object.keys(identity), ['scope']);
+  assert.match(identity.scope, /^[a-f0-9]{64}$/);
+  const renewed = await accessToken(kid, { ...claims, exp: now + 800 }, pair.privateKey);
+  assert.deepEqual(await (await assistantWorker.fetch(sessionRequest(renewed), env)).json(), identity);
+  const secondUser = await accessToken(kid, { ...claims, sub: 'staff-two' }, pair.privateKey);
+  assert.notDeepEqual(await (await assistantWorker.fetch(sessionRequest(secondUser), env)).json(), identity);
+  assert.equal((await assistantWorker.fetch(sessionRequest(''), env)).status, 401);
+  const staleTurn = new Request('https://config.test/api/assistant/turn', {
+    method: 'POST', headers: { origin: 'https://config.test', 'cf-access-jwt-assertion': secondUser,
+      'x-assistant-session': identity.scope }, body: '{}',
+  });
+  assert.equal((await assistantWorker.fetch(staleTurn, env)).status, 401);
+  const authorized = await assistantWorker.fetch(request('config.test', token), env);
+  assert.equal(authorized.status, 200);
+  assert.equal(await authorized.text(), 'private application');
+  assert.equal(authorized.headers.get('content-type'), 'text/html');
+  assert.match(authorized.headers.get('cache-control') ?? '', /private/);
+  assert.match(authorized.headers.get('cache-control') ?? '', /no-store/);
+  assert.doesNotMatch(authorized.headers.get('cdn-cache-control') ?? '', /public/);
+
+  const blocked = { ...env, ASSETS: { fetch: async () => assert.fail('A denied request reached static assets') } };
+  for (const overrides of [{ aud: ['another-app'] }, { email: 'other@example.com' }, { exp: now - 1 }]) {
+    const rejected = await accessToken(kid, { ...claims, ...overrides }, pair.privateKey);
+    assert.equal((await assistantWorker.fetch(request('config.test', rejected), blocked)).status, 401);
+  }
+  assert.equal((await assistantWorker.fetch(request('project.pages.dev', token), blocked)).status, 404);
+  assert.equal((await assistantWorker.fetch(request('config.test', token), { ...blocked, ACCESS_AUD: undefined })).status, 401);
 });
 
 test('authorized assistant turn validates Cloudflare Access JWT and uses stateless DeepSeek Flash structured output', async () => {
@@ -83,7 +153,7 @@ test('authorized assistant turn validates Cloudflare Access JWT and uses statele
     ASSETS: { fetch: async () => new Response('asset') }, ASSISTANT_APP_ORIGIN: 'https://config.test',
     ACCESS_TEAM_DOMAIN: 'https://example.cloudflareaccess.com',
     ACCESS_AUD: 'app-aud', ACCESS_ALLOWED_EMAILS: 'network@example.com', DEEPSEEK_API_KEY: 'test-secret',
-    ASSISTANT_RATE_LIMITER: { limit: async () => ({ success: true }) },
+    ASSISTANT_LIMIT_DB: { prepare: () => ({ bind: () => ({ first: async () => ({ allowed: 1 }) }) }) },
   };
   const send = (content: string, context: Record<string, unknown> = { target: 'device' }) => assistantWorker.fetch(new Request('https://config.test/api/assistant/turn', {
     method: 'POST', headers: { origin: 'https://config.test', 'content-type': 'application/json',
@@ -166,6 +236,16 @@ test('authorized assistant turn validates Cloudflare Access JWT and uses statele
     assert.equal((await send('Đổi hostname', { catalogCandidates: [{ nested: { psk: 'example' } }] })).status, 400);
     assert.equal((await send('PSK: EXAMPLE')).status, 400);
     assert.equal(providerCalls, before);
+
+    for (const [binding, status] of [
+      [undefined, 503],
+      [{ prepare: () => { throw new Error('D1 unavailable'); } }, 503],
+      [{ prepare: () => ({ bind: () => ({ first: async () => null }) }) }, 429],
+    ] as const) {
+      Object.assign(env, { ASSISTANT_LIMIT_DB: binding });
+      assert.equal((await send('Đổi hostname')).status, status);
+      assert.equal(providerCalls, before);
+    }
   } finally {
     globalThis.fetch = originalFetch;
   }

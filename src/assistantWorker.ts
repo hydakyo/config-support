@@ -1,6 +1,7 @@
 import { assistantResponseSchema, assistantSystemInstructions } from './assistantContract.ts';
 import { containsConfigurationText, looksLikeConfiguration, readAssistantPlan } from './assistantPlanValidation.ts';
 import { assistantTurnLimits } from './assistantTurn.ts';
+import { reserveAssistantTurn, type AssistantLimitDatabase } from './assistantRateLimit.ts';
 
 interface AssistantEnv {
   ASSETS: { fetch(request: Request): Promise<Response> };
@@ -10,7 +11,7 @@ interface AssistantEnv {
   ACCESS_TEAM_DOMAIN?: string;
   ACCESS_AUD?: string;
   ACCESS_ALLOWED_EMAILS?: string;
-  ASSISTANT_RATE_LIMITER?: { limit(input: { key: string }): Promise<{ success: boolean }> };
+  ASSISTANT_LIMIT_DB?: AssistantLimitDatabase;
 }
 
 type JwtClaims = { iss?: unknown; aud?: unknown; exp?: unknown; nbf?: unknown; iat?: unknown; sub?: unknown; email?: unknown };
@@ -26,6 +27,10 @@ const providerBodyLimit = 128 * 1024;
 
 function json(body: unknown, status = 200) {
   return new Response(JSON.stringify(body), { status, headers: responseHeaders });
+}
+
+function accessRequired() {
+  return json({ error: 'Cần đăng nhập bằng Cloudflare Access được cấp quyền.' }, 401);
 }
 
 function configText(value: string | undefined) { return typeof value === 'string' ? value.trim() : ''; }
@@ -102,10 +107,16 @@ async function validateAccessToken(request: Request, env: AssistantEnv) {
     const email = typeof claims.email === 'string' ? claims.email.trim().toLowerCase() : '';
     const allowList = configText(env.ACCESS_ALLOWED_EMAILS).split(',').map((item) => item.trim().toLowerCase()).filter(Boolean);
     if (allowList.length && (!email || !allowList.includes(email))) return;
-    return { subject: claims.sub, email };
+    return { subject: claims.sub, issuer };
   } catch {
     return;
   }
+}
+
+async function storageScope(identity: { issuer: string; subject: string }) {
+  const data = new TextEncoder().encode(JSON.stringify([identity.issuer, identity.subject]));
+  const hash = await crypto.subtle.digest('SHA-256', data);
+  return Array.from(new Uint8Array(hash), byte => byte.toString(16).padStart(2, '0')).join('');
 }
 
 async function readLimitedBody(request: Request | Response, bodyLimit: number) {
@@ -179,10 +190,17 @@ async function handleTurn(request: Request, env: AssistantEnv) {
     return json({ error: 'Nguồn yêu cầu không hợp lệ.' }, 403);
   }
   const identity = await validateAccessToken(request, env);
-  if (!identity) return json({ error: 'Cần đăng nhập bằng Cloudflare Access được cấp quyền.' }, 401);
-  if (!env.ASSISTANT_RATE_LIMITER) return json({ error: 'Trợ lý chưa được cấu hình giới hạn lượt dùng.' }, 503);
-  const allowed = await env.ASSISTANT_RATE_LIMITER.limit({ key: `user:${identity.subject}` }).catch(() => ({ success: false }));
-  if (!allowed.success) return json({ error: 'Bạn đã chạm giới hạn 10 lượt trong một phút. Chờ một chút rồi thử lại.' }, 429);
+  if (!identity) return accessRequired();
+  const scope = request.headers.get('x-assistant-session');
+  if (scope !== null && scope !== await storageScope(identity)) return accessRequired();
+  if (!env.ASSISTANT_LIMIT_DB) return json({ error: 'Trợ lý chưa được cấu hình giới hạn lượt dùng.' }, 503);
+  try {
+    if (!await reserveAssistantTurn(env.ASSISTANT_LIMIT_DB, identity.subject)) {
+      return json({ error: 'Bạn đã chạm giới hạn 10 lượt trong một phút. Chờ một chút rồi thử lại.' }, 429);
+    }
+  } catch {
+    return json({ error: 'Tạm thời chưa kiểm tra được giới hạn lượt dùng. Hãy thử lại sau.' }, 503);
+  }
   const apiKey = configText(env.DEEPSEEK_API_KEY);
   if (!apiKey) return json({ error: 'Trợ lý chưa được cấu hình khóa DeepSeek trên máy chủ.' }, 503);
   let body: unknown;
@@ -231,7 +249,19 @@ export default {
       return json({ error: 'Không tìm thấy ứng dụng.' }, 404);
     }
     if (url.pathname === '/api/assistant/turn') return handleTurn(request, env);
+    if (url.pathname === '/api/assistant/session' && canonicalOrigin) {
+      if (request.method !== 'GET') return json({ error: 'Chỉ nhận yêu cầu GET.' }, 405);
+      const identity = await validateAccessToken(request, env);
+      return identity ? json({ scope: await storageScope(identity) }) : accessRequired();
+    }
     if (url.pathname.startsWith('/api/')) return json({ error: 'Không tìm thấy API.' }, 404);
-    return env.ASSETS.fetch(request);
+    if (!canonicalOrigin) return json({ error: 'Ứng dụng chưa được gắn với địa chỉ Pages chính thức.' }, 503);
+    if (!await validateAccessToken(request, env)) return accessRequired();
+    const asset = await env.ASSETS.fetch(request);
+    const response = new Response(asset.body, asset);
+    response.headers.set('cache-control', 'private, no-store');
+    response.headers.delete('cdn-cache-control');
+    response.headers.delete('cloudflare-cdn-cache-control');
+    return response;
   },
 };

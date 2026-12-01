@@ -1,5 +1,6 @@
 import type { LocalWorkResult } from './assistantWorkOrder.ts';
 import type { AssistantMessage } from './assistantContract.ts';
+import { assistantStorageName } from './assistantSession.ts';
 
 export interface AssistantProgress {
   deviceIdentified: boolean;
@@ -31,7 +32,7 @@ function openDatabase(): Promise<IDBDatabase> {
   if (database) return database;
   database = new Promise((resolve, reject) => {
     if (!('indexedDB' in globalThis)) return reject(new Error('Lưu trữ cục bộ chưa được hỗ trợ trên trình duyệt này.'));
-    const request = indexedDB.open(databaseName, databaseVersion);
+    const request = indexedDB.open(assistantStorageName(databaseName), databaseVersion);
     request.onupgradeneeded = () => {
       const db = request.result;
       if (!db.objectStoreNames.contains('sessions')) db.createObjectStore('sessions', { keyPath: 'id' });

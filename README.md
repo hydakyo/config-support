@@ -123,7 +123,7 @@ Với FG-90G/91G, chọn Rev1 hoặc Rev2 theo kết quả `get hardware status`
 
 ## Mở ứng dụng
 
-Mở **`dist/index.html`** bằng Chrome hoặc Edge để dùng chat cục bộ và wizard khi offline. Chat sử dụng DeepSeek hoạt động trên `https://config.kelvin.io.vn` sau khi Cloudflare Access và khóa DeepSeek được cấu hình. Bản nháp chat, lịch sử và thiết kế lưu trong IndexedDB của trình duyệt; chúng không được tải lên ứng dụng. Sinh và kiểm tra CLI vẫn dùng engine cục bộ trong trình duyệt.
+Mở **`dist/index.html`** bằng Chrome hoặc Edge để dùng chat cục bộ và wizard khi offline. Bản trực tuyến tại `https://config.kelvin.io.vn` dùng Cloudflare Access để đăng nhập. Lịch sử và bản nháp được lưu theo tài khoản trong trình duyệt. Với yêu cầu dùng DeepSeek, ứng dụng gửi tin nhắn và ngữ cảnh thiết kế đến API qua Worker. Sinh và kiểm tra CLI diễn ra trong trình duyệt.
 
 Standalone là lựa chọn mặc định. Sau khi nhập hostname và chọn đúng model/firmware, sao chép baseline trong **Xem trước** hoặc bấm **Đến Review** để tải tệp. Khi chọn HA, Stack, vPC hoặc kiểu triển khai khác, bấm **Đến Interfaces** để đi thẳng tới sơ đồ, kết nối và vai trò. **Xem trước** và **Review & Export** đưa về trường có lỗi hoặc bước xác minh còn thiếu.
 
@@ -495,31 +495,45 @@ Start-Process -FilePath (Resolve-Path -LiteralPath .\dist\index.html)
 
 ## Chạy trên Cloudflare Pages
 
-Ứng dụng chính: https://config.kelvin.io.vn. Dự án Pages `network-baseline-config` dùng nhánh production `main` và thư mục xuất `dist`, khai báo trong `wrangler.jsonc`. Tên miền riêng được gắn trong **Custom domains**, với CNAME `config` trỏ tới `network-baseline-config.pages.dev`. Worker từ chối mọi hostname khác để đường dẫn `pages.dev` không vòng qua domain chính.
+Bản trực tuyến dùng `https://config.kelvin.io.vn`, Pages project `network-baseline-config`, môi trường **Production** và nhánh `main`. Cloudflare Access xác thực người dùng trước khi mở ứng dụng. Worker kiểm tra lại chữ ký, issuer, audience và hạn dùng của JWT trước khi phục vụ HTML hoặc API. Các hostname khác bị từ chối. [Cloudflare · Xác minh JWT](https://developers.cloudflare.com/cloudflare-one/access-controls/applications/http-apps/authorization-cookie/validating-json/)
 
-### Bật Network Config Assistant
+### Chuẩn bị tài khoản và dịch vụ
 
-Trước khi cho team sử dụng, cấu hình các mục sau trong Cloudflare:
+1. Trong **Workers & Pages → network-baseline-config → Custom domains**, xác nhận `config.kelvin.io.vn` có trạng thái **Active**. Ghi lại mã deployment Production đang phục vụ để có thể khôi phục.
+2. Trong **Zero Trust → Access controls → Applications**, tạo hoặc mở ứng dụng **Self-hosted** cho toàn hostname `config.kelvin.io.vn`, để trống phần path. Dùng policy **Allow** với email cụ thể hoặc nhóm IdP được cấp quyền. Chọn IdP tổ chức hoặc **One-time PIN** qua email. Ghi lại team domain và **Application Audience (AUD) Tag** của ứng dụng. [Cloudflare · Self-hosted application](https://developers.cloudflare.com/cloudflare-one/access-controls/applications/http-apps/self-hosted-public-app/) · [One-time PIN](https://developers.cloudflare.com/cloudflare-one/integrations/identity-providers/one-time-pin/)
+3. Tạo một database D1 dành cho giới hạn lượt gọi của dự án hoặc dùng bản đã tạo. Trong **Pages → Settings → Bindings**, gắn database vào **Production** với tên `ASSISTANT_LIMIT_DB`. Nếu đang dùng Workers Free, chọn **Settings → Runtime → Fail open / closed → Fail closed** để khi hết quota Functions, Pages trả lỗi trên cả các hostname mặc định. [Cloudflare · Pages bindings](https://developers.cloudflare.com/pages/functions/bindings/) · [Routing và Fail closed](https://developers.cloudflare.com/pages/functions/routing/#fail-open--closed)
+4. Trong **Pages → Settings → Variables and Secrets → Production**, đặt các giá trị dưới đây. Nhập khóa DeepSeek trực tiếp vào ô secret của Cloudflare. Chỉ cấp khóa cho Production.
 
-1. Tạo Cloudflare Access application cho `config.kelvin.io.vn` và đặt policy **Allow** chỉ cho email hoặc nhóm IdP của team. Nếu có preview deployment, không cấp khóa DeepSeek cho preview.
-2. Trong Pages → **Settings → Variables and Secrets → Production**, khai báo `ACCESS_TEAM_DOMAIN` là `https://<team>.cloudflareaccess.com` và `ACCESS_AUD` là AUD tag của đúng Access application. Có thể khai báo thêm `ACCESS_ALLOWED_EMAILS` bằng danh sách email phân tách dấu phẩy để thêm allowlist chính xác.
-3. Thêm `DEEPSEEK_API_KEY` dưới dạng **secret** của Pages Production. Không đặt khóa trong `wrangler.jsonc`, biến `vars`, mã trình duyệt, `.dev.vars` đã commit hoặc thư mục `dist`.
-4. Giữ `ASSISTANT_APP_ORIGIN=https://config.kelvin.io.vn` trong `wrangler.jsonc`. API chỉ nhận request cùng origin, kiểm tra chữ ký RS256, issuer, AUD và thời hạn JWT của Access, rồi áp dụng giới hạn 10 lượt/phút trên mỗi danh tính.
+| Tên | Kiểu | Giá trị |
+| --- | --- | --- |
+| `ASSISTANT_APP_ORIGIN` | Text | `https://config.kelvin.io.vn` |
+| `ACCESS_TEAM_DOMAIN` | Text | Team domain của tổ chức, dạng `https://<team>.cloudflareaccess.com` |
+| `ACCESS_AUD` | Text | AUD tag của ứng dụng Access vừa cấu hình |
+| `ACCESS_ALLOWED_EMAILS` | Text, tùy chọn | Danh sách email được phép thêm ở Worker, phân tách bằng dấu phẩy |
+| `DEEPSEEK_API_KEY` | Secret | Khóa API của tài khoản DeepSeek dùng cho dự án |
 
-Với yêu cầu cần xử lý trực tuyến, DeepSeek nhận tối đa 20 tin nhắn gần nhất trong giới hạn dung lượng cùng model/catalog và thiết kế mạng hiện tại. Dữ liệu có thể gồm hostname, IP, VLAN, cổng, baseline và các dòng thiết kế; giao diện kiểm tra các mẫu thông tin xác thực và CLI trước khi gửi. Với khối baseline FortiOS được hỗ trợ, ứng dụng chỉ lưu các thông số thiết kế đã đọc. Các thông số này có thể nằm trong ngữ cảnh của lượt trực tuyến sau. Không gửi CLI đã sinh, kết quả `show`, hoặc thông tin xác minh phần cứng. Worker không ghi nội dung chat vào log hay lưu thiết kế phía máy chủ; lịch sử và bản nháp nằm trong IndexedDB trên trình duyệt. Yêu cầu DeepSeek dùng Responses API với structured JSON và `store:false`; sinh CLI và kiểm tra theo model vẫn do engine hiện tại thực hiện trong trình duyệt. [DeepSeek · Responses API](https://api-docs.deepseek.com/api/create-response/) · [Cloudflare · Access JWT validation](https://developers.cloudflare.com/cloudflare-one/access-controls/applications/http-apps/authorization-cookie/validating-json/)
+### Triển khai
 
-Giới hạn của Rate Limiting API là gần đúng theo từng Cloudflare location; có thể vượt ngưỡng trong thời gian bộ đếm cập nhật. [Cloudflare · Rate Limiting](https://developers.cloudflare.com/workers/runtime-apis/bindings/rate-limit/)
+Với Node.js 24 trở lên và bản đã commit trên `main`, cài dependency bằng `npm ci`. Cấp cho tiến trình triển khai `CLOUDFLARE_ACCOUNT_ID` và `CLOUDFLARE_API_TOKEN` của đúng tài khoản qua kho bí mật của môi trường. Token cần quyền đối với Pages và D1 để triển khai. Chạy kiểm tra rồi triển khai từ cùng bản mã nguồn.
 
-Để cập nhật từ mã nguồn hiện tại, đăng nhập Wrangler bằng tài khoản có quyền trên dự án rồi chạy:
-
-```powershell
-npx wrangler login
+```sh
+npm run deploy:pages -- --help
+npm run deploy:pages -- --check
 npm run deploy:pages
 ```
 
-Lệnh deploy build lại ứng dụng rồi tải thư mục `dist` lên Pages, gồm `index.html`, `_headers` và `_worker.js` theo chế độ Pages advanced mode. Worker phục vụ API chat và chuyển các request còn lại sang static assets. Cấu hình Access, `ACCESS_AUD`, `ACCESS_TEAM_DOMAIN` và secret `DEEPSEEK_API_KEY` phải có trước khi mở chat cho team. `_headers` đặt CSP, giới hạn kết nối cùng origin, cho phép Blob dùng khi tạo ZIP và chặn nhúng trang trong iframe. [Cloudflare · Pages advanced mode](https://developers.cloudflare.com/pages/functions/advanced-mode/)
+`--check` đọc cấu hình Production, kiểm tra custom domain, biến, kiểu secret, D1 binding và chuyển hướng đăng nhập khi truy cập ẩn danh. Lệnh triển khai build ứng dụng, áp dụng migration lên D1, tải bundle lên Pages, rồi đối chiếu commit Production và chuyển hướng Access. Kiểm tra khóa DeepSeek bằng một lượt chat đã đăng nhập sau khi phát hành.
 
-Cũng có thể vào dự án trên Cloudflare → **Create deployment → Production**, tải thư mục `dist` hoặc ZIP chứa các file ở gốc lên rồi triển khai. Bản phát hành đầu tiên dùng Direct Upload trên dashboard. Khi cập nhật, kiểm tra URL production, copy CLI và tải ZIP sau khi Cloudflare báo triển khai thành công.
+**Triển khai từ dashboard.** Chạy `npm run build` và áp dụng toàn bộ [migration D1](migrations/0001_assistant_rate_limits.sql) vào database đã gắn, trước khi tải bundle. Có thể chạy lại migration trên cùng database. Trong **Workers & Pages → network-baseline-config → Create deployment**, chọn **Production** và tải thư mục `dist` hoặc ZIP chứa `index.html`, `_worker.js`, `_routes.json`, `_headers` ngay ở gốc. `_routes.json` chuyển mọi đường dẫn qua Worker. [Cloudflare · Direct Upload](https://developers.cloudflare.com/pages/get-started/direct-upload/) · [Cloudflare · Routes](https://developers.cloudflare.com/pages/functions/routing/)
+
+### Xác minh sau triển khai
+
+- Mở `https://config.kelvin.io.vn/` trong cửa sổ ẩn danh. Cả trang chủ và `/api/assistant/session` phải yêu cầu đăng nhập. Qua `network-baseline-config.pages.dev`, khách cũng không được nhận HTML ứng dụng.
+- Đăng nhập bằng tài khoản thuộc policy, mở ứng dụng và kiểm tra `GET /api/assistant/session` trả `200`. Trong tab Network của trình duyệt, xác minh một lượt chat trực tuyến nhận `200` và `plan` từ `POST /api/assistant/turn`. Thử yêu cầu mẫu “Tạo hai switch C1000-24T-4G-L 15.2(7)E14, VLAN 20 USERS, cổng 1-12 access VLAN 20. SW-01 192.0.2.11/24, SW-02 192.0.2.12/24.” rồi mở cấu hình của từng switch. **Đăng xuất** rồi mở lại URL để kiểm tra yêu cầu đăng nhập mới.
+- Nếu đăng nhập được nhưng API trả `503`, kiểm tra secret, D1 binding và migration. `429` từ giới hạn nội bộ áp dụng sau 10 lượt trong 60 giây trượt trên mỗi danh tính. D1 chỉ lưu mã băm danh tính và thời điểm nhận lượt, xóa các bản ghi hết hạn khi có lượt mới. Nếu khách đọc được HTML hoặc tài khoản ngoài policy vào được ứng dụng, dừng mở quyền cho người dùng và kiểm tra lại policy trên toàn hostname.
+- Khi bản mới làm gián đoạn dịch vụ, trong **Deployments** chọn bản Production đã xác minh trước đó rồi **Rollback to this deployment**. Giữ policy Access trên toàn hostname và kiểm tra lại cả khách lẫn tài khoản hợp lệ sau khi khôi phục. [Cloudflare · Rollbacks](https://developers.cloudflare.com/pages/configuration/rollbacks/)
+
+**Dữ liệu thiết kế.** Lịch sử, bản nháp và baseline đã duyệt nằm trong trình duyệt theo tài khoản Access. Bản mới không thể xác định chủ sở hữu của dữ liệu web cũ từng dùng chung trong trình duyệt, nên kho cũ được giữ nguyên và không tự nhập vào bất kỳ tài khoản nào. Trước khi nâng cấp, xuất các cấu hình còn cần từ phiên cũ. Mở tệp `dist/index.html` để tiếp tục làm việc offline với dữ liệu cục bộ. Với yêu cầu trực tuyến, Worker gửi tối đa 20 tin nhắn gần nhất trong giới hạn dung lượng, cùng ngữ cảnh catalog và bản nháp đến DeepSeek. Các trường có thể gồm hostname, IP, VLAN, cổng và baseline. Chỉ nhập dữ liệu được phép chia sẻ. Worker dùng Responses API với structured JSON và `store: false`. Trình duyệt sinh và kiểm tra CLI. [DeepSeek · Responses API](https://api-docs.deepseek.com/api/create-response/)
 
 ## Tạo cấu hình FortiGate và tải tệp
 

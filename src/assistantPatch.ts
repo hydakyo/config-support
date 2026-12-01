@@ -14,13 +14,10 @@ import { fortiDnsTransports, fortiSyslogFormats } from './baseline.ts';
 import { assistantCatalogGroups, findAssistantModelHints } from './assistantCatalog.ts';
 export { findAssistantModelHints } from './assistantCatalog.ts';
 import { batchSelectionResults, batchSwitchCatalog, evaluateBatchDevice, newBatchDevice, newSwitchTemplate, type SwitchBatchWorkspace } from './switchFleet.ts';
-import type { AssistantPlan, AssistantSwitchBatchPatch, AssistantWorkspacePatch } from './assistantContract.ts';
+import { fortiBaselineOverrideSchema, type AssistantPlan, type AssistantSwitchBatchPatch, type AssistantWorkspacePatch } from './assistantContract.ts';
 import type { DeviceCatalogEntry, Issue, ProjectInput } from './model.ts';
 
-const baselineKeys = new Set([
-  'timezone', 'idleMinutes', 'tls', 'ntpPrimary', 'ntpSecondary', 'dnsPrimary', 'dnsSecondary', 'dnsTransport',
-  'dnsServerHostnames', 'adminCertName', 'adminCertHosts', 'fortianalyzerServer', 'fortianalyzerSerial', 'syslogServer', 'syslogPort', 'syslogFormat',
-]);
+const baselineKeys = new Set(Object.keys(fortiBaselineOverrideSchema.properties));
 const structuredEditors = new Set(['fortigate-rows', 'switch-rows', 'panos-rows', 'routed-rows', 'gaia-cluster-rows',
   'srx-cluster-rows', 'san-aliases', 'san-zone']);
 const blockedField = /password|secret|token|credential|community|private|observation|review|verified|captured|serials|prep|joined|refcnt|factory|ztp/i;

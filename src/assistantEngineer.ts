@@ -37,9 +37,8 @@ async function hostedPlan(messages: AssistantMessage[], context: ReturnType<type
     body: encodeAssistantTurn(messages, context),
   });
   if (!response.headers.get('content-type')?.includes('application/json')) throw new Error('Endpoint trợ lý chưa sẵn sàng. Kiểm tra phiên Cloudflare Access và cấu hình Worker.');
-  const payload = await response.json() as { plan?: unknown; error?: string };
-  if (!response.ok) throw new Error(payload.error ?? 'Không gửi được yêu cầu đến trợ lý.');
-  const plan = readAssistantPlan(payload.plan);
+  const payload = await response.json().catch(() => null);
+  const plan = readAssistantPlan(payload?.plan);
   if (!plan) throw new Error('Dịch vụ trả về thiết kế không hợp lệ. Bản nháp trước vẫn được giữ.');
   return plan;
 }
@@ -162,7 +161,7 @@ export async function runAssistantDesignTurn(input: DesignTurn, requestPlan: Req
       baseline: { ...plan.workspacePatch.baseline, ...explicitBaseline } } };
   }
   const checkFacts = () => online ? checkAssistantDesignFacts(plan!, turns, workspace, batch, progress.deviceIdentified) ??
-    checkAssistantNetworkIntent(plan!, turns, workspace, progress.deviceIdentified, batch) : undefined;
+    checkAssistantNetworkIntent(plan!, turns, workspace, progress.deviceIdentified, batch, resolved.entry) : undefined;
   if (plan.switchBatchPatch) {
     const question = checkFacts();
     if (question) return stop(question);
@@ -197,7 +196,8 @@ export async function runAssistantDesignTurn(input: DesignTurn, requestPlan: Req
       !/\b(?:doi (?:ten|hostname)|rename|change (?:the )?hostname)\b/.test(normalizeRequest(text))) {
     return stop('Cần xác nhận đổi hostname của thiết bị đang sửa hay bắt đầu cấu hình cho một thiết bị mới.');
   }
-  const source = online && resolved.entry?.fortios && (!current || newHost) ? {
+  const newFortiHa = !current && plan.workspacePatch.deployment?.kind === 'fortigate-ha';
+  const source = (online || newFortiHa) && resolved.entry?.fortios && (!current || newHost) ? {
     project: { device: { ...workspace.project.device, hostname: '' }, profile: 'standard',
       baseline: {}, physical: [], aggregates: [], vlans: [] }, values: {},
   } : workspace;

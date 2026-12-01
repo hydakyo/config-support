@@ -1,6 +1,8 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { buildAssistantContext, findAssistantModelHints } from '../src/assistantPatch.ts';
+import { applyAssistantWorkspacePatch, buildAssistantContext, findAssistantModelHints } from '../src/assistantPatch.ts';
+import { assistantResponseSchema } from '../src/assistantContract.ts';
+import { readAssistantPlan } from '../src/assistantPlanValidation.ts';
 import { devices } from '../src/catalog.ts';
 import type { WorkspaceDraft } from '../src/draft.ts';
 import { emptySwitchBatch } from '../src/switchFleet.ts';
@@ -67,6 +69,25 @@ test('FortiOS baseline defaults and adapter-specific baseline fields refer to th
   const fields = cisco.catalogCandidates[0].fieldDefinitions ?? [];
   assert.ok(fields.some(({ key, section }) => key === 'timeout' && section === 'baseline'));
   assert.ok(!fields.some(({ key }) => key === 'ssh' || key === 'factoryReviewed'));
+});
+
+test('FortiGate standard metadata cannot be proposed as writable baseline overrides', () => {
+  const context = buildAssistantContext(draft, empty, 'device', 'FortiGate 201G FortiOS 7.6.7, baseline và VLAN 10');
+  const plan = { message: 'Áp dụng baseline và VLAN 10.', clarifications: [], assumptions: [] };
+  for (const field of ['id', 'version', 'state', 'syslogReviewed', 'unknown']) {
+    const metadata = { [field]: field === 'id' ? 'FGT-BL-001' : 'test' };
+    assert.equal(readAssistantPlan({ ...plan, workspacePatch: { baseline: metadata } }), undefined);
+    assert.equal(readAssistantPlan({ ...plan, workspacePatch: {}, switchBatchPatch: { template: { baseline: metadata } } }), undefined);
+  }
+  const schema = assistantResponseSchema.properties.workspacePatch.properties.baseline;
+  assert.deepEqual(Object.keys(schema.properties).sort(), context.baselineFields.map(({ key }) => key).sort());
+  const patch = { device: { hostname: 'FW-LAB' }, profile: context.defaultProfile, baseline: { idleMinutes: '8' } };
+  const parsed = readAssistantPlan({ ...plan, workspacePatch: patch });
+  assert.ok(parsed);
+  const applied = applyAssistantWorkspacePatch(draft, parsed.workspacePatch);
+  assert.equal(applied.rejected, false);
+  assert.equal(applied.workspace.project.profile, 'standard');
+  assert.equal(applied.workspace.project.baseline.idleMinutes, '8');
 });
 
 test('large drafts are bounded by UTF-8 size without sending partial interface rows', () => {

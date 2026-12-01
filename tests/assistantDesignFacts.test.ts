@@ -1,8 +1,9 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { checkAssistantDesignFacts } from '../src/assistantDesignFacts.ts';
+import { checkAssistantDesignFacts, checkAssistantNetworkIntent } from '../src/assistantDesignFacts.ts';
 import type { AssistantPlan, AssistantWorkspacePatch } from '../src/assistantContract.ts';
 import type { WorkspaceDraft } from '../src/draft.ts';
+import { devices } from '../src/catalog.ts';
 import { emptySwitchBatch, newBatchDevice, type SwitchBatchWorkspace } from '../src/switchFleet.ts';
 
 const draft: WorkspaceDraft = { project: { device: {
@@ -56,4 +57,25 @@ test('batch devices require exact individual values or a bounded common-stem hos
   assert.ok(run('SW-01 đến SW-04, 10.0.0.11/25 đến 10.0.0.14/24'));
   assert.ok(run('SW-01..SW-04, 10.0.0.11..10.0.0.14/24', 'SW-3'));
   assert.ok(run('SW-01 đến SW-04, IP 10.0.0.11-14/24', 'SW-09'));
+});
+
+
+test('batch access ranges match the exact physical ports of the catalog model across CLI spellings', () => {
+  const entry = devices.find(item => item.model === 'C1000-24T-4G-L')!;
+  const turns = ['Tạo hai switch C1000-24T-4G-L 15.2(7)E14, VLAN 20 USERS, cổng 1-12 access VLAN 20. SW-01 192.0.2.11/24, SW-02 192.0.2.12/24.'];
+  function checkRange(ports: string[], vlanId = '20', text = turns) {
+    const request: AssistantPlan = { ...plan({}), switchBatchPatch: { template: {
+      switchRows: ports.map(portsA => ({ type: 'port', id: '', name: '', portsA, portsB: '', lacp: '',
+        membership: { mode: 'access', vlanId, taggedIds: [], tagNative: false } })),
+    } } };
+    return checkAssistantNetworkIntent(request, text, draft, false, emptySwitchBatch(), entry);
+  }
+  assert.equal(checkRange(['GigabitEthernet1/0/1-GigabitEthernet1/0/12']), undefined);
+  assert.equal(checkRange(['Gi1/0/1-8','Gi1/0/9-12']), undefined);
+  assert.equal(checkRange(['Gi1/0/1-12'], '20', ['Access cổng 1 đến 12 vào VLAN 20.']), undefined);
+  assert.ok(checkRange(['Gi1/0/1-13']));
+  assert.ok(checkRange(['Gi1/0/1-11']));
+  assert.ok(checkRange(['Gi1/0/1-12'], '30'));
+  assert.ok(checkRange(['Gi2/0/1-12']));
+  assert.ok(checkRange(['Gi1/0/1-12'], '20', ['VLAN 1-12, access VLAN 20.']));
 });

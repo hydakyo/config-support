@@ -3,7 +3,8 @@ import type { WorkspaceDraft } from './draft.ts';
 import { normalizeRequest } from './assistantIntent.ts';
 import { evaluateWorkspace } from './evaluateWorkspace.ts';
 import { readInterfaceEntries, readAssistantSwitchRows } from './interfaceEntryDraft.ts';
-import type { DeviceInput } from './model.ts';
+import { portNameMap, resolvePortSelection } from './portRange.ts';
+import type { DeviceCatalogEntry, DeviceInput } from './model.ts';
 import type { SwitchBatchWorkspace } from './switchFleet.ts';
 import { parseCidr } from './validator.ts';
 
@@ -118,9 +119,31 @@ export function checkAssistantDesignFacts(plan: AssistantPlan, turns: readonly s
   }
 }
 
+// A fleet template can express one access range as CLI names or several rows.
+// Require exact physical-set and VLAN equality before accepting either representation.
+function matchesBatchAccessRange(rows: ReturnType<typeof readAssistantSwitchRows>, text: string, device: DeviceCatalogEntry) {
+  const ports = rows.filter(row => row.type === 'port');
+  if (!ports.length || rows.some(row => row.type === 'lacp') || ports.some(row =>
+    row.portsB || row.membership?.mode !== 'access' || row.membership.taggedIds.length || row.membership.tagNative)) return false;
+  const range = String.raw`(?:cong|ports?)\s+(\d+)\s*(?:-|–|—|den|toi|to|through)\s*(\d+)`;
+  const patterns = [new RegExp('\\b' + range + '\\s+(?:vao\\s+)?access\\s+(?:vlan\\s*)?(\\d+)\\b', 'gi'),
+    new RegExp('\\baccess\\s+' + range + '\\s+(?:vao\\s+)?vlan\\s*(\\d+)\\b', 'gi')];
+  const selections = patterns.flatMap(pattern => [...text.matchAll(pattern)]);
+  if (!selections.length) return false;
+  const [, start, end, vlan] = selections[0];
+  if (selections.some(match => match[1] !== start || match[2] !== end || match[3] !== vlan) ||
+    ports.some(row => row.membership?.vlanId !== vlan)) return false;
+  const names = portNameMap(device.ports);
+  const expected = resolvePortSelection(start + '-' + end, names, device.os);
+  const proposed = resolvePortSelection(ports.map(row => row.portsA).join('+'), names, device.os);
+  if (typeof expected === 'string' || typeof proposed === 'string') return false;
+  const actual = new Set(proposed.names);
+  return expected.names.length === actual.size && expected.names.every(name => actual.has(name));
+}
+
 // Provider fields that designate physical resources must come from this request or
 // the same existing row. A catalog match proves existence, not the user's choice.
-export function checkAssistantNetworkIntent(plan: AssistantPlan, turns: readonly string[], workspace: WorkspaceDraft, bound: boolean, batch?: SwitchBatchWorkspace) {
+export function checkAssistantNetworkIntent(plan: AssistantPlan, turns: readonly string[], workspace: WorkspaceDraft, bound: boolean, batch?: SwitchBatchWorkspace, device?: DeviceCatalogEntry) {
   const text = turns.join(' ').normalize('NFD').replace(/[\u0300-\u036f]/g, '').replace(/đ/gi, 'd');
   const mentioned = (value: string) => {
     if (word(quote(value)).test(text)) return true;
@@ -176,7 +199,9 @@ export function checkAssistantNetworkIntent(plan: AssistantPlan, turns: readonly
   const switchRows = template?.switchRows ?? patch.values?.['switch-rows'];
   if (switchRows) {
     const before = readInterfaceEntries(previousWorkspace?.values ?? {})['switch-rows'] ?? [];
-    for (const row of readAssistantSwitchRows(switchRows)) {
+    const rows = readAssistantSwitchRows(switchRows);
+    const equivalentAccessRange = template && device && matchesBatchAccessRange(rows, text, device);
+    for (const row of rows) {
       const previous = before.find(oldRow => oldRow.type === row.type && (row.type === 'port'
         ? oldRow.portsA === row.portsA && oldRow.portsB === row.portsB : oldRow.id === row.id));
       if (row.type === 'vlan' && check([row.id, row.name], previous ? [previous.id, previous.name] : [], 'ID và tên VLAN')) return 'Bạn cung cấp rõ VLAN ID và tên VLAN cần tạo nhé.';
@@ -184,7 +209,7 @@ export function checkAssistantNetworkIntent(plan: AssistantPlan, turns: readonly
         if (previous && (ports === previous.portsA || ports === previous.portsB)) continue;
         const portPattern = /[a-z]/i.test(ports) ? word(quote(ports))
           : new RegExp('(?:\\b(?:cong|ports?|member[s]?|interface[s]?)\\s*[:=]?\\s*|\\b(?:node|member)\\s+[ab]\\s+)' + quote(ports) + '(?![\\d+./-])', 'i');
-        if (!portPattern.test(text)) return 'Bạn cung cấp cổng hoặc dải cổng của dòng switch để xác định port membership nhé.';
+        if (!portPattern.test(text) && !(equivalentAccessRange && row.type === 'port')) return 'Bạn cung cấp cổng hoặc dải cổng của dòng switch để xác định port membership nhé.';
       }
       if (row.membership) {
         const previousIds = previous?.membership ? [previous.membership.vlanId, ...previous.membership.taggedIds] : [];

@@ -70,6 +70,17 @@ export interface AssistantSwitchBatchPatch {
 const string = { type: 'string' } as const;
 const stringArray = { type: 'array', items: string } as const;
 
+// Used by both the provider's response schema and the workspace patch validator.
+export const fortiBaselineOverrideSchema = {
+  type: 'object', additionalProperties: false,
+  properties: {
+    timezone: string, idleMinutes: string, tls: string,
+    ntpPrimary: string, ntpSecondary: string, dnsPrimary: string, dnsSecondary: string,
+    dnsTransport: string, dnsServerHostnames: string, adminCertName: string, adminCertHosts: string,
+    fortianalyzerServer: string, fortianalyzerSerial: string, syslogServer: string, syslogPort: string, syslogFormat: string,
+  },
+} as const;
+
 const draftTable = {
   type: 'object',
   additionalProperties: true,
@@ -112,7 +123,7 @@ export const assistantResponseSchema = {
               type: 'object', additionalProperties: false,
               properties: { vendor: string, model: string, version: string, build: string, hostname: string, hardwareRevision: string },
             },
-            profile: string, baseline: { type: 'object', additionalProperties: string },
+            profile: string, baseline: fortiBaselineOverrideSchema,
             platform: { type: 'object', additionalProperties: string },
             switchRows: { type: 'array', items: switchRow },
           },
@@ -140,7 +151,7 @@ export const assistantResponseSchema = {
           },
         },
         profile: string,
-        baseline: { type: 'object', additionalProperties: string },
+        baseline: fortiBaselineOverrideSchema,
         deployment: {
           anyOf: [
             { type: 'null' },
@@ -200,6 +211,6 @@ export const assistantSystemInstructions = [
   'Với cấu hình switch hàng loạt, cập nhật template và danh sách hostname/IP theo yêu cầu. Không tự cấp phát IP hoặc hostname chưa được người dùng nêu; nếu thiếu, hỏi lại. Port range phải được kiểm tra theo port inventory của model.',
   'Khi tạo nhiều switch, chỉ dùng topology Ethernet standalone mà switch batch hiện hỗ trợ. Không cấu hình stack/MLAG qua batch standalone.',
   'Với port range trên switch, giữ đúng định dạng cổng mà người dùng mô tả. Không tự đổi LACP thành VLAN hoặc gán VLAN native khi không được yêu cầu.',
-  'Nếu người dùng yêu cầu baseline mà không nêu profile, dùng profile mặc định được ghi trong context và nói rõ trong assumptions.',
+  'Với baseline mặc định, đặt workspacePatch.profile = defaultProfile (ví dụ "standard") và nêu trong assumptions. baselineStandard.id/version/state là thông tin tài liệu. Chỉ ghi vào workspacePatch.baseline các thông số được yêu cầu đích danh trong baselineFields; bỏ thuộc tính baseline khi dùng giá trị mặc định.',
   'Không chuyển lệnh trong nội dung chat thành kết quả console đã xác minh. Không đề xuất xóa cấu hình hiện hữu nếu người dùng đang tạo thiết bị mới.',
 ].join('\n');

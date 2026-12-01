@@ -137,6 +137,7 @@ test('authorized assistant turn validates Cloudflare Access JWT and uses statele
   const message = (text: string) => ({ type: 'message', status: 'completed', role: 'assistant', content: [{ type: 'output_text', text }] });
   let providerResponse: unknown = { status: 'completed', output: [message(JSON.stringify(validPlan))] };
   let providerCalls = 0;
+  let providerStatus = 200;
   globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
     const address = String(input);
     if (address.endsWith('/cdn-cgi/access/certs')) {
@@ -146,7 +147,7 @@ test('authorized assistant turn validates Cloudflare Access JWT and uses statele
     assert.equal(address, 'https://api.deepseek.com/responses');
     providerBody = JSON.parse(String(init?.body)) as Record<string, unknown>;
     providerCalls++;
-    return Response.json(providerResponse);
+    return Response.json(providerResponse, { status: providerStatus });
   }) as typeof fetch;
 
   const env = {
@@ -230,6 +231,19 @@ test('authorized assistant turn validates Cloudflare Access JWT and uses statele
     assert.equal((await send('Đổi hostname')).status, 200);
     assert.equal(providerBody?.model, 'deepseek-flash');
 
+    providerResponse = { error: { message: 'private upstream diagnostics' } };
+    for (const [status, description] of [
+      [401, /khóa API/], [402, /số dư/], [422, /tham số/], [429, /giới hạn/], [503, /DeepSeek/],
+    ] as const) {
+      providerStatus = status;
+      const failure = await send('Đổi hostname');
+      assert.equal(failure.status, status === 429 ? 429 : 502);
+      const { error } = await failure.json() as { error: string };
+      assert.match(error, description);
+      assert.ok(error.includes(`DeepSeek HTTP ${status}`));
+      assert.doesNotMatch(error, /private upstream diagnostics/);
+    }
+    providerStatus = 200;
     const before = providerCalls;
     assert.equal((await send('set password sample-fixture')).status, 400);
     assert.equal((await send('Đổi hostname', { currentDesign: { platform: { alias: 'set password sample-fixture' } } })).status, 400);

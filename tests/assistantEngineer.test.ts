@@ -14,6 +14,27 @@ const turn = (text: string, bound = false) => ({
 });
 const offline = async () => { throw Error('Unexpected provider call'); };
 
+test('online turn distinguishes edge errors, Worker messages and failures before an HTTP response', async (t) => {
+  const input = { ...turn('Tạo hai switch C1000-24T-4G-L, VLAN 20 cho SW-01 và SW-02.'), offline: false };
+  const ray = 'abcd1234abcd1234-SIN';
+  const mock = t.mock.method(globalThis, 'fetch');
+  for (const type of ['application/json', 'application/problem+json']) {
+    mock.mock.mockImplementation(async () => Response.json({ cloudflare_error: true, error_code: 1102,
+      ray_id: 'abcd1234abcd1234', detail: 'private diagnostics' }, {
+      status: 503, headers: { 'content-type': type, 'cf-ray': ray },
+    }));
+    await assert.rejects(runAssistantDesignTurn(input), (error: Error) =>
+      error.message.includes('Cloudflare 1102') && error.message.includes('HTTP 503') &&
+      error.message.includes(ray) && !error.message.includes('private diagnostics'));
+  }
+  mock.mock.mockImplementation(async () => new Response('<html>private diagnostics</html>', { status: 502 }));
+  await assert.rejects(runAssistantDesignTurn(input), /HTTP 502/);
+  mock.mock.mockImplementation(async () => Response.json({ error: 'Tạm thời chưa kiểm tra được giới hạn lượt dùng.' }, { status: 503 }));
+  await assert.rejects(runAssistantDesignTurn(input), /chưa kiểm tra được giới hạn lượt dùng/);
+  mock.mock.mockImplementation(async () => Promise.reject('private diagnostics'));
+  await assert.rejects(runAssistantDesignTurn(input), /Không nhận được phản hồi HTTP/);
+});
+
 test('single-device engineer compiles a fully specified access and trunk request locally and preserves both on a later edit', async () => {
   const request = 'Cấu hình C1000-24T-4G-L 15.2(7)E14, hostname SW-A, VLAN 20 USERS, VLAN 30 VOICE, cổng 1-2 access VLAN 20, cổng 3 trunk native VLAN 20 tagged VLAN 30';
   const first = await runAssistantDesignTurn(turn(request), offline);

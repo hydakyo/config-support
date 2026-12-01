@@ -1,38 +1,25 @@
 import type { AssistantPlan, AssistantWorkspacePatch } from './assistantContract.ts';
+import { foldLocalText, localClauseReader } from './assistantLocalClauses.ts';
+import { planFortiHaDesign, splitFortiHaDesign } from './assistantFortiHaDesign.ts';
 import { catalogNamePrefix } from './assistantCatalog.ts';
 import { resolveAssistantDevice } from './assistantIntent.ts';
 import type { WorkspaceDraft } from './draft.ts';
 
-const fold = (value: string) => value.normalize('NFD').replace(/[\u0300-\u036f]/g, '').replace(/đ/g, 'd').replace(/Đ/g, 'D');
-const wordEnd = /^(?:[\s,;:.]+|$)/;
-
 // Every clause must be consumed. Leave free-form designs to the hosted planner as a whole.
 export function readLocalClauses(turns: readonly string[]) {
   const text = turns.join(', ').normalize('NFC');
-  if (/(?:^|\s)(?:đừng|dừng)(?=\s|$)/iu.test(text) || /\b(?:khong|khong duoc|huy|bo qua)\b/i.test(fold(text))) return;
-  let rest = text.trim();
+  if (/(?:^|\s)(?:đừng|dừng)(?=\s|$)/iu.test(text) || /\b(?:khong|khong duoc|huy|bo qua)\b/i.test(foldLocalText(text))) return;
+  const reader = localClauseReader(text);
+  const { take } = reader;
   let recognized = false;
   const baseline: Record<string, string> = {};
   const vlans: NonNullable<AssistantWorkspacePatch['vlans']> = [];
   let hostname: string | undefined;
-  while (rest) {
-    const take = (regex: RegExp, literalGroups: number[] = []) => {
-      const folded = fold(rest);
-      if (folded.length !== rest.length) return;
-      const m = literalGroups.length ? new RegExp(regex.source, regex.flags + 'd').exec(folded) : regex.exec(folded);
-      if (!m || !wordEnd.test(rest.slice(m[0].length))) return;
-      for (const group of literalGroups) {
-        const span = m.indices?.[group];
-        if (span && rest.slice(span[0], span[1]) !== m[group]) return;
-      }
-      rest = rest.slice(m[0].length).replace(/^[\s,;:.]+/, '');
-      return m;
-    };
+  while (reader.rest) {
     let m: RegExpExecArray | undefined;
-    if (/^(?:FG|FortiGate)[ -](?:VM|ARM)/i.test(rest)) {
-      const model = catalogNamePrefix(rest);
-      if (!model || !wordEnd.test(rest.slice(model.length))) return;
-      rest = rest.slice(model.length).replace(/^[\s,;:.]+/, '');
+    if (/^(?:FG|FortiGate)[ -](?:VM|ARM)/i.test(reader.rest)) {
+      const model = catalogNamePrefix(reader.rest);
+      if (!model || !reader.consume(model.length)) return;
       recognized = true;
       continue;
     }
@@ -64,7 +51,8 @@ export function localFortiGatePlan(turns: readonly string[], workspace: Workspac
   const last = turns.at(-1) ?? '';
   const input = lastQuestion?.startsWith('Bạn muốn đặt hostname nào') && /^[a-z][a-z0-9.-]*$/i.test(last)
     ? [...turns.slice(0, -1), 'hostname ' + last] : turns;
-  const fields = readLocalClauses(input);
+  const topology = splitFortiHaDesign(input[0] ?? '');
+  const fields = readLocalClauses(topology ? [topology.header] : input);
   if (!fields) return;
   const selected = resolveAssistantDevice(turns, bound ? workspace.project.device : undefined);
   const ask = (question: string): AssistantPlan => ({ workspacePatch: {}, clarifications: [question], assumptions: [], message: '' });
@@ -76,6 +64,14 @@ export function localFortiGatePlan(turns: readonly string[], workspace: Workspac
   if (!hostname) return ask(`Bạn muốn đặt hostname nào cho ${model}?`);
   const patch: AssistantWorkspacePatch = { device: { model, vendor, version, build, hardwareRevision, hostname },
     baseline: fields.baseline, profile: 'standard' };
+  if (topology) {
+    const prior = workspace.project.device;
+    if (fields.vlans.length || (bound && (prior.model !== model || prior.version !== version || prior.build !== build ||
+        prior.hardwareRevision !== hardwareRevision || prior.hostname.toLowerCase() !== hostname.toLowerCase() ||
+        (workspace.project.deployment && workspace.project.deployment.kind !== 'fortigate-ha')))) return;
+    if (bound) patch.profile = workspace.project.profile;
+    return planFortiHaDesign(topology.network, input.slice(1), selected.entry, patch, bound ? workspace.project : undefined);
+  }
   if (fields.vlans.length) patch.vlans = fields.vlans.map(row => ({ ...row,
     alias: sameDevice ? workspace.project.vlans.find(old => old.name === row.name)?.alias ?? '' : '' }));
   const details = [fields.baseline.timezone && `múi giờ ${fields.baseline.timezone === 'utc' ? 'UTC' : 'Việt Nam'}`,

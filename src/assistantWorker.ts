@@ -227,8 +227,18 @@ async function handleTurn(request: Request, env: AssistantEnv) {
       body: JSON.stringify({ model: reasoningModel ?? 'deepseek-flash', store: false, reasoning: { effort: reasoningModel ? 'high' : 'none' }, temperature: 0.2, max_output_tokens: reasoningModel ? 10_000 : 6_000,
         instructions: assistantSystemInstructions, input: [catalogContext, ...turn.messages], text: { format: { type: 'json_schema', name: 'network_config_assistant_plan', schema: assistantResponseSchema } } }),
     });
-    if (!upstream.ok) return json({ error: upstream.status === 429
-      ? 'DeepSeek đang giới hạn yêu cầu. Chờ một chút rồi thử lại.' : 'DeepSeek chưa trả được bản thiết kế. Thử lại sau.' }, upstream.status === 429 ? 429 : 502);
+    if (!upstream.ok) {
+      // Only an Access authentication failure may return 401 to the browser.
+      const reasons: Record<number, string> = {
+        400: 'DeepSeek từ chối định dạng yêu cầu do Worker gửi.',
+        401: 'DeepSeek từ chối khóa API. Kiểm tra DEEPSEEK_API_KEY trong Pages Production.',
+        402: 'DeepSeek báo tài khoản API không đủ số dư.',
+        422: 'DeepSeek từ chối tham số do Worker gửi.',
+        429: 'DeepSeek đang giới hạn yêu cầu. Chờ một chút rồi thử lại.',
+      };
+      const reason = reasons[upstream.status] ?? 'DeepSeek chưa xử lý được yêu cầu. Thử lại sau.';
+      return json({ error: `${reason} (DeepSeek HTTP ${upstream.status})` }, upstream.status === 429 ? 429 : 502);
+    }
     let response: unknown;
     try { response = await readLimitedBody(upstream, providerBodyLimit); }
     catch { return json({ error: 'DeepSeek trả về dữ liệu vượt giới hạn hoặc sai định dạng.' }, 502); }

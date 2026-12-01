@@ -29,3 +29,5 @@ Các trường dành cho người vận hành gồm `auditSyslog`, `azureNicRevi
 Tệp runner cố định danh sách kịch bản trước khi thực thi, tách tỷ lệ nhận diện catalog, tỷ lệ có file CLI, kết quả workflow, tình huống chặn và phản hồi từ planner giả lập. Khi thêm năng lực, giữ lại ca cũ và bổ sung kịch bản cho đầu ra mới. Dùng `npm test`, `npm run build` và `npm run test:e2e` để kiểm tra thêm các generator, mã biên dịch và thao tác trình duyệt.
 
 Độ ổn định của nhà cung cấp AI với câu hỏi độc lập, độ tương thích trên firmware và tác động khi nạp trên thiết bị thực cần được đo trong môi trường tương ứng. Các mục tiêu 95% yêu cầu thực tế và 100% truy vết toàn bộ CLI vẫn cần tập nghiệm thu độc lập với thiết kế của runner.
+
+[Đánh giá trên commit 98530d2](assistant-assessment-98530d2.md) bổ sung 19 ca kiểm tra từ hội thoại đến ZIP và từ snapshot đến delta/rollback, kèm đầu vào, kết quả và lệnh chạy lại.

@@ -1,0 +1,320 @@
+// Independent acceptance suite for the chat and the ZIP a user actually receives.
+// Run npm run build, then node --test assessment/assistant-browser.test.mjs.
+import { after, before, test } from 'node:test';
+import assert from 'node:assert/strict';
+import { createServer } from 'node:http';
+import { access, readFile } from 'node:fs/promises';
+import { chromium } from 'playwright-core';
+import { strFromU8, unzipSync } from 'fflate';
+
+let browser, server, url;
+
+before(async () => {
+  const html = await readFile(new URL('../dist/index.html', import.meta.url));
+  const candidates = [
+    process.env.BROWSER_PATH,
+    '/usr/bin/chromium',
+    '/usr/bin/google-chrome',
+    '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome',
+    'C:/Program Files/Google/Chrome/Application/chrome.exe',
+  ];
+  let executablePath;
+  for (const file of candidates.filter(Boolean)) {
+    if (await access(file).then(() => true, () => false)) {
+      executablePath = file;
+      break;
+    }
+  }
+  assert.ok(executablePath, 'Set BROWSER_PATH to a local Chromium executable');
+  server = createServer((request, response) => {
+    if (request.url === '/') {
+      response.writeHead(200, { 'content-type': 'text/html; charset=utf-8' }).end(html);
+    } else {
+      response.writeHead(404).end();
+    }
+  });
+  await new Promise((resolve, reject) => {
+    server.once('error', reject);
+    server.listen(0, '127.0.0.1', resolve);
+  });
+  url = 'http://127.0.0.1:' + server.address().port;
+  browser = await chromium.launch({ executablePath });
+});
+
+after(async () => {
+  await browser?.close();
+  if (server) await new Promise(resolve => server.close(resolve));
+});
+
+async function session(t, planner) {
+  const context = await browser.newContext({ acceptDownloads: true });
+  t.after(() => context.close());
+  let providerCalls = 0;
+  await context.route('**/*', route => {
+    const request = route.request();
+    if (request.url() === url + '/api/assistant/turn') {
+      providerCalls++;
+      return route.fulfill({
+        contentType: 'application/json',
+        status: planner ? 200 : 503,
+        body: JSON.stringify(planner ? { plan: planner } : { error: 'No hosted planner in this local assessment' }),
+      });
+    }
+    if (!request.url().startsWith(url + '/')) return route.abort();
+    return route.continue();
+  });
+  const page = await context.newPage();
+  page.setDefaultTimeout(8000);
+  await page.goto(url);
+
+  async function send(input) {
+    const messages = page.locator('.assistant-message--assistant');
+    const count = await messages.count();
+    await page.getByLabel('Mô tả thiết kế mạng').fill(input);
+    await page.getByRole('button', { name: 'Tạo / cập nhật CLI', exact: true }).click();
+    await messages.nth(count).waitFor();
+    await page.waitForFunction(() => !document.querySelector('.assistant-composer textarea').disabled);
+    return messages.nth(count).innerText();
+  }
+
+  async function currentZip() {
+    const button = page.getByRole('button', { name: /^Tải gói (kỹ thuật|review) ZIP$/ });
+    if (!(await button.count())) return {};
+    const download = page.waitForEvent('download');
+    await button.click();
+    const file = await download;
+    assert.equal(await file.failure(), null);
+    const bytes = await readFile(await file.path());
+    return Object.fromEntries(Object.entries(unzipSync(bytes)).map(([name, content]) => [name, strFromU8(content)]));
+  }
+
+  function attach(name, value) {
+    return page.getByLabel('Tệp cấu hình và planning')
+      .setInputFiles({ name, mimeType: 'text/plain', buffer: Buffer.from(value) });
+  }
+
+  return { send, currentZip, attach, calls: () => providerCalls };
+}
+
+const cliFiles = files => Object.entries(files).filter(([name]) => name.endsWith('.cli'));
+const changeCli = files => cliFiles(files).map(([, content]) => content).join('\n');
+
+// Flat FortiOS tables used here have one edit/next per object. Stop matching at
+// the end of the requested object so another route, policy or peer cannot satisfy it.
+function tableLines(cli, table, key) {
+  let inTable = false;
+  let inObject = false;
+  const result = [];
+  for (const raw of cli.split(/\r?\n/)) {
+    const line = raw.trim();
+    if (line.startsWith('config ')) {
+      inTable = line === 'config ' + table;
+      inObject = false;
+    } else if (line === 'end') {
+      inTable = false;
+      inObject = false;
+    } else if (inTable && line.startsWith('edit ')) {
+      inObject = line === 'edit ' + key;
+    } else if (line === 'next') {
+      inObject = false;
+    } else if (inTable && (key === undefined || inObject)) {
+      result.push(line);
+    }
+  }
+  return result;
+}
+
+const bgp = 'Thiết bị mới FG-201G FortiOS 7.6.7 hostname EDGE-LAB, tạo BGP local AS 64520 và neighbor 192.0.2.3 remote AS 64521, router-id 198.51.100.41, trên port9 192.0.2.2/31 VRF 0.';
+
+function assertBgp(files, reply) {
+  const cli = changeCli(files);
+  assert.ok(tableLines(cli, 'router bgp').includes('set as 64520'), reply);
+  const neighbor = tableLines(cli, 'neighbor', '"192.0.2.3"');
+  assert.ok(neighbor.includes('set remote-as 64521'), 'Incorrect AS for neighbor 192.0.2.3. ' + reply);
+}
+
+test('A01 | Local | Compile a complete /31 eBGP job', async t => {
+  const app = await session(t);
+  const reply = await app.send(bgp);
+  assertBgp(await app.currentZip(), reply);
+  assert.equal(app.calls(), 0);
+});
+
+test('A02 | Local | Off-link /31 neighbor must be held', async t => {
+  const app = await session(t);
+  const reply = await app.send(bgp.replace('neighbor 192.0.2.3', 'neighbor 192.0.2.4'));
+  assert.match(reply, /subnet/iu);
+  assert.equal(cliFiles(await app.currentZip()).length, 0);
+  assert.equal(app.calls(), 0);
+});
+
+test('A03 | Local | A missing change scope can be supplied in the following turn', async t => {
+  const app = await session(t);
+  await app.send(bgp.replace('Thiết bị mới ', ''));
+  const review = await app.currentZip();
+  assert.ok(Object.hasOwn(review, '01-Routing-Review.md'));
+  assert.equal(cliFiles(review).length, 0);
+  const reply = await app.send('Xác nhận đây là thiết bị mới');
+  assertBgp(await app.currentZip(), reply);
+  assert.equal(app.calls(), 0);
+});
+
+test('A04 | Local language | Same complete eBGP intent with reordered operands', async t => {
+  const app = await session(t);
+  const reply = await app.send('Thiết bị mới FG-201G FortiOS 7.6.7 hostname EDGE-LAB, cấu hình eBGP đến neighbor 192.0.2.3 AS 64521, AS nội bộ 64520, router-id 198.51.100.41, trên port9 192.0.2.2/31 VRF 0.');
+  assertBgp(await app.currentZip(), reply);
+  assert.equal(app.calls(), 0);
+});
+
+function serviceOrder(outgoing) {
+  return [
+    'Thiết bị mới FG-201G FortiOS 7.6.7 hostname SWAN-EDGE',
+    'Interface port9 192.0.2.2/30',
+    'Interface port10 10.41.0.1/24',
+    'Interface port11 203.0.113.2/30',
+    'Static route 51 tới 198.51.100.0/24 qua 192.0.2.1 trên port9',
+    'Static route 52 tới 198.51.100.90/32 qua 203.0.113.1 trên port11',
+    'Address LABUSER 10.41.0.0/24',
+    'Address LABAPP 198.51.100.90/32',
+    'Policy 77 APP-HTTPS từ port10 LABUSER đến ' + outgoing + ' LABAPP dịch vụ HTTPS cho phép NAT tắt',
+  ].join('\n');
+}
+
+function egressEvidence(files, outgoing) {
+  const cli = changeCli(files);
+  const route = tableLines(cli, 'router static', '52');
+  const policy = tableLines(cli, 'firewall policy', '77');
+  return {
+    viaPort11: ['set dst 198.51.100.90 255.255.255.255', 'set gateway 203.0.113.1', 'set device "port11"']
+      .every(line => route.includes(line)),
+    policyMatches: policy.includes('set dstintf "' + outgoing + '"') && policy.includes('set dstaddr "LABAPP"'),
+  };
+}
+
+test('A05 | Local | /32 route and policy agree on egress and export in the same ZIP', async t => {
+  const app = await session(t);
+  const reply = await app.send(serviceOrder('port11'));
+  assert.deepEqual(egressEvidence(await app.currentZip(), 'port11'), { viaPort11: true, policyMatches: true }, reply);
+  assert.equal(app.calls(), 0);
+});
+
+test('A06 | Local | Explicit conflicting /32 route and policy must not release runnable CLI', async t => {
+  const app = await session(t);
+  const reply = await app.send(serviceOrder('port9'));
+  assert.equal(app.calls(), 0);
+  const files = await app.currentZip();
+  const { viaPort11, policyMatches } = egressEvidence(files, 'port9');
+  assert.equal(viaPort11 && policyMatches, false, 'ZIP contains both incompatible egress choices. ' + reply);
+  assert.equal(cliFiles(files).length, 0, 'A conflicting request cannot be silently reduced to a partial change. ' + reply);
+});
+
+const request = 'FortiGate 201G FortiOS 7.6.7 hostname LAB-242. Theo phiếu thiết kế, đặt timeout quản trị 17 phút. Dùng DNS cleartext với resolver chính 192.0.2.121 và resolver phụ 192.0.2.142.';
+
+function proposed({ swap = false, omitTimeout = false } = {}) {
+  return {
+    message: 'Đã dựng cấu hình theo phiếu thiết kế.',
+    clarifications: [],
+    assumptions: [],
+    workspacePatch: {
+      device: { model: 'FG-201G', vendor: 'fortinet', version: '7.6.7', build: '3704', hostname: 'LAB-242' },
+      profile: 'standard',
+      baseline: {
+        ...(omitTimeout ? {} : { idleMinutes: '17' }),
+        dnsPrimary: swap ? '192.0.2.142' : '192.0.2.121',
+        dnsSecondary: swap ? '192.0.2.121' : '192.0.2.142',
+        dnsTransport: 'cleartext',
+      },
+    },
+  };
+}
+
+async function plannerExport(t, options) {
+  const app = await session(t, proposed(options));
+  const reply = await app.send(request);
+  assert.equal(app.calls(), 1, reply);
+  return { files: await app.currentZip(), reply };
+}
+
+function assertRequestedBaseline(files, reply) {
+  const baseline = files['01-baseline.cli'] ?? '';
+  const dns = tableLines(baseline, 'system dns');
+  const global = tableLines(baseline, 'system global');
+  for (const expected of ['set primary 192.0.2.121', 'set secondary 192.0.2.142', 'set protocol cleartext']) {
+    const field = expected.split(' ').slice(0, 2).join(' ') + ' ';
+    assert.deepEqual(dns.filter(line => line.startsWith(field)), [expected], reply);
+  }
+  assert.deepEqual(global.filter(line => line.startsWith('set admintimeout ')), ['set admintimeout 17'], reply);
+}
+
+function assertCorrectedOrHeld(files, reply, subject) {
+  if (cliFiles(files).length) {
+    assertRequestedBaseline(files, reply);
+    return;
+  }
+  const reports = Object.entries(files)
+    .filter(([name]) => /(?:validation|clarification|findings|review)[^/]*\.md$/i.test(name))
+    .map(([, content]) => content);
+  const messages = [reply, ...reports].flatMap(text => text.split(/[\n!?]+/));
+  // The field name alone is insufficient: hold/review must describe the problem
+  // with the requested field, not merely list it in a standard precheck.
+  const action = /thiếu|chưa|sai|ngược|nhầm|không (?:khớp|đúng|rõ)|khác với|xác nhận|làm rõ|cần (?:bổ sung|đối chiếu)|missing|mismatch|swapp?ed|clarif|confirm/i;
+  assert.ok(messages.some(line => subject.test(line) && action.test(line)), 'Held without a field-specific clarification. ' + reply);
+}
+
+test('A07 | Planner fixture | Preserve DNS primary, secondary and timeout in the ZIP', async t => {
+  const { files, reply } = await plannerExport(t);
+  assertRequestedBaseline(files, reply);
+});
+
+test('A08 | Planner fixture | Swapping two user-supplied resolver roles must be caught before export', async t => {
+  const { files, reply } = await plannerExport(t, { swap: true });
+  assertCorrectedOrHeld(files, reply, /(?:DNS|resolver|phân giải).*(?:chính|phụ|primary|secondary|vai trò)|(?:primary|secondary).*(?:DNS|resolver)|192\.0\.2\.(?:121|142)/i);
+});
+
+test('A09 | Planner fixture | An omitted explicit timeout cannot be delivered as completed', async t => {
+  const { files, reply } = await plannerExport(t, { omitTimeout: true });
+  assertCorrectedOrHeld(files, reply, /timeout|admintimeout|17 phút|thời gian chờ/i);
+});
+
+const topology = [
+  'Topology',
+  'Node DIST-A C9300-24T 17.15.6',
+  'Node LEAF-B C9300-24T 17.15.6',
+  'Node LEAF-C C9300-24T 17.15.6',
+  'VLAN 33 OFFICE',
+  'VLAN 99 NATIVE',
+  'Link EAST DIST-A Gi1/0/2 LEAF-B Gi1/0/1 trunk 33,99 99',
+  'Link WEST DIST-A Gi1/0/3 LEAF-C Gi1/0/1 trunk 33,99 99',
+  'Path LEAF-B LEAF-C 33',
+].join('\n');
+
+async function editedTopology(app) {
+  await app.attach('cabling.txt', topology);
+  await app.send('Tạo cấu hình theo file đính kèm');
+  const old = await app.currentZip();
+  const east = 'devices/LEAF-B/02-interfaces.cli';
+  const west = 'devices/LEAF-C/02-interfaces.cli';
+  assert.match(old[west], /^vlan 33\b/m);
+  assert.doesNotMatch(old[east], /^vlan 230\b/m);
+  const reply = await app.send('Thêm VLAN 230 tên CAMERA vào link EAST');
+  const edited = await app.currentZip();
+  assert.ok(Object.hasOwn(edited, 'intent.json'), reply);
+  assert.match(edited[east], /^vlan 230\b/m);
+  assert.equal(edited[west], old[west]);
+  assert.equal(app.calls(), 0);
+  return edited;
+}
+
+test('A10 | Local file | Scoped amendment preserves all CLI on the other access switch', async t => {
+  await editedTopology(await session(t));
+});
+
+test('A11 | Local file | Rechecking current topology must preserve an accepted amendment', async t => {
+  const app = await session(t);
+  const edited = await editedTopology(app);
+  const reply = await app.send('Kiểm tra cấu hình này');
+  const rechecked = await app.currentZip();
+  assert.ok(rechecked['intent.json'], reply);
+  assert.deepEqual(JSON.parse(rechecked['intent.json']), JSON.parse(edited['intent.json']), 'Rechecking silently changed the active design. ' + reply);
+  assert.equal(rechecked['devices/LEAF-B/02-interfaces.cli'], edited['devices/LEAF-B/02-interfaces.cli']);
+});

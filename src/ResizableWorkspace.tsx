@@ -1,6 +1,6 @@
 import { useRef, useState, type CSSProperties, type ReactNode } from 'react';
 
-const defaultShare = 61.5;
+const defaultShare = 71.4;
 const minShare = 20;
 const maxShare = 80;
 

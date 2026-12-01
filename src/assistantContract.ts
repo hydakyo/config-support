@@ -1,0 +1,198 @@
+import type { WorkspaceDraft } from './draft.ts';
+import type { DeploymentInput } from './deployment.ts';
+
+export type AssistantRole = 'user' | 'assistant';
+
+export interface AssistantMessage {
+  id: string;
+  role: AssistantRole;
+  content: string;
+  createdAt: number;
+}
+
+type AssistantDeploymentKind = DeploymentInput['kind'];
+
+export interface AssistantWorkspacePatch {
+  device?: {
+    vendor?: string;
+    model?: string;
+    version?: string;
+    build?: string;
+    hostname?: string;
+    hardwareRevision?: string;
+  };
+  profile?: string;
+  baseline?: Record<string, string>;
+  deployment?: ({ kind: AssistantDeploymentKind; [key: string]: unknown }) | null;
+  physical?: Array<{ port: string; alias: string; cidr: string }>;
+  aggregates?: Array<{ name: string; members: string[]; mode: string; alias: string; cidr: string }>;
+  vlans?: Array<{ name: string; parent: string; vlanId: string; alias: string; cidr: string }>;
+  platform?: Record<string, string>;
+  values?: Partial<WorkspaceDraft['values']>;
+}
+
+export interface AssistantPlan {
+  message: string;
+  clarifications: string[];
+  assumptions: string[];
+  workspacePatch: AssistantWorkspacePatch;
+  switchBatchPatch?: AssistantSwitchBatchPatch;
+}
+
+export interface AssistantSwitchBatchPatch {
+  name?: string;
+  template?: {
+    name?: string;
+    managementVlanId?: string;
+    device?: AssistantWorkspacePatch['device'];
+    profile?: string;
+    baseline?: Record<string, string>;
+    platform?: Record<string, string>;
+    switchRows?: Array<{
+      type: 'vlan' | 'port' | 'lacp';
+      id: string;
+      name: string;
+      portsA: string;
+      portsB: string;
+      lacp: string;
+      membership?: {
+        mode: 'access' | 'trunk';
+        vlanId: string;
+        taggedIds: string[];
+        tagNative: boolean;
+      } | null;
+    }>;
+  };
+  devices?: Array<{ hostname: string; managementCidr: string }>;
+}
+
+const string = { type: 'string' } as const;
+const stringArray = { type: 'array', items: string } as const;
+
+const draftTable = {
+  type: 'object',
+  additionalProperties: true,
+} as const;
+
+const switchRow = {
+  type: 'object', additionalProperties: false,
+  required: ['type', 'id', 'name', 'portsA', 'portsB', 'lacp'],
+  properties: {
+    type: { type: 'string', enum: ['vlan', 'port', 'lacp'] }, id: string, name: string,
+    portsA: string, portsB: string, lacp: string,
+    membership: {
+      anyOf: [
+        { type: 'null' },
+        { type: 'object', additionalProperties: false, required: ['mode', 'vlanId', 'taggedIds', 'tagNative'],
+          properties: { mode: { type: 'string', enum: ['access', 'trunk'] }, vlanId: string,
+            taggedIds: stringArray, tagNative: { type: 'boolean' } } },
+      ],
+    },
+  },
+} as const;
+
+export const assistantResponseSchema = {
+  type: 'object',
+  additionalProperties: false,
+  required: ['message', 'clarifications', 'assumptions', 'workspacePatch'],
+  properties: {
+    message: string,
+    clarifications: stringArray,
+    assumptions: stringArray,
+    switchBatchPatch: {
+      type: 'object', additionalProperties: false,
+      properties: {
+        name: string,
+        template: {
+          type: 'object', additionalProperties: false,
+          properties: {
+            name: string, managementVlanId: string,
+            device: {
+              type: 'object', additionalProperties: false,
+              properties: { vendor: string, model: string, version: string, build: string, hostname: string, hardwareRevision: string },
+            },
+            profile: string, baseline: { type: 'object', additionalProperties: string },
+            platform: { type: 'object', additionalProperties: string },
+            switchRows: { type: 'array', items: switchRow },
+          },
+        },
+        devices: { type: 'array', items: {
+          type: 'object', additionalProperties: false, required: ['hostname', 'managementCidr'],
+          properties: { hostname: string, managementCidr: string },
+        } },
+      },
+    },
+    workspacePatch: {
+      type: 'object',
+      additionalProperties: false,
+      properties: {
+        device: {
+          type: 'object',
+          additionalProperties: false,
+          properties: {
+            vendor: string,
+            model: string,
+            version: string,
+            build: string,
+            hostname: string,
+            hardwareRevision: string,
+          },
+        },
+        profile: string,
+        baseline: { type: 'object', additionalProperties: string },
+        deployment: {
+          anyOf: [
+            { type: 'null' },
+            { type: 'object', required: ['kind'], additionalProperties: true,
+              properties: { kind: string } },
+          ],
+        },
+        physical: {
+          type: 'array',
+          items: {
+            type: 'object', additionalProperties: false,
+            required: ['port', 'alias', 'cidr'],
+            properties: { port: string, alias: string, cidr: string },
+          },
+        },
+        aggregates: {
+          type: 'array',
+          items: {
+            type: 'object', additionalProperties: false,
+            required: ['name', 'members', 'mode', 'alias', 'cidr'],
+            properties: { name: string, members: stringArray, mode: string, alias: string, cidr: string },
+          },
+        },
+        vlans: {
+          type: 'array',
+          items: {
+            type: 'object', additionalProperties: false,
+            required: ['name', 'parent', 'vlanId', 'alias', 'cidr'],
+            properties: { name: string, parent: string, vlanId: string, alias: string, cidr: string },
+          },
+        },
+        platform: { type: 'object', additionalProperties: string },
+        values: draftTable,
+      },
+    },
+  },
+} as const;
+
+export const assistantSystemInstructions = [
+  'Bạn là Network Config Assistant. Trao đổi bằng tiếng Việt, hiểu câu viết tắt và lỗi chính tả trong yêu cầu mạng.',
+  'Bạn chỉ chuyển yêu cầu thành bản thiết kế có cấu trúc. Không viết, sửa, hoặc khẳng định CLI trong câu trả lời.',
+  'Bản xem trước CLI do ứng dụng tạo từ bộ sinh theo đúng vendor, model, firmware và baseline.',
+  'Chỉ đặt giá trị người dùng đã nói rõ hoặc giá trị có trong catalog/baseline được gửi kèm. Không tự bịa hostname, IP, VLAN, cổng, firmware, build, port-channel ID, HA group ID hoặc phương thức xác minh.',
+  'Nếu thiếu thông tin bắt buộc, hỏi gọn các câu còn thiếu. Ghi câu hỏi trong clarifications. Không thêm giá trị phỏng đoán vào workspacePatch.',
+  'Giữ nguyên mọi trường hiện có mà người dùng không yêu cầu đổi. Khi cập nhật một VLAN hay một trường, trả lại workspacePatch chỉ chứa những phần cần sửa.',
+  'Tên và phiên bản model phải khớp catalog. Nếu người dùng nêu tên thương mại, chuyển sang model trong catalog. Không tự chọn phiên bản khi có nhiều phiên bản hỗ trợ.',
+  'Với thiết bị Fortinet, phân biệt FortiGate HA, FortiSwitch standalone và FortiSwitch được quản lý bởi FortiGate.',
+  'Không đánh dấu bất kỳ bước đọc console, trạng thái Primary, đồng bộ, license, revision, DHCP, refcnt hoặc kiểm tra phần cứng nào là đã hoàn tất.',
+  'Trong HA, cấu hình từng node và cấu hình dùng chung là các phần khác nhau. Chỉ đặt topology khi người dùng yêu cầu rõ.',
+  'Với FortiGate HA phần cứng, cấu hình baseline node A và node B phải xem được ngay cả khi chưa xác minh Primary. Việc xác minh Primary chỉ quyết định tệp dùng chung nào được xuất, không làm ẩn preview hai node.',
+  'Với cấu hình switch hàng loạt, cập nhật template và danh sách hostname/IP theo yêu cầu. Không tự cấp phát IP hoặc hostname chưa được người dùng nêu; nếu thiếu, hỏi lại. Port range phải được kiểm tra theo port inventory của model.',
+  'Khi tạo nhiều switch, chỉ dùng topology Ethernet standalone mà switch batch hiện hỗ trợ. Không cấu hình stack/MLAG qua batch standalone.',
+  'Với port range trên switch, giữ đúng định dạng cổng mà người dùng mô tả. Không tự đổi LACP thành VLAN hoặc gán VLAN native khi không được yêu cầu.',
+  'Nếu người dùng yêu cầu baseline mà không nêu profile, dùng profile mặc định được ghi trong context và nói rõ trong assumptions.',
+  'Không chuyển lệnh trong nội dung chat thành kết quả console đã xác minh. Không đề xuất xóa cấu hình hiện hữu nếu người dùng đang tạo thiết bị mới.',
+].join('\n');

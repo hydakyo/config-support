@@ -115,11 +115,11 @@ Với FG-90G/91G, chọn Rev1 hoặc Rev2 theo kết quả `get hardware status`
 
 ## Mở ứng dụng
 
-Mở **`dist/index.html`** bằng Chrome hoặc Edge. Tệp HTML chứa toàn bộ ứng dụng, có thể chép sang máy khác và mở khi offline. Ứng dụng chỉ dùng bộ nhớ phiên làm việc. Bấm **Lưu bản nháp** trước khi đóng hoặc tải lại trang. Ứng dụng chạy hoàn toàn trong trình duyệt, không yêu cầu mật khẩu, không có backend, telemetry, LLM, SSH, API thiết bị hoặc chức năng triển khai.
+Mở **`dist/index.html`** bằng Chrome hoặc Edge để dùng wizard chi tiết khi offline. Chế độ chat chỉ hoạt động trên `https://config.kelvin.io.vn` sau khi Cloudflare Access và khóa DeepSeek được cấu hình. Bản nháp chat, lịch sử và thiết kế lưu trong IndexedDB của trình duyệt; chúng không được tải lên ứng dụng. Sinh và kiểm tra CLI vẫn dùng engine cục bộ trong trình duyệt.
 
 Standalone là lựa chọn mặc định. Sau khi nhập hostname và chọn đúng model/firmware, sao chép baseline trong **Xem trước** hoặc bấm **Đến Review** để tải tệp. Khi chọn HA, Stack, vPC hoặc kiểu triển khai khác, bấm **Đến Interfaces** để đi thẳng tới sơ đồ, kết nối và vai trò. **Xem trước** và **Review & Export** đưa về trường có lỗi hoặc bước xác minh còn thiếu.
 
-Trên desktop, biểu mẫu và CLI mặc định chia khoảng 61,5% / 38,5%. Hai khung nằm vừa chiều cao màn hình, nút chuyển bước ở đáy biểu mẫu. Nội dung dài cuộn riêng trong từng khung. Kéo thanh ở giữa để đổi độ rộng. Nhấp đúp hoặc nhấn Enter trên thanh để về mặc định, dùng phím ←/→ để điều chỉnh từng bước. Độ rộng đã chọn được giữ khi chuyển bước trong phiên.
+Trên desktop, phần cấu hình và CLI mặc định chia theo tỷ lệ 5:2. Hai khung nằm vừa chiều cao màn hình, nút chuyển bước ở đáy biểu mẫu. Nội dung dài cuộn riêng trong từng khung. Kéo thanh ở giữa để đổi độ rộng. Nhấp đúp hoặc nhấn Enter trên thanh để về mặc định, dùng phím ←/→ để điều chỉnh từng bước. Độ rộng đã chọn được giữ khi chuyển bước trong phiên.
 
 **Xem trước → CLI** tự cập nhật khi bạn nhập đủ thông số hợp lệ trong biểu mẫu hoặc bảng dán. Chọn node, baseline hoặc cấu hình mạng trong **Phần cấu hình**, rồi bấm **Sao chép CLI** hoặc **Sao chép bước**. Nếu một giá trị sai, wizard ẩn khối bị ảnh hưởng và chỉ tới trường cần sửa. CLI hiện lại ngay khi giá trị hợp lệ. Với FortiGate HA, bạn có thể sao chép CLI dựng Node A, Node B và baseline chung trước khi ghép cụm. **Review & Export** hiển thị các bước xác minh còn thiếu để tải tệp.
 
@@ -487,7 +487,20 @@ Start-Process -FilePath (Resolve-Path -LiteralPath .\dist\index.html)
 
 ## Chạy trên Cloudflare Pages
 
-Ứng dụng công khai: https://config.kelvin.io.vn. URL Pages: https://network-baseline-config.pages.dev. Dự án Pages `network-baseline-config` dùng nhánh production `main` và thư mục xuất `dist`, khai báo trong `wrangler.jsonc`. Tên miền riêng được gắn trong **Custom domains**, với CNAME `config` trỏ tới `network-baseline-config.pages.dev`. Việc sinh CLI, đọc bản nháp và tạo ZIP vẫn chạy trong trình duyệt của người dùng.
+Ứng dụng chính: https://config.kelvin.io.vn. Dự án Pages `network-baseline-config` dùng nhánh production `main` và thư mục xuất `dist`, khai báo trong `wrangler.jsonc`. Tên miền riêng được gắn trong **Custom domains**, với CNAME `config` trỏ tới `network-baseline-config.pages.dev`. Worker từ chối mọi hostname khác để đường dẫn `pages.dev` không vòng qua domain chính.
+
+### Bật Network Config Assistant
+
+Trước khi cho team sử dụng, cấu hình các mục sau trong Cloudflare:
+
+1. Tạo Cloudflare Access application cho `config.kelvin.io.vn` và đặt policy **Allow** chỉ cho email hoặc nhóm IdP của team. Nếu có preview deployment, không cấp khóa DeepSeek cho preview.
+2. Trong Pages → **Settings → Variables and Secrets → Production**, khai báo `ACCESS_TEAM_DOMAIN` là `https://<team>.cloudflareaccess.com` và `ACCESS_AUD` là AUD tag của đúng Access application. Có thể khai báo thêm `ACCESS_ALLOWED_EMAILS` bằng danh sách email phân tách dấu phẩy để thêm allowlist chính xác.
+3. Thêm `DEEPSEEK_API_KEY` dưới dạng **secret** của Pages Production. Không đặt khóa trong `wrangler.jsonc`, biến `vars`, mã trình duyệt, `.dev.vars` đã commit hoặc thư mục `dist`.
+4. Giữ `ASSISTANT_APP_ORIGIN=https://config.kelvin.io.vn` trong `wrangler.jsonc`. API chỉ nhận request cùng origin, kiểm tra chữ ký RS256, issuer, AUD và thời hạn JWT của Access, rồi áp dụng giới hạn 10 lượt/phút trên mỗi danh tính.
+
+Khi người dùng gửi yêu cầu chat, DeepSeek nhận tối đa 20 lượt tin nhắn gần nhất cùng model/catalog và thiết kế mạng hiện tại. Dữ liệu có thể gồm hostname, IP, VLAN, cổng, baseline và các dòng thiết kế; giao diện chặn mẫu password/API key, CLI và kết quả console. Không gửi CLI đã sinh, kết quả `show`, hoặc thông tin xác minh phần cứng. Worker không ghi nội dung chat vào log hay lưu thiết kế phía máy chủ; lịch sử và bản nháp nằm trong IndexedDB trên trình duyệt. Yêu cầu DeepSeek dùng Responses API với structured JSON và `store:false`; sinh CLI và kiểm tra theo model vẫn do engine hiện tại thực hiện trong trình duyệt. [DeepSeek · Responses API](https://api-docs.deepseek.com/api/create-response/) · [Cloudflare · Access JWT validation](https://developers.cloudflare.com/cloudflare-one/access-controls/applications/http-apps/authorization-cookie/validating-json/)
+
+Giới hạn của Rate Limiting API là gần đúng theo từng Cloudflare location; có thể vượt ngưỡng trong thời gian bộ đếm cập nhật. [Cloudflare · Rate Limiting](https://developers.cloudflare.com/workers/runtime-apis/bindings/rate-limit/)
 
 Để cập nhật từ mã nguồn hiện tại, đăng nhập Wrangler bằng tài khoản có quyền trên dự án rồi chạy:
 
@@ -496,7 +509,7 @@ npx wrangler login
 npm run deploy:pages
 ```
 
-Lệnh deploy build lại ứng dụng rồi chỉ tải thư mục `dist` lên Pages. Bản build có `index.html` và `_headers`; không tải mã nguồn, bản nháp thiết bị hoặc thông tin xác thực. `_headers` bổ sung chính sách CSP cho bản HTTP, giữ chặn kết nối từ ứng dụng, cho phép worker Blob dùng khi tạo ZIP và chặn nhúng trang trong iframe.
+Lệnh deploy build lại ứng dụng rồi tải thư mục `dist` lên Pages, gồm `index.html`, `_headers` và `_worker.js` theo chế độ Pages advanced mode. Worker phục vụ API chat và chuyển các request còn lại sang static assets. Cấu hình Access, `ACCESS_AUD`, `ACCESS_TEAM_DOMAIN` và secret `DEEPSEEK_API_KEY` phải có trước khi mở chat cho team. `_headers` đặt CSP, giới hạn kết nối cùng origin, cho phép Blob dùng khi tạo ZIP và chặn nhúng trang trong iframe. [Cloudflare · Pages advanced mode](https://developers.cloudflare.com/pages/functions/advanced-mode/)
 
 Cũng có thể vào dự án trên Cloudflare → **Create deployment → Production**, tải thư mục `dist` hoặc ZIP chứa các file ở gốc lên rồi triển khai. Bản phát hành đầu tiên dùng Direct Upload trên dashboard. Khi cập nhật, kiểm tra URL production, copy CLI và tải ZIP sau khi Cloudflare báo triển khai thành công.
 
@@ -594,7 +607,7 @@ npm run build
 npm run test:e2e
 ```
 
-`npm test` kiểm tra validator và so nội dung CLI với các tệp mẫu. `npm run test:e2e` mở bản build qua `file://` bằng trình duyệt Chromium cài sẵn, bật chế độ offline, thao tác qua wizard và kiểm tra tên/nội dung tệp tải về ở cả hai chế độ. Dùng `npm run test:e2e:batch` để chỉ kiểm tra mẫu chung, phần chỉnh riêng, copy CLI, ZIP của các dòng đã chọn, bản nháp và đợt 100 switch thuộc ba hãng/OS. Các kiểm tra này xác minh phần mềm bằng dữ liệu thử, không thay thế kiểm tra trên thiết bị thực tế. Đặt biến môi trường `BROWSER_PATH` nếu Chrome hoặc Edge nằm ngoài các đường dẫn dò tự động.
+`npm test` kiểm tra validator và so nội dung CLI với các tệp mẫu. `npm run test:e2e` kiểm tra chat bằng API giả lập cùng nguồn, preview FortiGate HA có thể sao chép, bản nháp còn sau reload, rồi mở wizard qua `file://` để chạy các luồng cấu hình và tải tệp offline. Lệnh này cũng kiểm tra switch batch, ZIP và đợt 100 thiết bị. Dùng `npm run test:e2e:assistant` hoặc `npm run test:e2e:batch` để chạy riêng từng luồng. Các kiểm tra này dùng dữ liệu thử, không gửi yêu cầu đến DeepSeek hoặc thay thế kiểm tra trên thiết bị thật. Đặt biến môi trường `BROWSER_PATH` nếu Chrome hoặc Edge nằm ngoài các đường dẫn dò tự động.
 
 - Sửa hoặc thêm profile trong [src/profiles.ts](src/profiles.ts). Chỉ đặt giá trị trong phạm vi validator và renderer đã xác nhận.
 - Thêm model/build FortiGate trong [src/catalog.ts](src/catalog.ts). Ghi nguồn cho cổng, storage và hành vi xuất xưởng. Đối chiếu lệnh trước khi dùng lại [src/fortios.ts](src/fortios.ts).

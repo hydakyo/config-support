@@ -1,6 +1,8 @@
 import { mkdir, writeFile } from "node:fs/promises";
 import { build } from "esbuild";
 
+await mkdir("dist", { recursive: true });
+
 const result = await build({
   entryPoints: ["src/main.tsx"],
   outfile: "dist/app.js",
@@ -13,9 +15,21 @@ const result = await build({
   define: { "process.env.NODE_ENV": '"production"' },
 });
 
+await build({
+  entryPoints: ["src/assistantWorker.ts"],
+  outfile: "dist/_worker.js",
+  bundle: true,
+  format: "esm",
+  platform: "browser",
+  target: "es2022",
+  minify: true,
+  legalComments: "inline",
+  define: { "process.env.NODE_ENV": '"production"' },
+});
+
 const js = result.outputFiles.find(({ path }) => path.endsWith(".js")).text;
 const css = result.outputFiles.find(({ path }) => path.endsWith(".css")).text;
-const csp = "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; worker-src blob:; connect-src 'none'; base-uri 'none'; form-action 'none'";
+const csp = "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; worker-src blob:; connect-src 'self'; base-uri 'none'; form-action 'none'";
 const html = `<!doctype html>
 <html lang="vi">
 <head>
@@ -33,7 +47,6 @@ const html = `<!doctype html>
 </html>
 `;
 
-await mkdir("dist", { recursive: true });
 await writeFile("dist/index.html", html, "utf8");
 await writeFile("dist/_headers", [
   '/*',
@@ -43,4 +56,4 @@ await writeFile("dist/_headers", [
   '  X-Frame-Options: DENY',
   '',
 ].join('\n'), "utf8");
-console.log("Offline bundle: dist/index.html");
+console.log("Assistant bundle: dist/index.html + dist/_worker.js");

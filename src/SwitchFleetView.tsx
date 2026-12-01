@@ -153,8 +153,9 @@ function BatchWorkspaceEditor({ batch, setBatch, editing, result, close, save, f
   </WorkspaceOverridesContext.Provider>;
 }
 
-export default function SwitchFleet({ batch, setBatch, source, close }: {
+export default function SwitchFleet({ batch, setBatch, source, close, onOpenAssistant }: {
   batch: SwitchBatchWorkspace; setBatch: BatchSetter; source: WorkspaceDraft; close: () => void;
+  onOpenAssistant?: () => void;
 }) {
   const [tab, setTab] = useState<'devices' | 'templates'>('devices');
   const [activeId, setActiveId] = useState(batch.devices[0]?.id ?? '');
@@ -286,6 +287,7 @@ export default function SwitchFleet({ batch, setBatch, source, close }: {
   return <>
     <header className="topbar"><div className="topbar-inner"><span className="app-mark" aria-hidden="true"><i /><i /></span>
       <span className="app-name">Network Baseline</span><span className="app-section">Cấu hình hàng loạt</span>
+      {onOpenAssistant && <button className="mode-switch" onClick={onOpenAssistant}>Network Assistant</button>}
       <button className="mode-switch" onClick={close}>Một thiết bị</button><span className="offline"><span aria-hidden="true" /> Offline</span>
     </div></header>
     <main className="workspace batch-workspace">

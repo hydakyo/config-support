@@ -5839,11 +5839,12 @@ export interface AppProps {
   workspace?: WorkspaceDraft;
   onWorkspaceChange?: Dispatch<SetStateAction<WorkspaceDraft>>;
   onOpenBatch?: () => void;
+  onOpenAssistant?: () => void;
   editor?: WorkspaceEditorOptions;
   headerTools?: ReactNode;
 }
 
-export default function App({ workspace: suppliedWorkspace, onWorkspaceChange, onOpenBatch, editor, headerTools }: AppProps = {}) {
+export default function App({ workspace: suppliedWorkspace, onWorkspaceChange, onOpenBatch, onOpenAssistant, editor, headerTools }: AppProps = {}) {
   const [localWorkspace, setLocalWorkspace] = useState<WorkspaceDraft>(() => ({ project: initialProject, values: {} }));
   const workspace = suppliedWorkspace ?? localWorkspace;
   const setWorkspace = onWorkspaceChange ?? setLocalWorkspace;
@@ -6291,6 +6292,7 @@ export default function App({ workspace: suppliedWorkspace, onWorkspaceChange, o
           <span className="app-mark" aria-hidden="true"><i /><i /></span>
           <span className="app-name">Network Baseline</span>
           <span className="app-section">Trình soạn cấu hình</span>
+          {onOpenAssistant && <button type="button" className="mode-switch" onClick={onOpenAssistant}>Network Assistant</button>}
           {onOpenBatch && <button type="button" className="mode-switch" onClick={onOpenBatch}>Hàng loạt</button>}
           {editor && <button type="button" className="mode-switch" onClick={editor.onBack}>← Bảng thiết bị</button>}
           <span className="offline"><span aria-hidden="true" /> Offline</span>

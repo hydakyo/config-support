@@ -4,7 +4,7 @@ import type { PreviewBlock } from './model';
 
 export type CliPreviewFile = PreviewBlock & { exportable: boolean };
 
-function CliCommands({ cli, name, step }: { cli: string; name: string; step?: number }) {
+function CliCommands({ cli, name, step, copyDisabled }: { cli: string; name: string; step?: number; copyDisabled?: boolean }) {
   const content = useRef<HTMLPreElement>(null);
   const display = useMemo(() => {
     if (cli.length > 64_000) return cli;
@@ -28,18 +28,19 @@ function CliCommands({ cli, name, step }: { cli: string; name: string; step?: nu
   return <div className="cli-commands">
     <div className="cli-copy-bar">
       <code className="cli-filename">{name}</code>
-      <CopyText text={cli} label={step ? `Sao chép bước ${step}` : 'Sao chép CLI'} content={content} />
+      <CopyText text={cli} label={step ? `Sao chép bước ${step}` : 'Sao chép CLI'} content={content} disabled={copyDisabled} />
     </div>
     <pre ref={content} tabIndex={0} aria-label={`CLI ${name}${step ? ` · Bước ${step}` : ''}`}
       onKeyDown={selectCodeWithShortcut} onCopy={copyFullSelection}><code>{display}</code></pre>
   </div>;
 }
 
-export default function CliPreview({ configs, file, showExportStatus, selectFile }: {
+export default function CliPreview({ configs, file, showExportStatus, selectFile, copyDisabled = false }: {
   configs: CliPreviewFile[];
   file: string;
   showExportStatus: boolean;
   selectFile: (file: string) => void;
+  copyDisabled?: boolean;
 }) {
   const visible = file ? configs.filter((config) => config.file === file) : configs;
   const unavailable = Boolean(file && !visible.length);
@@ -61,12 +62,12 @@ export default function CliPreview({ configs, file, showExportStatus, selectFile
         </div>
         {detail && <p className="cli-preview-detail">{detail}</p>}
         {steps?.length ? <ol className="cli-steps">
-          {steps.map((chunk, index) => <li key={chunk.title} data-cli-step={index + 1}>
+            {steps.map((chunk, index) => <li key={chunk.title} data-cli-step={index + 1}>
             <h4>Bước {index + 1} · {chunk.title}</h4>
             {chunk.detail && <p className="cli-preview-detail">{chunk.detail}</p>}
-            <CliCommands cli={chunk.cli} name={name} step={index + 1} />
+            <CliCommands cli={chunk.cli} name={name} step={index + 1} copyDisabled={copyDisabled} />
           </li>)}
-        </ol> : <CliCommands cli={cli} name={name} />}
+        </ol> : <CliCommands cli={cli} name={name} copyDisabled={copyDisabled} />}
       </section>
     ))}
   </>;

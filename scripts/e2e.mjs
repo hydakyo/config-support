@@ -43,7 +43,12 @@ try {
     if (/^https?:/.test(request.url())) requests.push(request.url());
   });
   page.on("pageerror", (error) => errors.push(error.message));
+  const openDetailedWizard = async (targetPage = page) => {
+    await targetPage.getByRole("button", { name: "Trình soạn chi tiết", exact: true }).click();
+    await targetPage.getByRole("navigation").waitFor();
+  };
   await page.goto(pathToFileURL(appPath).href);
+  await openDetailedWizard();
   const step = async (name) => {
     await page.getByRole("navigation").getByRole("button", { name }).click();
     await page.waitForFunction(() => document.activeElement === document.querySelector(".step-content > h2"));
@@ -52,18 +57,21 @@ try {
     const closedEditor = targetPage.locator(".forti-single-editor:not([open]) > summary");
     if (await closedEditor.isVisible()) await closedEditor.click();
   }
+  async function acceptDeviceChange(targetPage = page) {
+    const deviceChangeDialog = targetPage.getByRole("dialog", { name: "Đổi thiết bị", exact: true });
+    if (await deviceChangeDialog.isVisible()) {
+      await deviceChangeDialog.getByRole("button", { name: "Chuyển thiết bị", exact: true }).click();
+    }
+  }
   const deviceChangeDialog = page.getByRole("dialog", { name: "Đổi thiết bị", exact: true });
   const confirmDeviceChange = deviceChangeDialog.getByRole("button", { name: "Chuyển thiết bị", exact: true });
-  async function acceptDeviceChange() {
-    if (await deviceChangeDialog.isVisible()) await confirmDeviceChange.click();
-  }
   async function selectDevice(locator, value) {
     if (!(await locator.isVisible())) {
       const browse = locator.locator('xpath=ancestor::details[contains(@class, "device-catalog-browse")]');
       if (await browse.count()) await browse.locator("summary").click();
     }
     await locator.selectOption(value);
-    await acceptDeviceChange();
+    await acceptDeviceChange(locator.page());
   }
   const reviewChecks = page.locator(".review-checks");
   const reviewIssue = (name) => reviewChecks.getByRole("button", { name });
@@ -198,7 +206,7 @@ try {
   for (const width of [1920, 1320, 1024]) {
     await page.setViewportSize({ width, height: 900 });
     const [form, cli] = await Promise.all([page.locator(".step-panel").boundingBox(), page.locator(".preview").boundingBox()]);
-    assert.ok(Math.abs(form.width / cli.width - 61.5 / 38.5) < 0.01 && form.y === cli.y);
+    assert.ok(Math.abs(form.width / cli.width - 5 / 2) < 0.02 && form.y === cli.y);
     assert.ok(form.width + cli.width > width * 0.91);
     assert.ok(form.y + form.height <= 900 && cli.y + cli.height <= 900);
     assert.equal(await page.evaluate(() => document.documentElement.scrollHeight > innerHeight), false);
@@ -206,7 +214,7 @@ try {
   await page.setViewportSize({ width: 1320, height: 900 });
   const workspaceDivider = page.getByRole("separator", { name: "Độ rộng phần cấu hình", exact: true });
   await workspaceDivider.press("ArrowLeft");
-  assert.equal(await workspaceDivider.getAttribute("aria-valuenow"), "60");
+  assert.equal(await workspaceDivider.getAttribute("aria-valuenow"), "69");
   await workspaceDivider.press("Home");
   assert.equal(await workspaceDivider.getAttribute("aria-valuenow"), "20");
   await workspaceDivider.press("End");
@@ -222,7 +230,7 @@ try {
   await step(/Review & Export/);
   assert.equal(await workspaceDivider.getAttribute("aria-valuenow"), draggedShare);
   await workspaceDivider.dblclick();
-  assert.equal(await workspaceDivider.getAttribute("aria-valuenow"), "62");
+  assert.equal(await workspaceDivider.getAttribute("aria-valuenow"), "71");
   assert.equal(await downloadButton("01-baseline.cli").isDisabled(), true);
   await reviewIssue(/Nhập hostname/).press("Enter");
   await expectFocus("field-device.hostname");
@@ -253,6 +261,7 @@ try {
   const narrow = await context.newPage();
   await narrow.setViewportSize({ width: 390, height: 844 });
   await narrow.goto(pathToFileURL(appPath).href);
+  await openDetailedWizard(narrow);
   await captureClipboard(narrow);
   const narrowHostname = narrow.getByLabel("Hostname", { exact: true });
   await narrowHostname.fill("lab-mobile-preview");
@@ -280,6 +289,10 @@ try {
   const catalogModel = narrow.getByLabel("Model", { exact: true });
   const catalogFilter = narrow.getByLabel("Lọc theo kiểu triển khai", { exact: true });
   const selectedTopology = narrow.getByLabel("Kiểu triển khai", { exact: true });
+  const replaceCatalogDevice = narrow.getByRole("dialog", { name: "Đổi thiết bị" });
+  const acceptCatalogChange = async () => {
+    if (await replaceCatalogDevice.isVisible()) await replaceCatalogDevice.getByRole("button", { name: "Chuyển thiết bị", exact: true }).click();
+  };
   const currentBaseline = narrowPreview.getByLabel("CLI 01-baseline.cli", { exact: true });
   const originalBaseline = await currentBaseline.textContent();
   assert.equal(await catalogFilter.inputValue(), "");
@@ -294,6 +307,7 @@ try {
   await catalogFilter.selectOption("fortilink-managed");
   await catalogSearch.fill("fg60f");
   await catalogModel.selectOption("FG-60F");
+  await acceptCatalogChange();
   assert.equal(await narrow.getByLabel("Firmware", { exact: true }).inputValue(), "7.6.8");
   assert.equal(await selectedTopology.inputValue(), "standalone");
   assert.equal(await selectedTopology.locator('option[value="fortilink-managed"]').isEnabled(), true);
@@ -303,6 +317,7 @@ try {
   assert.ok(await catalogModel.locator('optgroup[label="Cisco · Catalyst C1000"] option').count() > 1);
   await catalogSearch.fill("c1000fe48p");
   await catalogSearch.press("Enter");
+  await acceptCatalogChange();
   assert.equal(await narrow.getByLabel("Vendor", { exact: true }).inputValue(), "cisco");
   assert.equal(await catalogModel.inputValue(), "C1000FE-48P-4G-L");
   assert.equal(await narrow.getByLabel("Hệ điều hành", { exact: true }).inputValue(), "IOS");
@@ -312,7 +327,6 @@ try {
   await catalogFilter.selectOption("san-dual");
   await catalogSearch.fill("brocade G720");
   await catalogModel.selectOption("brocade/G720");
-  const replaceCatalogDevice = narrow.getByRole("dialog", { name: "Đổi thiết bị" });
   await replaceCatalogDevice.getByRole("button", { name: "Hủy", exact: true }).click();
   assert.equal(await catalogModel.inputValue(), "C1000FE-48P-4G-L");
   assert.equal(await catalogFilter.inputValue(), "san-dual");
@@ -325,7 +339,9 @@ try {
   assert.equal(await selectedTopology.inputValue(), "single");
   assert.equal(await narrow.evaluate(() => document.documentElement.scrollWidth > innerWidth), false);
   await narrow.reload();
+  await openDetailedWizard(narrow);
   await catalogModel.selectOption("FG-90G");
+  await acceptCatalogChange();
   const catalogFirmware = narrow.getByLabel("Firmware", { exact: true });
   const catalogRevision = narrow.getByLabel("Revision phần cứng", { exact: true });
   await catalogFirmware.selectOption("7.6.7");
@@ -353,9 +369,11 @@ try {
   assert.equal(await selectedTopology.inputValue(), "fortigate-ha");
   assert.equal(await selectedTopology.locator('option[value="fortigate-ha"]').isEnabled(), true);
   await narrow.reload();
+  await openDetailedWizard(narrow);
   await catalogFilter.selectOption("cisco-stackwise");
   await catalogSearch.fill("C9300-24T");
   await catalogModel.selectOption("cisco/C9300-24T");
+  await acceptCatalogChange();
   await selectedTopology.selectOption("cisco-stackwise");
   await catalogFilter.selectOption("nexus-vpc");
   await catalogSearch.fill("N9K-C93180YC-EX");
@@ -374,8 +392,10 @@ try {
     });
     vrpPage.on("pageerror", (error) => errors.push(error.message));
     await vrpPage.goto(pathToFileURL(appPath).href);
+    await openDetailedWizard(vrpPage);
     await vrpPage.getByText("Duyệt theo hãng và hệ điều hành", { exact: true }).click();
     await vrpPage.getByLabel("Vendor", { exact: true }).selectOption("huawei");
+    await acceptDeviceChange(vrpPage);
     const vrpIdentity = vrpPage.locator(".device-identity");
     await vrpIdentity.getByText("Nhận diện thiết bị từ CLI", { exact: true }).click();
     await vrpIdentity.getByLabel("Kết quả lệnh nhận diện", { exact: true }).fill([
@@ -1179,6 +1199,7 @@ try {
     wholeLanPage.on("pageerror", (error) => errors.push(error.message));
     try {
       await wholeLanPage.goto(pathToFileURL(appPath).href);
+      await openDetailedWizard(wholeLanPage);
       await wholeLanPage.evaluate(() => Object.defineProperty(navigator, "clipboard", {
         configurable: true, value: { async writeText(text) { window.lastCopiedText = text; } },
       }));
@@ -1263,6 +1284,7 @@ try {
     wholeLinkPage.on("pageerror", (error) => errors.push(error.message));
     try {
       await wholeLinkPage.goto(pathToFileURL(appPath).href);
+      await openDetailedWizard(wholeLinkPage);
       await wholeLinkPage.evaluate(() => Object.defineProperty(navigator, "clipboard", {
         configurable: true, value: { async writeText(text) { window.lastCopiedText = text; } },
       }));
@@ -2747,6 +2769,7 @@ try {
   assert.equal(switchDesign.platform.factoryReviewed, undefined);
   assert.doesNotMatch(switchDraft.toString("utf8"), /configure terminal|00-preflight|restoreNeedsPortReview/);
   await page.reload();
+  await openDetailedWizard();
   await captureClipboard();
   assert.equal(await hostname.inputValue(), "");
   await hostname.fill("lab-keep-existing");

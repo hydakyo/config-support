@@ -32,10 +32,11 @@ export function selectCodeWithShortcut(event: KeyboardEvent<HTMLPreElement>) {
   }
 }
 
-export default function CopyText({ text, label, content }: {
+export default function CopyText({ text, label, content, disabled = false }: {
   text: string;
   label: string;
   content: RefObject<HTMLPreElement | null>;
+  disabled?: boolean;
 }) {
   const [feedback, setFeedback] = useState<{ text: string; message: string }>();
 
@@ -62,7 +63,9 @@ export default function CopyText({ text, label, content }: {
   }
 
   return <div className="copy-text">
-    <button type="button" className="button secondary" onClick={(event) => void copy(event.currentTarget)}>{label}</button>
+    <button type="button" className="button secondary" disabled={disabled}
+      aria-label={disabled ? `${label} · Còn lỗi kiểm tra` : label}
+      onClick={(event) => void copy(event.currentTarget)}>{label}</button>
     <span role="status">{feedback?.text === text ? feedback.message : ''}</span>
   </div>;
 }

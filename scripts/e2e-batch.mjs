@@ -44,7 +44,7 @@ try {
         previewWidth: preview.width };
     });
     assert.ok(fit.horizontal && fit.vertical && fit.footer && fit.preview, JSON.stringify(fit));
-    assert.ok(Math.abs(fit.formWidth / (fit.formWidth + fit.previewWidth) - 0.615) < .01);
+    assert.ok(Math.abs(fit.formWidth / (fit.formWidth + fit.previewWidth) - 5 / 7) < .01);
   };
   async function confirmFactory() {
     await page.getByRole('button', { name: 'Xác nhận xuất xưởng', exact: true }).click();
@@ -61,6 +61,8 @@ try {
   }
 
   await page.goto(pathToFileURL(resolve('dist/index.html')).href);
+  await page.getByRole('button', { name: 'Trình soạn chi tiết', exact: true }).click();
+  await page.getByRole('navigation').waitFor();
   await page.getByLabel('Hostname', { exact: true }).fill('solo-preserved');
   await page.getByRole('button', { name: 'Hàng loạt', exact: true }).click();
   await page.getByRole('button', { name: 'Tạo mẫu đầu tiên', exact: true }).click();
@@ -194,8 +196,9 @@ try {
   await assertViewport();
   const separator = page.getByRole('separator', { name: 'Độ rộng phần cấu hình', exact: true });
   await separator.focus(); await separator.press('ArrowLeft');
-  assert.equal(await separator.getAttribute('aria-valuenow'), '60');
+  assert.equal(await separator.getAttribute('aria-valuenow'), '69');
   await separator.press('Enter');
+  assert.equal(await separator.getAttribute('aria-valuenow'), '71');
   await page.getByLabel('Hostname switch 100', { exact: true }).focus();
   assert.match(await cli('01-baseline.cli').innerText(), /edge-100/);
   const hundred = unzipSync(await download(page.getByRole('button', { name: 'Xuất 100 switch · ZIP', exact: true })));

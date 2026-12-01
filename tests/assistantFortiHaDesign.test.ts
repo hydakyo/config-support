@@ -21,11 +21,19 @@ function run(turns: string[], offline = false, workspace = start, bound = false)
     async () => { throw Error('provider invoked'); });
 }
 
-test('compound FortiGate design keeps the six named VLANs, numbered ports and node identity across clarification', async () => {
+test('compound FortiGate design proposes safe new-draft defaults and previews the six VLANs on the first turn', async () => {
   const first = await run([request]);
-  assert.equal(first.progress.pendingFrom, 'start');
+  assert.equal(first.progress.pendingFrom, undefined, first.message);
   for (const item of ['port1', 'port2', 'port16', 'TO-CORE', 'VLAN60', '192.168.60.1/24', 'node B', 'group ID', 'LACP', 'WAN']) assert.ok(first.message.toLowerCase().includes(item.toLowerCase()), first.message);
-  assert.equal(first.workspace, start);
+  assert.equal(first.workspace.project.deployment?.kind, 'fortigate-ha');
+  if (first.workspace.project.deployment?.kind !== 'fortigate-ha') throw Error('expected HA');
+  assert.equal(first.workspace.project.deployment.peerHostname, 'FW-LAB-B');
+  assert.equal(first.workspace.project.deployment.groupName, 'FW-LAB-HA');
+  assert.equal(first.workspace.project.deployment.groupId, '20');
+  assert.equal(first.workspace.project.deployment.sessionPickup, true);
+  assert.deepEqual(first.workspace.project.physical, []);
+  assert.match(first.message, /chưa có IP\/phương thức cấp IP/);
+  assert.equal(evaluateWorkspace(first.workspace).result.previewBlocks.length, 4);
   const completed = await run([request, answer]);
   assert.equal(completed.progress.pendingFrom, undefined, completed.message);
   const project = completed.workspace.project;
@@ -94,4 +102,48 @@ test('static WAN CIDRs survive clarification; another VLAN IP cannot hide a dupl
   const duplicate = await run([request, staticAnswer + ', port1 192.0.2.6/30, VLAN 10 IP 192.168.10.1/24']);
   assert.equal(duplicate.progress.pendingFrom, 'start');
   assert.match(duplicate.message, /CIDR WAN trùng/);
+});
+
+test('natural-language punctuation and member wording compile the same six VLANs without the hosted planner', async () => {
+  const natural = request.replace('2 member port 3-4 trong', 'gồm 2 member port 3-4. Trong')
+    .replace('6 vlan 10', '6 VLAN: 10').replace('với ip range mỗi vlan ví dụ 10 là', 'IP mỗi VLAN, ví dụ VLAN 10 là')
+    .replace('/24 tương tự', '/24, tương tự');
+  const result = await run([natural], true);
+  assert.equal(result.progress.pendingFrom, undefined, result.message);
+  assert.equal(result.workspace.project.vlans.length, 6);
+  assert.equal(evaluateWorkspace(result.workspace).result.previewBlocks.length, 4);
+  assert.ok(!evaluateWorkspace(result.workspace).result.files.some(f => f.name.endsWith('.cli')));
+});
+
+test('explicit HA options take precedence over automatic proposals', async () => {
+  const result = await run([request, 'Node B FW-B, group name SITE-HA, group ID 17, LACP passive, LACP secondary enable, priority A 200, priority B 100, session pickup disable, port1 192.0.2.2/30, port2 198.51.100.2/30']);
+  assert.equal(result.progress.pendingFrom, undefined, result.message);
+  const project = result.workspace.project;
+  assert.equal(project.deployment?.kind, 'fortigate-ha');
+  if (project.deployment?.kind !== 'fortigate-ha') throw Error('expected HA');
+  assert.equal(project.deployment.peerHostname, 'FW-B');
+  assert.equal(project.deployment.groupId, '17');
+  assert.equal(project.deployment.priorityA, '200');
+  assert.equal(project.deployment.priorityB, '100');
+  assert.equal(project.deployment.sessionPickup, false);
+  assert.equal(project.deployment.lacpSecondary, 'enable');
+  assert.equal(project.aggregates[0].mode, 'passive');
+  assert.deepEqual(project.physical.map(p => p.cidr), ['192.0.2.2/30', '198.51.100.2/30']);
+});
+
+test('short HA edits preserve the accepted draft and reject invalid overrides', async () => {
+  const first = await run([request], true);
+  const updated = await run(['Đổi group ID thành 17, priority node A 200, tắt session pickup'], true, first.workspace, true);
+  assert.equal(updated.progress.pendingFrom, undefined, updated.message);
+  assert.equal(updated.workspace.project.deployment?.kind, 'fortigate-ha');
+  if (updated.workspace.project.deployment?.kind !== 'fortigate-ha') throw Error('expected HA');
+  assert.equal(updated.workspace.project.deployment.groupId, '17');
+  assert.equal(updated.workspace.project.deployment.priorityA, '200');
+  assert.equal(updated.workspace.project.deployment.sessionPickup, false);
+  assert.deepEqual(updated.workspace.project.vlans, first.workspace.project.vlans);
+  assert.deepEqual(updated.workspace.project.aggregates, first.workspace.project.aggregates);
+  assert.ok(!evaluateWorkspace(updated.workspace).result.files.some(f => f.name.endsWith('.cli')));
+  const invalid = await run(['Đổi group ID thành 1024'], true, updated.workspace, true);
+  assert.equal(invalid.progress.pendingFrom, 'start');
+  assert.deepEqual(invalid.workspace, updated.workspace);
 });

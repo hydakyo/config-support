@@ -101,12 +101,12 @@ async function session(t, planner) {
 const cliFiles = files => Object.entries(files).filter(([name]) => name.endsWith('.cli'));
 const changeCli = files => cliFiles(files).map(([, content]) => content).join('\n');
 
-test('FortiGate 201G | Chat retains a compound HA and VLAN design across a clarification', async t => {
+test('FortiGate 201G | Chat chooses proposed HA defaults and previews the design immediately', async t => {
   const app = await session(t);
-  const question = await app.send('Cấu hình FortiGate 201G, FortiOS 7.6.7, hostname FW-LAB, với cấu hình baseline, port wan là 1 và 2 port HA là HA và 16, LACP tên TO-CORE 2 member port 3-4 trong TO-CORE có 6 vlan 10 VLAN10, 20 VLAN20, 30 VLAN30, 40 VLAN40, 50 VLAN50, 60 VLAN60. với ip range mỗi vlan ví dụ 10 là 192.168.10.1/24 tương tự với các vlan 20-60');
-  assert.match(question, /node B/i);
-  assert.match(question, /192\.168\.60\.1\/24/);
-  const answer = await app.send('Node B FW-LAB-B, group name FG-LAB, group ID 17, LACP active, LACP secondary disable, giữ nguyên WAN');
+  const answer = await app.send('Cấu hình FortiGate 201G, FortiOS 7.6.7, hostname FW-LAB, với cấu hình baseline, port wan là 1 và 2 port HA là HA và 16, LACP tên TO-CORE gồm 2 member port 3-4. Trong TO-CORE có 6 VLAN: 10 VLAN10, 20 VLAN20, 30 VLAN30, 40 VLAN40, 50 VLAN50, 60 VLAN60. IP mỗi VLAN, ví dụ VLAN 10 là 192.168.10.1/24, tương tự với các VLAN 20-60.');
+  assert.match(answer, /FW-LAB-B/);
+  assert.match(answer, /192\.168\.60\.1\/24/);
+  assert.match(answer, /chưa có IP/);
   const preview = app.page.getByRole('complementary', { name: 'Xem trước CLI' });
   const interfaces = await preview.locator('[data-cli-file="02-interfaces.cli"] pre').allTextContents();
   const commands = interfaces.join('\n');

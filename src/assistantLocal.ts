@@ -1,6 +1,6 @@
 import type { AssistantPlan, AssistantWorkspacePatch } from './assistantContract.ts';
 import { foldLocalText, localClauseReader } from './assistantLocalClauses.ts';
-import { planFortiHaDesign, splitFortiHaDesign } from './assistantFortiHaDesign.ts';
+import { planFortiHaDesign, planFortiHaEdit, splitFortiHaDesign } from './assistantFortiHaDesign.ts';
 import { catalogNamePrefix } from './assistantCatalog.ts';
 import { resolveAssistantDevice } from './assistantIntent.ts';
 import type { WorkspaceDraft } from './draft.ts';
@@ -48,6 +48,10 @@ export function readLocalClauses(turns: readonly string[]) {
 }
 
 export function localFortiGatePlan(turns: readonly string[], workspace: WorkspaceDraft, bound: boolean, lastQuestion?: string): AssistantPlan | undefined {
+  if (bound) {
+    const edit = planFortiHaEdit(turns, workspace.project);
+    if (edit) return edit;
+  }
   const last = turns.at(-1) ?? '';
   const input = lastQuestion?.startsWith('Bạn muốn đặt hostname nào') && /^[a-z][a-z0-9.-]*$/i.test(last)
     ? [...turns.slice(0, -1), 'hostname ' + last] : turns;

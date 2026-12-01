@@ -1,0 +1,31 @@
+# Nghiệm thu Network Config Assistant
+
+Chạy `node scripts/benchmark-assistant.mjs` từ thư mục gốc bằng Node 24. Runner dùng dữ liệu tổng hợp, gọi cùng bộ điều phối và bộ sinh mà giao diện sử dụng. Kết quả JSON trả mã thoát 1 khi một ca hồi quy sai. Mục `roadmap` ghi riêng các yêu cầu vượt phạm vi đã nghiệm thu và giữ nguyên toàn bộ mẫu số khi sản phẩm mở rộng.
+
+## Kết quả trên bộ dữ liệu đi kèm
+
+| Phép đo | Kết quả | Điều kiện để tính đạt |
+| --- | ---: | --- |
+| Nhận diện SKU và release | 1.037/1.037 | Khớp đồng thời vendor, SKU, firmware, build và revision của từng mục catalog |
+| Tạo baseline theo từng release | 996 xuất CLI, 41 chờ xác nhận, 0 lỗi khác | CLI chứa đúng hostname hoặc đúng cổng kiểm soát của 41 FortiSwitch standalone cần đối chiếu hiện trạng |
+| Trường thiết kế của adapter xuất hiện trong ngữ cảnh planner | 6.102/6.102 | So với định nghĩa biểu mẫu từng nền tảng và release. Bao gồm 55 tên trường phân biệt |
+| Trường baseline FortiOS xuất hiện trong ngữ cảnh planner | 4.720/4.720 | So 16 tên trường mong đợi trên 295 mục FortiOS |
+| Trường wizard dành cho người vận hành được giữ ngoài ngữ cảnh chỉnh sửa | 1.354/1.354 | So 13 tên trường dựa trên danh sách kiểm soát cố định độc lập với bộ lọc trong ứng dụng |
+| Quy trình cục bộ | 20/20 | Kiểm tra đầu ra cụ thể của từng yêu cầu, gồm CLI, bản thiết kế chờ review hoặc báo cáo |
+| Tình huống cần chặn | 13/13 | Thiếu hoặc sai hiện trạng, SKU mơ hồ, yêu cầu ghép có phần chưa hỗ trợ, đường truyền sai hoặc giá trị nhạy cảm |
+| Phản hồi planner giả lập | 3/3 | Chuẩn hóa cách ghi cổng và netmask có căn cứ, chặn cổng hoặc IP do planner tự thêm |
+| Các yêu cầu mở rộng viết tự do | 0/4 | OSPF trên Catalyst và BGP trên FortiGate trả bản review khi thiếu phạm vi hoặc dữ liệu. Yêu cầu thêm một SD-WAN member bằng văn xuôi và VXLAN VNI trên Nexus chưa tạo được CLI |
+
+Trong 20 ca quy trình cục bộ, ca access/trunk và LACP đối chiếu preview, ca VPN IKEv2 đối chiếu template, ca compliance đối chiếu báo cáo và ca idempotence xác nhận bộ sinh bỏ qua thay đổi khi giá trị đã khớp. Các ca còn lại kiểm tra baseline, route/firewall policy/SNAT, OSPFv2 trên SVI và phiên eBGP kết nối trực tiếp, SD-WAN có khai báo ưu tiên đầy đủ, rollback từ As-is, baseline dự án lưu theo phiên bản, di trú timeout console có ánh xạ dòng nguồn và đích, giao việc một câu có baseline lưu sẵn và hai đầu của trunk khác hãng. Dữ liệu mẫu số nhỏ và dùng cách diễn đạt đã biết. Kết quả riêng cho bốn câu mở rộng giúp theo dõi khoảng cách với giao việc bằng tiếng Việt tự do.
+
+## Phạm vi của phép đo wizard
+
+Kiểm tra ngữ cảnh đọc trực tiếp từng `fieldsForDevice` hoặc `fields` và so với catalog candidate mà planner nhận cho đúng firmware. Số trường đo được thể hiện khả năng truyền dữ liệu thiết kế. Nghiệm thu từng chức năng wizard từ hội thoại đến CLI còn cần kịch bản riêng cho các tổ hợp trường, topology, parser console và các bước review thiết bị. Phép đo này chưa chứng minh mục tiêu 100% chức năng wizard.
+
+Các trường dành cho người vận hành gồm `auditSyslog`, `azureNicReviewed`, `defaults`, `dhcpDownloads`, `factoryReviewed`, `routingIntent`, `sanActiveA`, `sanActiveB`, `sanIsolatedA`, `sanIsolatedB`, `ssh`, `vwireConfirmed` và `ztp`. Một số trường biểu đạt ý định có tác động vận hành, ví dụ tắt ZTP. Một số trường xác nhận điều kiện tiên quyết, ví dụ fabric cô lập hoặc nội dung cần xóa. Dữ liệu trong bộ benchmark để trống các xác nhận đó.
+
+## Tái lập kết quả
+
+Tệp runner cố định danh sách kịch bản trước khi thực thi, tách tỷ lệ nhận diện catalog, tỷ lệ có file CLI, kết quả workflow, tình huống chặn và phản hồi từ planner giả lập. Khi thêm năng lực, giữ lại ca cũ và bổ sung kịch bản cho đầu ra mới. Dùng `npm test`, `npm run build` và `npm run test:e2e` để kiểm tra thêm các generator, mã biên dịch và thao tác trình duyệt.
+
+Độ ổn định của nhà cung cấp AI với câu hỏi độc lập, độ tương thích trên firmware và tác động khi nạp trên thiết bị thực cần được đo trong môi trường tương ứng. Các mục tiêu 95% yêu cầu thực tế và 100% truy vết toàn bộ CLI vẫn cần tập nghiệm thu độc lập với thiết kế của runner.

@@ -1,7 +1,11 @@
+import type { LocalWorkResult } from './assistantWorkOrder.ts';
 import type { AssistantMessage } from './assistantContract.ts';
 
 export interface AssistantProgress {
   deviceIdentified: boolean;
+  delivery?: LocalWorkResult;
+  localDesign?: boolean;
+  trace?: { requestIds:string[]; steps:string[]; sections:string[] }[];
   pendingFrom?: string;
   localBaselinePending?: boolean;
 }

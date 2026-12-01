@@ -1,4 +1,5 @@
 import type { AssistantPlan, AssistantWorkspacePatch } from './assistantContract.ts';
+import { catalogNamePrefix } from './assistantCatalog.ts';
 import { resolveAssistantDevice } from './assistantIntent.ts';
 import type { WorkspaceDraft } from './draft.ts';
 
@@ -28,6 +29,13 @@ export function readLocalClauses(turns: readonly string[]) {
       return m;
     };
     let m: RegExpExecArray | undefined;
+    if (/^(?:FG|FortiGate)[ -](?:VM|ARM)/i.test(rest)) {
+      const model = catalogNamePrefix(rest);
+      if (!model || !wordEnd.test(rest.slice(model.length))) return;
+      rest = rest.slice(model.length).replace(/^[\s,;:.]+/, '');
+      recognized = true;
+      continue;
+    }
     if (take(/^(?:(?:tao|dung|them|cap nhat|doi|dat|chinh|ap dung|cau hinh|cho|voi|va|sang|thanh|giup toi|giup minh|tren)\b)/i)) continue;
     if (take(/^baseline(?:\s+(?:khuyen nghi|mac dinh|FGT-BL-001))?\b/i)) { recognized = true; continue; }
     if (take(/^(?:FortiGate[ -]*|FG-)[0-9]+[A-Z](?:-[A-Z0-9]+)?\b/i) ||

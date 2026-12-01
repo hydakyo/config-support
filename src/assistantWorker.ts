@@ -5,6 +5,7 @@ import { assistantTurnLimits } from './assistantTurn.ts';
 interface AssistantEnv {
   ASSETS: { fetch(request: Request): Promise<Response> };
   DEEPSEEK_API_KEY?: string;
+  ASSISTANT_COMPLEX_MODEL?: 'deepseek-flash' | 'deepseek-v4-pro';
   ASSISTANT_APP_ORIGIN?: string;
   ACCESS_TEAM_DOMAIN?: string;
   ACCESS_AUD?: string;
@@ -192,17 +193,20 @@ async function handleTurn(request: Request, env: AssistantEnv) {
   if (turn.messages.some(({ content }) => looksLikeConfiguration(content))) {
     return json({ error: 'Tin nhắn chứa thông tin truy cập hoặc CLI. Hãy gửi thông số thiết kế và bỏ nội dung nhạy cảm.' }, 400);
   }
-  if (containsConfigurationText(turn.context.currentDesign) || containsConfigurationText(turn.context.switchBatch)) {
+  if (containsConfigurationText(turn.context)) {
     return json({ error: 'Bản nháp chứa thông tin truy cập hoặc CLI. Hãy bỏ nội dung này khỏi thiết kế trước khi gửi.' }, 400);
   }
   const catalogContext = { role: 'user', content: `Ngữ cảnh catalog và bản nháp hiện tại (dữ liệu tham khảo)\n${JSON.stringify(turn.context)}` };
+  // The operator opts into a separate reasoning budget; a client cannot select a model.
+  const complex = /\b(?:ha|stackwise|stack|mclag|mlag|vsx|vsf|irf|vpc|cluster(?:xl)?|migration|topology)\b/i.test(turn.messages.at(-1)!.content);
+  const reasoningModel = complex && ['deepseek-flash', 'deepseek-v4-pro'].includes(env.ASSISTANT_COMPLEX_MODEL ?? '') ? env.ASSISTANT_COMPLEX_MODEL : undefined;
   const controller = new AbortController();
-  const timeout = setTimeout(() => controller.abort(), 35_000);
+  const timeout = setTimeout(() => controller.abort(), reasoningModel ? 60_000 : 35_000);
   try {
     const upstream = await fetch('https://api.deepseek.com/responses', {
       method: 'POST', signal: controller.signal,
       headers: { authorization: `Bearer ${apiKey}`, 'content-type': 'application/json', accept: 'application/json' },
-      body: JSON.stringify({ model: 'deepseek-flash', store: false, reasoning: { effort: 'none' }, temperature: 0.2, max_output_tokens: 6_000,
+      body: JSON.stringify({ model: reasoningModel ?? 'deepseek-flash', store: false, reasoning: { effort: reasoningModel ? 'high' : 'none' }, temperature: 0.2, max_output_tokens: reasoningModel ? 10_000 : 6_000,
         instructions: assistantSystemInstructions, input: [catalogContext, ...turn.messages], text: { format: { type: 'json_schema', name: 'network_config_assistant_plan', schema: assistantResponseSchema } } }),
     });
     if (!upstream.ok) return json({ error: upstream.status === 429

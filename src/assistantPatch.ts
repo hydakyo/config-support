@@ -81,6 +81,7 @@ function safeDeviceContext(entry: DeviceCatalogEntry, variants: DeviceCatalogEnt
       topologies: detailed ? Object.keys(catalogTopologyLabels).filter((kind) => supportsCatalogTopology(variant, kind as keyof typeof catalogTopologyLabels))
         .map((kind) => {
           const topology = kind as DeploymentInput['kind'];
+          if (kind === 'san-dual') return { kind, label: catalogTopologyLabels['san-dual'], fields: ['platform.sanMode'] };
           return { kind, label: catalogTopologyLabels[topology], fields: Object.keys(newDeployment(topology))
             .concat(deploymentExtras[topology] ?? []).filter((key, index, all) => key !== 'kind' && !blockedField.test(key) && all.indexOf(key) === index) };
         }) : [] })),
@@ -377,7 +378,7 @@ export function applyAssistantWorkspacePatch(current: WorkspaceDraft, patch: Ass
   if (patch.deployment !== undefined) {
     if (patch.deployment === null) project.deployment = undefined;
     else if (!patch.deployment || typeof patch.deployment !== 'object' || typeof patch.deployment.kind !== 'string' ||
-      !Object.hasOwn(catalogTopologyLabels, patch.deployment.kind)) {
+      !Object.hasOwn(catalogTopologyLabels, patch.deployment.kind) || String(patch.deployment.kind) === 'san-dual') {
       issues.push(issue('deployment.kind', 'Kiểu triển khai chưa được hỗ trợ.'));
     } else {
       const kind = patch.deployment.kind as DeploymentInput['kind'];

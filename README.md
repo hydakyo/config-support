@@ -1,5 +1,7 @@
 # Network Config Assistant
 
+Assistant có thể nhận running-config, baseline đã duyệt, bảng Excel và LLD Word để tạo delta/rollback hoặc gói cấu hình nhiều thiết bị qua chat. Xem [các luồng làm việc và ví dụ dùng ngay](docs/assistant-workflows.md).
+
 Mở ứng dụng và nhập thiết bị, baseline và thay đổi cần làm vào chat. Assistant tra SKU, OS và build trong catalog. Khi một model có nhiều firmware hoặc revision phù hợp, bạn trả lời ngay trong cuộc trò chuyện. Sau khi đủ dữ liệu, bộ sinh cấu hình của model tạo CLI, lệnh kiểm tra và các tệp review đủ điều kiện xuất.
 
 Ví dụ với một FortiGate mới, nhập **“Tạo baseline FortiGate 201G, FortiOS 7.6.7, hostname FW-LAB, múi giờ Việt Nam, timeout 10 phút, NTP 192.0.2.10.”**. Tiếp theo, nhập **“Thêm VLAN 20 tên USERS trên port19, IP 192.0.2.1/24.”** hoặc **“Đổi timeout 15 phút.”**. Mở **Tải gói review ZIP** để lấy các tệp theo kết quả kiểm tra. Một khối CLI có thể đang chờ xác minh trên thiết bị trước khi xuất.

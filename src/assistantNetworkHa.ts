@@ -1,0 +1,122 @@
+import { supportsFortiGateHa, type FortiGateHaInput } from './deployment.ts';
+import { fgcpConsoleCommands, readFgcpConsoleImport } from './fgcpConsoleImport.ts';
+import { stageFgcpConsoleProject } from './fgcpConsoleProject.ts';
+import { fgcpSelectedHardware, usesLegacyFgcpGuide } from './fgcpHardware.ts';
+import { fgcpHeartbeatPrepCommands, readFgcpHeartbeatPrep } from './fgcpHeartbeatPrep.ts';
+import { generate } from './generate.ts';
+import type { DeviceCatalogEntry, ExportFile, ProjectInput } from './model.ts';
+import type { NetworkHaPair, NetworkIntent } from './assistantNetworkInput.ts';
+
+export interface NetworkHaCapture { host: string; phase: 'prep' | 'primary'; text: string }
+export interface NetworkFactoryReview { input: string; hosts: readonly string[]; captures?: readonly NetworkHaCapture[] }
+
+type Member = { device: DeviceCatalogEntry; ports: Set<string> };
+function refuse(message: string): never { throw new Error(message); }
+
+export function validateHaPairs(intent: NetworkIntent, nodes: ReadonlyMap<string, Member>) {
+  const used = new Set<string>(), groups = new Set<string>();
+  for (const pair of intent.ha) {
+    const { a, b } = pair;
+    const first = nodes.get(a), second = nodes.get(b);
+    if (!first || !second || a === b || used.has(a) || used.has(b)) refuse('Mỗi cặp FGCP cần hai node riêng đã khai báo, thuộc duy nhất một cụm.');
+    if (first.device !== second.device || !supportsFortiGateHa(first.device) || first.device.hypervisor || usesLegacyFgcpGuide(first.device)) {
+      refuse(`${a}/${b} cần hai FortiGate vật lý cùng SKU, firmware, build và revision có bộ kiểm chứng Primary.`);
+    }
+    if (groups.has(pair.groupId)) refuse('Các cặp FGCP trong topology dùng trùng group ID. Đối chiếu miền Layer 2.');
+    groups.add(pair.groupId); used.add(a); used.add(b);
+    const hw = fgcpSelectedHardware(first.device, pair);
+    if (!hw || hw.heartbeat.some(port => first.ports.has(port) || second.ports.has(port))) refuse(`Đối chiếu hai cổng heartbeat riêng của ${a}/${b} với cổng data và catalog.`);
+    const wiring = (host: string) => intent.links.flatMap(link => {
+      const end = [link.a, link.b].find(e => e.host === host);
+      if (!end) return [];
+      if ((link.a.host === a && link.b.host === b) || (link.a.host === b && link.b.host === a)) refuse('Đường data FGCP phải nối vào mạng đối tác; khai báo heartbeat riêng trên dòng HA.');
+      return [JSON.stringify([end.port, link.mode, link.nativeVlan, [...link.vlans].sort((x, y) => x-y)])];
+    }).sort();
+    const sides = [wiring(a), wiring(b)];
+    if (!sides[0].length || JSON.stringify(sides[0]) !== JSON.stringify(sides[1])) refuse(`Cổng data, VLAN và native VLAN của ${a}/${b} cần đối xứng trên hai đường nối thực tế.`);
+    if (intent.addresses.some(address => address.host === b) || intent.nodes.find(node => node.hostname === b)?.baseline) {
+      refuse(`Khai báo IP và baseline dùng chung một lần trên dòng thiết kế của ${a}. Primary được xác minh riêng sau khi ghép cụm.`);
+    }
+  }
+}
+
+function sameEvidence(saved: readonly NetworkHaCapture[] | undefined, actual: readonly NetworkHaCapture[]) {
+  return saved?.length === actual.length && actual.every(capture => saved.some(value =>
+    value.host === capture.host && value.phase === capture.phase && value.text === capture.text));
+}
+
+export function prepareNetworkHa(project: ProjectInput, device: DeviceCatalogEntry, pair: NetworkHaPair, includeBaseline: boolean,
+  review: NetworkFactoryReview | undefined, captures: readonly NetworkHaCapture[]) {
+  const guides: ExportFile[] = [], pending: string[] = [], reviews: string[] = [];
+  const prepKey = 'HA-PREP:' + pair.a + '+' + pair.b;
+  const deployment: FortiGateHaInput = { kind: 'fortigate-ha', peerHostname: pair.b, groupName: pair.groupName, groupId: pair.groupId,
+    sessionPickup: pair.sessionPickup, heartbeat1: pair.heartbeat1, heartbeat2: pair.heartbeat2,
+    priorityA: pair.priorityA, priorityB: pair.priorityB, wanPort: '', lanPort: '',
+    ...(review?.hosts.includes(prepKey) && { haPrepReviewed: true }) };
+  project = { ...project, deployment };
+  const inputs = captures.filter(item => item.host === pair.a || item.host === pair.b);
+  const primaryCaptures = inputs.filter(item => item.phase === 'primary');
+  if (primaryCaptures.length > 1) refuse('Đối chiếu một transcript từ đúng Primary hiện tại của mỗi cụm.');
+  const ports: [string,string] = [pair.heartbeat1, pair.heartbeat2];
+  for (const [side, host] of [['a', pair.a], ['b', pair.b]] as const) {
+    const prep = inputs.filter(item => item.host === host && item.phase === 'prep');
+    if (prep.length > 1) refuse(`Có nhiều kết quả chuẩn bị cho ${host}.`);
+    if (!prep.length) continue;
+    const parsed = readFgcpHeartbeatPrep(prep[0].text, device, ports);
+    if (parsed.error !== undefined) refuse(`${host} · ${parsed.error}`);
+    if (parsed.checked.hostname.toLowerCase() === (side === 'a' ? pair.b : pair.a).toLowerCase()) refuse(`Transcript ${host} có hostname của node còn lại.`);
+    deployment.haNodePrep = { ...deployment.haNodePrep, [side]: parsed.checked };
+  }
+  const capture = primaryCaptures[0];
+  let primaryHost: string | undefined;
+  if (capture) {
+    const parsed = readFgcpConsoleImport(capture.text, { hostnameA: pair.a, hostnameB: pair.b, model: device.model,
+      version: device.version, build: device.build, hardwareRevision: device.hardwareRevision, ...pair });
+    if (parsed.error !== undefined) refuse(parsed.error);
+    primaryHost = parsed.observation.primary === 'a' ? pair.a : pair.b;
+    if (capture.host !== primaryHost) refuse(`Transcript Primary phải được gắn đúng hostname ${primaryHost}.`);
+    if (!parsed.evidence) refuse(`Kèm bảng show đầy đủ của ${primaryHost} sau hai lệnh status để kiểm tra cổng dùng chung.`);
+    const plannedParents = new Set([...project.physical.map(p => p.port), ...project.vlans.map(v => v.parent)]);
+    if (!parsed.evidence.hasBoundedInterfaceTable || !parsed.evidence.hasBothLanTables || !parsed.evidence.hasDhcpTable || !parsed.evidence.ntp ||
+      [...plannedParents].some(port => !parsed.evidence!.physicalInterfaces?.some(iface => iface.name === port && iface.mode === 'static'))) {
+      refuse('Đọc đầy đủ interface vật lý, hai bảng LAN switch, DHCP và NTP theo nhóm lệnh của Primary hiện tại.');
+    }
+    const staged = stageFgcpConsoleProject(project, parsed.observation, parsed.evidence);
+    if ('error' in staged) refuse(staged.error);
+    project = staged.project;
+    const signoff = 'HA-PORTS:' + primaryHost;
+    if (review?.hosts.includes(signoff) && sameEvidence(review.captures, captures)) {
+      project = { ...project, restoredPortReviewKey: generate(project).restoredPortReview?.key };
+    } else reviews.push(signoff);
+  }
+  const result = generate(project);
+  const blocking = result.issues.filter(issue => issue.severity === 'error' || issue.pending);
+  const hard = blocking.filter(issue => !issue.pending);
+  if (hard.length) refuse(hard.map(issue => `${pair.a}/${pair.b} · ${issue.message}`).join('\n'));
+  if (blocking.some(issue => issue.path === 'deployment.haPrepReviewed')) reviews.push(prepKey);
+  pending.push(...blocking.map(issue => `${pair.a}/${pair.b} · ${issue.message}`));
+  const shared = result.files.find(f => f.name === '02-interfaces.cli');
+  const complete = Boolean(!blocking.length && primaryHost && result.verifiedFortiPrimary?.name === primaryHost && shared);
+  if (!complete && !pending.length) pending.push(`${pair.a}/${pair.b} · Chờ đối chiếu cổng và Primary trước khi xuất phần dùng chung.`);
+  const readOnly = result.files.find(f => f.name === '00-preflight-readonly.txt');
+  for (const [host, filename] of [[pair.a, '01-ha-node-a.md'], [pair.b, '02-ha-node-b.md']]) {
+    const file = result.files.find(f => f.name === filename);
+    if (file) guides.push({ ...file, name: 'devices/' + host + '/' + filename });
+    if (readOnly) guides.push({ ...readOnly, name: 'devices/' + host + '/' + readOnly.name });
+  }
+  const folder = 'clusters/' + pair.a + '--' + pair.b + '/';
+  const checklist = result.files.find(f => f.name === 'review-checklist.md');
+  if (checklist) guides.push({ ...checklist, name: folder + checklist.name });
+  guides.push({ name: folder + 'evidence.md', text: [
+    '# Bằng chứng FGCP', '', `Hai node ${pair.a} và ${pair.b}, group ${pair.groupName} (${pair.groupId}), heartbeat ${ports.join(', ')}.`,
+    'Trước khi ghép, đối chiếu riêng hai thiết bị, chuẩn bị console, backup và giữ cáp rời. Khi bộ sinh yêu cầu transcript theo node, đính kèm HOST.prep.txt với các lệnh sau.', '',
+    ...fgcpHeartbeatPrepCommands(device, ports), '', 'Sau khi cụm in-sync, đính kèm HOST.primary.txt lấy từ đúng một console Primary theo thứ tự sau.', '',
+    ...fgcpConsoleCommands(device.hardwareRevision), '', ...(primaryHost ? [`Primary đọc được từ console: ${primaryHost}.`] : []), ...pending, '',
+  ].join('\n') });
+  if (complete) {
+    for (const file of result.files.filter(f => f.name === '02-interfaces.cli' || (includeBaseline && f.name === '03-ha-cluster-baseline.cli'))) {
+      guides.push({ ...file, name: folder + 'primary-' + primaryHost + '/' + file.name });
+    }
+  }
+  return { files: guides, pending, reviews, primaryHost };
+}

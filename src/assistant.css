@@ -96,3 +96,10 @@
 
 .assistant-review-download { display: flex; justify-content: flex-end; margin-bottom: 8px; }
 .assistant-review-download .button { min-height: 32px; font-size: .75rem; }
+.assistant-evidence {display:flex;align-items:center;gap:6px;flex-wrap:wrap;margin-bottom:6px}
+.assistant-evidence button {background:transparent;color:inherit;border:1px solid #9caec0;border-radius:5px;padding:4px 8px;font:inherit;font-size:.78rem;cursor:pointer}
+.assistant-evidence span {font-size:.77rem;overflow-wrap:anywhere}
+.assistant-delivery {padding:0 0 12px;color:#d5e0ec;font-size:.84rem;line-height:1.5}
+.assistant-delivery p {white-space:pre-line;margin:0 0 8px}
+.assistant-welcome details {margin-block:8px}
+.assistant-welcome summary {cursor:pointer;font-size:.82rem}

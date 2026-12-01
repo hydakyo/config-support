@@ -8,6 +8,7 @@ export interface AssistantMessage {
   role: AssistantRole;
   content: string;
   createdAt: number;
+  localOnly?: boolean;
 }
 
 type AssistantDeploymentKind = DeploymentInput['kind'];

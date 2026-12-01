@@ -1,17 +1,18 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type Dispatch, type FormEvent, type SetStateAction } from 'react';
-import { strToU8, zipSync } from 'fflate';
-import { checkAssistantDesignFacts } from './assistantDesignFacts';
-import { checkPlanTarget, requestedScope } from './assistantIntent';
-import { localCatalogBaselinePlan } from './assistantCatalogBaseline';
-import { localFortiGatePlan } from './assistantLocal';
+import { strToU8, zipSync, unzipSync } from 'fflate';
 import { parseAssistantBaselineInput } from './assistantBaselineInput';
-import { readAssistantPlan } from './assistantPlanValidation';
-import { encodeAssistantTurn } from './assistantTurn';
+import { readAssistantAttachment, type AssistantAttachment } from './assistantAttachments';
+import { runLocalWorkOrder, continueLocalOrder, changeExample, type LocalWorkResult } from './assistantWorkOrder';
+import { assistantNetworkExample, assistantNetworkHaExample } from './assistantNetwork';
+import { fortiSdwanExample, fortiVpnExample } from './assistantFortiWan';
+import { routingExamples } from './assistantRoutingIntent';
+import { fortiServiceExample } from './assistantFortiServices';
+import { runAssistantDesignTurn } from './assistantEngineer';
 import { initialProject } from './App';
 import CliPreview, { type CliPreviewFile } from './CliPreview';
 import ResizableWorkspace from './ResizableWorkspace';
-import type { AssistantMessage, AssistantPlan } from './assistantContract';
-import { applyAssistantSwitchBatchPatch, applyAssistantWorkspacePatch, assistantHasBlockingErrors, assistantHasReviewGates, buildAssistantContext } from './assistantPatch';
+import type { AssistantMessage } from './assistantContract';
+import { assistantHasBlockingErrors, assistantHasReviewGates } from './assistantPatch';
 import { readWorkspaceDraft, serializeWorkspaceDraft, type WorkspaceDraft } from './draft';
 import { evaluateWorkspace } from './evaluateWorkspace';
 import type { Issue } from './model';
@@ -81,11 +82,6 @@ function downloadZip(bytes: Uint8Array, name: string) {
   setTimeout(() => URL.revokeObjectURL(href), 1200);
 }
 
-function planText(plan: AssistantPlan) {
-  return [plan.message, ...plan.assumptions.map((item) => `Giả định: ${item}`),
-    ...plan.clarifications.map((item) => `Cần bạn bổ sung: ${item}`)].filter(Boolean).join('\n\n');
-}
-
 export default function AssistantView({ fromEditor, workspace, setWorkspace, batch, setBatch, onOpenWizard, onOpenBatch }: Props) {
   const [messages, setMessages] = useState<AssistantMessage[]>([]);
   const [sessions, setSessions] = useState<AssistantSessionRecord[]>([]);
@@ -97,7 +93,11 @@ export default function AssistantView({ fromEditor, workspace, setWorkspace, bat
   const [input, setInput] = useState('');
   const [pending, setPending] = useState(false);
   const [changingSession, setChangingSession] = useState(false);
-  const busy = pending || changingSession;
+  const [readingFiles, setReadingFiles] = useState(false);
+  const [attachments, setAttachments] = useState<AssistantAttachment[]>([]);
+  const [fileProblem, setFileProblem] = useState(false);
+  const attachmentPicker = useRef<HTMLInputElement>(null);
+  const busy = pending || changingSession || readingFiles;
   const [storageReady, setStorageReady] = useState(false);
   const [storageError, setStorageError] = useState('');
   const [requestError, setRequestError] = useState('');
@@ -192,12 +192,13 @@ export default function AssistantView({ fromEditor, workspace, setWorkspace, bat
   const batchBlocked = Boolean(batchResult && assistantHasBlockingErrors(batchResult.result.issues));
   const batchPending = Boolean(batchResult && batchResult.status === 'pending');
   const hasDesign = target === 'device' ? progress.deviceIdentified : batch.templates.length > 0;
-  const showDesign = hasDesign && !progress.pendingFrom && !pending;
+  const delivery = progress.delivery;
+  const showDesign = hasDesign && !delivery && !progress.pendingFrom && !pending;
   const selectedTargetName = target === 'device' ? `${evaluation.result.device?.product ?? workspace.project.device.model} · ${workspace.project.device.version}`
     : `${batch.devices.length} switch · ${batch.templates.length} mẫu`;
 
   async function changeSession(action: () => Promise<void>) {
-    setChangingSession(true);
+    setChangingSession(true); setAttachments([]); setFileProblem(false);
     try { await action(); }
     finally { setChangingSession(false); }
   }
@@ -252,84 +253,97 @@ export default function AssistantView({ fromEditor, workspace, setWorkspace, bat
     onOpenBatch();
   }
 
+  async function attachFiles(files: File[]) {
+    if (!files.length) return;
+    setReadingFiles(true); setRequestError(''); setFileProblem(false);
+    try {
+      const names = new Set(files.map(file => file.name));
+      if (names.size !== files.length) throw Error('Hai tệp có cùng tên.');
+      const remaining = attachments.filter(file => !names.has(file.name));
+      if (remaining.length + files.length > 8) throw Error('Một yêu cầu nhận tối đa tám tệp. Gỡ tệp cũ trước khi tiếp tục.');
+      const loaded = await Promise.all(files.map(readAssistantAttachment));
+      setAttachments([...remaining,...loaded]);
+      const onlyCapture=loaded.every(file=>/\.(prep|primary)\.(txt|log)$/i.test(file.name));
+      setProgress(p => ({...p,delivery: {title:'Tệp vừa thay đổi',summary:'Gửi yêu cầu để đối chiếu với tệp vừa chọn.',files:[],topology:onlyCapture?p.delivery?.topology:undefined,continuation:p.delivery?.continuation}}));
+    } catch (error) {
+      setFileProblem(true);
+      setProgress(p=>({...p,delivery:{title:'Chờ tệp hợp lệ',summary:'Kiểm tra thông báo ở ô nhập.',files:[]}}));
+      setRequestError(error instanceof Error ? error.message : 'Không đọc được tệp.');
+    } finally {setReadingFiles(false);}
+  }
+
+  function resetLocalJob() {
+    setAttachments([]); setFileProblem(false); setRequestError(''); setSelectedFile('');
+    setProgress(p=>({...p,delivery:undefined,pendingFrom:undefined,localBaselinePending:false}));
+  }
+
+  async function finishLocal(result:LocalWorkResult, label:string) {
+    const nextMessages: AssistantMessage[] = [...messages,
+      {id:localId(),role:'user',content:label,localOnly:true,createdAt:Date.now()},
+      {id:localId(),role:'assistant',content:result.summary,localOnly:true,createdAt:Date.now()}];
+    const nextProgress = {deviceIdentified:progress.deviceIdentified,localDesign:progress.localDesign,trace:progress.trace,delivery:result};
+    setMessages(nextMessages); setProgress(nextProgress); setInput(''); setRequestError(''); setSelectedFile(''); setPending(true);
+    try {if (activeId) await persist(activeId,nextMessages,workspace,batch,target,nextProgress);}
+    finally {setPending(false);requestAnimationFrame(()=>inputRef.current?.focus());}
+  }
+
+  function exportDelivery() {
+    if (!delivery?.files.length || fileProblem || busy) return;
+    const entries = Object.fromEntries(delivery.files.map(file => [file.name, strToU8(file.text)]));
+    downloadZip(zipSync(entries), 'network-configuration-review.zip');
+  }
+
   async function send(event?: FormEvent) {
     event?.preventDefault();
     const raw = input.trim();
-    if (!raw || busy || !storageReady) return;
+    if ((!raw && !attachments.length) || busy || fileProblem || !storageReady) return;
+    let work:LocalWorkResult|undefined;
+    const newScope = /^(?:Brownfield|Compliance|Đối chiếu|Greenfield|Thiết bị mới|Lưu baseline|Danh sách baseline|Topology|Migration|Di trú)\b/iu.test(raw);
+    const localText = delivery?.continuation && !newScope ? delivery.continuation+'\n'+raw : raw;
+    try {
+      work=runLocalWorkOrder(continueLocalOrder(localText,delivery),attachments,workspace,target==='device' && progress.deviceIdentified,delivery?.topology,undefined,!newScope?delivery?.previousTarget:undefined);
+    } catch(error) {
+      work={title:'Cần bổ sung dữ liệu', summary:error instanceof Error ? error.message : 'Chưa thể hoàn tất yêu cầu cục bộ.',
+        files:[],continuation:delivery?.continuation,topology:delivery?.topology,routingReview:delivery?.routingReview,serviceOrder:delivery?.serviceOrder,previousTarget:delivery?.previousTarget};
+    }
+    if (work) {
+      // Never put uploaded configuration, pasted manifests or unparsed user clauses in history.
+      await finishLocal(work,attachments.length ? 'Xử lý '+attachments.length+' tệp trên máy.' : 'Xử lý yêu cầu cục bộ · '+work.title);
+      return;
+    }
     const parsed = parseAssistantBaselineInput(raw);
     if (parsed.kind === 'error') { setRequestError(parsed.message); return; }
     const localOnly = parsed.kind === 'baseline' || Boolean(progress.localBaselinePending);
     const text = parsed.kind === 'baseline' ? parsed.text : raw;
-    const user: AssistantMessage = { id: localId(), role: 'user', content: text, createdAt: Date.now() };
+    const user: AssistantMessage = { id: localId(), role: 'user', content: text, localOnly, createdAt: Date.now() };
     const requestMessages = [...messages, user];
     const pendingIndex = progress.pendingFrom ? messages.findIndex(item => item.id === progress.pendingFrom) : -1;
     const turns = requestMessages.slice(pendingIndex >= 0 ? pendingIndex : -1)
-      .filter(item => item.role === 'user').map(item => item.content);
-    const hold = pendingIndex >= 0 ? progress.pendingFrom : user.id;
+      .filter(item => item.role === 'user' && (localOnly || !item.localOnly)).map(item => item.content);
+    const hold = pendingIndex >= 0 ? progress.pendingFrom ?? user.id : user.id;
     let nextWorkspace = workspace, nextBatch = batch, nextTarget = target;
-    let nextProgress: AssistantProgress = { ...progress, pendingFrom: hold, localBaselinePending: localOnly };
+    let nextProgress: AssistantProgress = { ...progress, delivery:undefined, pendingFrom: hold, localBaselinePending: localOnly };
     let content: string;
     setInput(''); setRequestError(''); setExportState(''); setPending(true); setMessages(requestMessages);
     try {
-      const scope = requestedScope(text);
-      const canUseLocal = localOnly || (scope !== 'switch-batch' &&
-        (target === 'device' || scope === 'device' || /(?:fortigate|\bfg-\d)/i.test(text)));
-      const lastQuestion = messages.at(-1)?.content;
-      let plan = canUseLocal ? localFortiGatePlan(turns, workspace, progress.deviceIdentified, lastQuestion) : undefined;
-      if (canUseLocal && !plan && !localOnly) plan = localCatalogBaselinePlan(turns, workspace, progress.deviceIdentified, lastQuestion);
-      if (!plan && turns.length > 1 && /^(?:tạo |cấu hình |baseline )?(?:baseline )?(?:FortiGate|FG-)/i.test(text)) {
-        const fresh = localFortiGatePlan([text], workspace, false);
-        if (fresh && !fresh.clarifications.length) plan = fresh;
-      }
-      const online = !plan;
-      if (!plan) {
-        if (localOnly) throw new Error('Baseline vừa nhập dành cho FortiGate. Hãy cho biết model FortiGate, firmware và hostname trong chat để xử lý trên máy.');
-        if (location.protocol === 'file:') throw new Error('Yêu cầu này cần trợ lý trực tuyến. Mở ứng dụng qua Cloudflare Access để tiếp tục. Bản offline hỗ trợ baseline theo catalog và VLAN FortiGate có đủ tên, cổng cha, IP/CIDR.');
-        const context = buildAssistantContext(workspace, batch, requestedScope(text) ?? target, text, {
-          priorUserMessages: turns.slice(0, -1), hasDeviceTarget: progress.deviceIdentified,
-        });
-        const response = await fetch('/api/assistant/turn', {
-          method: 'POST', headers: { 'content-type': 'application/json', accept: 'application/json' },
-          body: encodeAssistantTurn(requestMessages, context),
-        });
-        if (!response.headers.get('content-type')?.includes('application/json')) throw new Error('Endpoint trợ lý chưa sẵn sàng. Kiểm tra phiên Cloudflare Access và cấu hình Worker.');
-        const payload = await response.json() as { plan?: unknown; error?: string };
-        if (!response.ok) throw new Error(payload.error ?? 'Không gửi được yêu cầu đến trợ lý.');
-        plan = readAssistantPlan(payload.plan);
-        if (!plan) throw new Error('Trợ lý trả về dữ liệu thiết kế không hợp lệ. Bản nháp trước vẫn được giữ.');
-      }
-      const templateName = plan.switchBatchPatch?.template?.name;
-      const template = templateName ? batch.templates.find(item => item.name.toLowerCase() === templateName.toLowerCase())
-        : batch.templates.length === 1 ? batch.templates[0] : undefined;
-      const mismatch = !plan.clarifications.length && (checkPlanTarget(plan, turns,
-        progress.deviceIdentified ? workspace.project.device : undefined, target, template?.workspace.project.device) ||
-        (online ? checkAssistantDesignFacts(plan, turns, workspace, batch, progress.deviceIdentified) : undefined));
-      if (mismatch || plan.clarifications.length) {
-        content = mismatch || plan.clarifications.join('\n');
-      } else if (plan.switchBatchPatch) {
-        const applied = applyAssistantSwitchBatchPatch(batch, workspace, plan.switchBatchPatch);
-        if (applied.rejected) content = issueText(applied.issues).join('\n') || 'Chưa thể áp dụng thay đổi cho đợt switch.';
-        else {
-          nextBatch = applied.batch; nextTarget = 'switch-batch'; nextProgress = { deviceIdentified: progress.deviceIdentified };
-          const problems = issueText(applied.issues);
-          content = problems.length ? ['Đã lưu bản nháp cho đợt switch. Cần sửa các mục sau trước khi xuất.', ...problems].join('\n') : planText(plan);
-        }
-      } else if (Object.keys(plan.workspacePatch).length) {
-        const applied = applyAssistantWorkspacePatch(workspace, plan.workspacePatch);
-        if (applied.rejected) content = issueText(applied.issues).join('\n') || 'Chưa thể áp dụng thay đổi cho thiết bị.';
-        else {
-          nextWorkspace = applied.workspace; nextTarget = 'device'; nextProgress = { deviceIdentified: true };
-          const problems = issueText(applied.issues);
-          content = problems.length ? ['Bản nháp cần bổ sung trước khi dùng CLI.', ...problems].join('\n') : planText(plan);
-        }
-      } else {
-        content = planText(plan) || 'Bạn muốn tạo hoặc thay đổi phần cấu hình nào?';
-        nextProgress = progress;
+      const result = await runAssistantDesignTurn({ text, turns, requestMessages, lastQuestion: messages.at(-1)?.content,
+        workspace, batch, target, progress:{...progress,delivery:undefined}, localOnly, hold, offline: location.protocol === 'file:' });
+      nextWorkspace = result.workspace; nextBatch = result.batch; nextTarget = result.target;
+      nextProgress = result.progress; content = result.message;
+      if (result.steps.includes('generate_configuration') && !nextProgress.pendingFrom) {
+        const previous = nextTarget==='device' ? workspace.project : batch;
+        const after = nextTarget==='device' ? nextWorkspace.project : nextBatch;
+        const sections = Object.keys({...previous,...after}).filter(key=>
+          JSON.stringify(Reflect.get(previous,key))!==JSON.stringify(Reflect.get(after,key)));
+        if (nextTarget==='device' && JSON.stringify(workspace.values)!==JSON.stringify(nextWorkspace.values)) sections.push('values');
+        const ids = requestMessages.slice(pendingIndex>=0 ? pendingIndex : -1).filter(m=>m.role==='user').map(m=>m.id);
+        const priorTrace = target===nextTarget && (nextTarget==='switch-batch' || workspace.project.device.model===nextWorkspace.project.device.model) ? progress.trace??[] : [];
+        nextProgress.trace = [...priorTrace,{requestIds:ids,steps:result.steps,sections}].slice(-40);
       }
     } catch (error) {
       content = error instanceof Error ? error.message : 'Không gửi được yêu cầu đến trợ lý.';
     }
-    const nextMessages = [...requestMessages, { id: localId(), role: 'assistant' as const, content, createdAt: Date.now() }];
+    const nextMessages = [...requestMessages, { id: localId(), role: 'assistant' as const, content, localOnly, createdAt: Date.now() }];
     setWorkspace(nextWorkspace); setBatch(nextBatch); setTarget(nextTarget); setProgress(nextProgress);
     setSelectedFile(''); setMessages(nextMessages);
     if (activeId) await persist(activeId, nextMessages, nextWorkspace, nextBatch, nextTarget, nextProgress);
@@ -337,9 +351,19 @@ export default function AssistantView({ fromEditor, workspace, setWorkspace, bat
     requestAnimationFrame(() => inputRef.current?.focus());
   }
 
+  function traceEntry() {
+    const history=progress.trace??[];
+    const ids=new Set(history.flatMap(t=>t.requestIds));
+    const requests=messages.filter(m=>m.role==='user' && ids.has(m.id)).map(m=>({
+      id:m.id, text:m.localOnly?'Yêu cầu xử lý cục bộ':m.content
+    }));
+    return strToU8(JSON.stringify({target,requests,history},null,2));
+  }
+
   function exportSingle() {
     const files = evaluation.result.files;
     const entries = Object.fromEntries(files.map(file => [file.name, strToU8(file.text)]));
+    if (progress.trace?.length) entries['08-Assistant-intent.json']=traceEntry();
     const stem = (workspace.project.device.hostname || 'network').replace(/[^A-Za-z0-9_.-]+/g, '-');
     downloadZip(zipSync(entries), `${stem}-review.zip`);
   }
@@ -348,7 +372,8 @@ export default function AssistantView({ fromEditor, workspace, setWorkspace, bat
     if (!batch.devices.length) return;
     setSavingDraft(true); setExportState('Đang kiểm tra thiết bị và đóng gói ZIP…');
     try {
-      const bytes = await exportSwitchBatch(batch);
+      let bytes = await exportSwitchBatch(batch);
+      if (progress.trace?.length) bytes = zipSync({...unzipSync(bytes),'08-Assistant-intent.json':traceEntry()});
       downloadZip(bytes, `${(batch.name || 'switch-batch').replace(/[^A-Za-z0-9_.-]+/g, '-')}.zip`);
       setExportState(`Đã tạo ZIP cho ${batch.devices.filter(({ selected }) => selected).length} switch.`);
     } catch (error) { setExportState(error instanceof Error ? error.message : 'Chưa xuất được ZIP.'); }
@@ -358,7 +383,7 @@ export default function AssistantView({ fromEditor, workspace, setWorkspace, bat
   const issueCount = evaluation.result.issues.filter((issue) => assistantHasBlockingErrors([issue])).length;
   const pendingCount = evaluation.result.issues.filter((issue) => assistantHasReviewGates([issue])).length;
   const batchIssues = batchResult?.result.issues ?? [];
-  const previewFiles = !showDesign ? [] : target === 'device' ? singleConfigs : batchPreviewFiles;
+  const previewFiles = delivery && !pending ? delivery.files.map(file=>({file:file.name,title:file.name,cli:file.text,exportable:true})) : !showDesign ? [] : target === 'device' ? singleConfigs : batchPreviewFiles;
   const previewBlocked = showDesign && (target === 'device' ? singleBlocked : batchBlocked);
 
   return <>
@@ -375,7 +400,7 @@ export default function AssistantView({ fromEditor, workspace, setWorkspace, bat
     <main className="assistant-workspace">
       <div className="assistant-heading">
         <div><h1>Thiết kế mạng, nhận CLI ngay</h1>
-          <p>{hasDesign ? selectedTargetName : 'Nhập yêu cầu để bắt đầu một bản cấu hình'}</p></div>
+          <p>{delivery?.title ?? (hasDesign ? selectedTargetName : 'Nhập yêu cầu để bắt đầu một bản cấu hình')}</p></div>
         <div className="assistant-heading-actions">
           <label className="assistant-session-label" htmlFor="assistant-session">Cuộc trò chuyện</label>
           <select id="assistant-session" value={activeId} onChange={(event) => { const id = event.target.value; void changeSession(() => switchSession(id)); }} disabled={!storageReady || busy}>
@@ -393,10 +418,22 @@ export default function AssistantView({ fromEditor, workspace, setWorkspace, bat
           <div className="assistant-chat-scroll" ref={messageList} aria-live="polite">
             {!messages.length && <div className="assistant-welcome">
               <h3>Bạn muốn cấu hình gì?</h3>
-              <p>Nêu thiết bị, baseline và thay đổi cần làm. Với FortiGate, bạn có thể dán khối config system global cho hostname, timeout, múi giờ và TLS quản trị.</p>
+              <p>Nêu model, firmware, hostname và mục tiêu. Với thiết bị đang chạy, đính kèm running-config. Với nhiều thiết bị, gửi bảng VLAN, IP và hai đầu link.</p>
               <button type="button" onClick={() => { setInput('Tạo baseline FortiGate 201G, FortiOS 7.6.7, hostname FW-LAB, múi giờ Việt Nam, timeout 10 phút, NTP 192.0.2.10.'); inputRef.current?.focus(); }}>
                 Baseline FortiGate
               </button>
+              <button type="button" onClick={()=>{setInput(changeExample);inputRef.current?.focus();}}>Đổi cấu hình đang chạy</button>
+              <button type="button" onClick={()=>{setInput(assistantNetworkExample);inputRef.current?.focus();}}>Topology nhiều thiết bị</button>
+              <button type="button" onClick={()=>{setInput(fortiServiceExample);inputRef.current?.focus();}}>Route và policy</button>
+              <details><summary>Mẫu HA, WAN và baseline dự án</summary>
+                {([
+                  ['Cụm HA và Cisco Core',assistantNetworkHaExample],
+                  ['OSPF trên SVI',routingExamples.ospf], ['eBGP IPv4',routingExamples.bgp],
+                  ['SD-WAN',fortiSdwanExample], ['VPN IKEv2',fortiVpnExample],
+                  ['Lưu baseline dự án','Lưu baseline BANK@1 [project]\nDự án BANK\nFG-201G FortiOS 7.6.7 hostname FW-HQ\nTimeout 10 phút\nKhóa idleMinutes'],
+                  ['Dùng baseline đã lưu','Thiết bị mới FG-201G FortiOS 7.6.7 hostname FW-DR\nDự án BANK\nDùng baseline dự án']
+                ] as const).map(([label,example])=><button key={label} type="button" onClick={()=>{setInput(example);inputRef.current?.focus();}}>{label}</button>)}
+              </details>
               {location.protocol !== 'file:' && <button type="button" onClick={() => { setInput('Tạo cấu hình cho hai switch C1000-24T-4G-L chạy 15.2(7)E14. VLAN quản trị 20 tên MGMT, access cổng 1-12 vào VLAN 20. SW-01 dùng 192.0.2.11/24, SW-02 dùng 192.0.2.12/24.'); inputRef.current?.focus(); }}>
                 Hai switch cùng mẫu
               </button>}
@@ -407,6 +444,14 @@ export default function AssistantView({ fromEditor, workspace, setWorkspace, bat
             {pending && <div className="assistant-thinking" role="status"><span /> Đang phân tích thiết kế và kiểm tra danh mục…</div>}
           </div>
           <form className="assistant-composer" onSubmit={(event) => void send(event)}>
+            <div className="assistant-evidence">
+              <input type="file" hidden ref={attachmentPicker} multiple aria-label="Tệp cấu hình và planning" accept=".txt,.conf,.cfg,.log,.cli,.json,.md,.tsv,.xlsx,.docx" onChange={event=>{
+                const files=Array.from(event.currentTarget.files??[]);event.currentTarget.value='';void attachFiles(files);
+              }}/>
+              <button type="button" disabled={busy || !storageReady} onClick={()=>attachmentPicker.current?.click()}>{readingFiles?'Đang đọc…':'Đính kèm tệp'}</button>
+              {attachments.map(file=><span key={file.name}>{file.name}</span>)}
+              {(attachments.length>0 || fileProblem || delivery) && <button type="button" disabled={busy} onClick={resetLocalJob}>Kết thúc tác vụ cục bộ</button>}
+            </div>
             {requestError && <p className="assistant-error" role="alert">{requestError}</p>}
             <textarea ref={inputRef} value={input} onChange={(event) => setInput(event.target.value)}
               onKeyDown={(event) => { if (event.key === 'Enter' && !event.shiftKey && !event.nativeEvent.isComposing) { event.preventDefault(); void send(); } }}
@@ -414,7 +459,7 @@ export default function AssistantView({ fromEditor, workspace, setWorkspace, bat
               rows={3} maxLength={8_000} aria-label="Mô tả thiết kế mạng" disabled={!storageReady || busy} />
             <div className="assistant-composer-footer">
               <span>{location.protocol === 'file:' ? 'Xử lý trên trình duyệt. Dùng bản trực tuyến cho thiết kế tự do, HA và switch hàng loạt.' : 'Baseline cơ bản xử lý trên máy. Chat trực tuyến gửi mô tả và thông số thiết kế, gồm hostname và IP, đến DeepSeek. Chỉ nhập dữ liệu được phép chia sẻ.'}</span>
-              <button type="submit" className="button primary" disabled={busy || !storageReady || !input.trim()}>{pending ? 'Đang xử lý…' : 'Tạo / cập nhật CLI'}</button>
+              <button type="submit" className="button primary" disabled={busy || fileProblem || !storageReady || (!input.trim() && !attachments.length)}>{pending ? 'Đang xử lý…' : 'Tạo / cập nhật CLI'}</button>
             </div>
           </form>
           {storageError && <p className="assistant-storage-error" role="status">{storageError}</p>}
@@ -423,12 +468,21 @@ export default function AssistantView({ fromEditor, workspace, setWorkspace, bat
         <aside className="preview assistant-preview" aria-label="Xem trước CLI">
           <div className="preview-header">
             <span className="terminal-mark" aria-hidden="true">›_</span>
-            <div><h2>{!showDesign ? 'Xem trước CLI' : target === 'device' ? workspace.project.device.hostname || evaluation.result.device?.product || 'Xem trước CLI' : batchActive?.hostname || 'Chọn switch'}</h2>
-              <p>{!showDesign ? 'Bản cấu hình theo yêu cầu của bạn' : target === 'device' ? `${evaluation.result.device?.os ?? workspace.project.device.vendor} ${workspace.project.device.version} · ${issueCount} lỗi · ${pendingCount} mục rà soát`
+            <div><h2>{delivery?.title ?? (!showDesign ? 'Xem trước CLI' : target === 'device' ? workspace.project.device.hostname || evaluation.result.device?.product || 'Xem trước CLI' : batchActive?.hostname || 'Chọn switch')}</h2>
+              <p>{delivery ? 'Xử lý cục bộ · '+delivery.files.length+' tệp đầu ra' : !showDesign ? 'Bản cấu hình theo yêu cầu của bạn' : target === 'device' ? `${evaluation.result.device?.os ?? workspace.project.device.vendor} ${workspace.project.device.version} · ${issueCount} lỗi · ${pendingCount} mục rà soát`
                 : `${batchTemplate?.name ?? 'Chưa có mẫu'} · ${batch.devices.length} thiết bị trong đợt`}</p></div>
-            <span className="preview-count">{previewFiles.length} khối CLI</span>
+            <span className="preview-count">{previewFiles.length} {delivery?'tệp':'khối CLI'}</span>
           </div>
           <div className="preview-body assistant-preview-body">
+            {delivery && <div className="assistant-delivery">
+              <p>{delivery.summary}</p>
+              {Boolean(delivery.files.length) && <button type="button" className="button secondary" disabled={busy} onClick={exportDelivery}>Tải gói kỹ thuật ZIP</button>}
+              {delivery.topology && Boolean(delivery.factoryReviewHosts?.length) && <button type="button" className="button secondary" disabled={busy} onClick={()=>{
+                const source=delivery.topology!;
+                const result=runLocalWorkOrder(source,attachments,workspace,false,undefined,{input:source,hosts:delivery.factoryReviewHosts!});
+                if(result) void finishLocal(result,'Đã đối chiếu trạng thái cổng trên '+delivery.factoryReviewHosts!.join(', ')+'.');
+              }}>Xác nhận đã hoàn tất kiểm tra nêu trên</button>}
+            </div>}
             {showDesign && target === 'device' && !previewBlocked && evaluation.result.files.length > 0 &&
               <div className="assistant-review-download"><button className="button secondary" type="button" onClick={exportSingle}>Tải gói review ZIP</button></div>}
             {showDesign && target === 'switch-batch' && <div className="assistant-batch-strip">
@@ -448,7 +502,7 @@ export default function AssistantView({ fromEditor, workspace, setWorkspace, bat
                 Mở phần cấu hình chi tiết →
               </button>
             </div>}
-            {!previewFiles.length ? <div className="preview-empty assistant-preview-empty">
+            {delivery && !previewFiles.length ? null : !previewFiles.length ? <div className="preview-empty assistant-preview-empty">
               <h3>{pending ? 'Đang xử lý yêu cầu…' : progress.pendingFrom ? 'Yêu cầu chưa tạo được CLI mới' : target === 'device' ? 'Mô tả model và thiết kế để bắt đầu' : 'Mô tả mẫu switch và danh sách thiết bị'}</h3>
               <p>{progress.pendingFrom ? 'Xem phản hồi trong cuộc trò chuyện để tiếp tục.' : target === 'device' ? 'CLI sẽ cập nhật ngay khi bộ sinh có đủ thông tin theo catalog.' : 'Assistant tạo mẫu trên giao diện, kiểm tra từng dòng và xuất cả gói ZIP.'}</p>
             </div> : <CliPreview configs={previewFiles} file={selectedFile} selectFile={setSelectedFile} showExportStatus={true} copyDisabled={previewBlocked} />}

@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { createServer } from 'node:http';
 import { access, readFile } from 'node:fs/promises';
 import { resolve } from 'node:path';
-import { unzipSync, strFromU8 } from 'fflate';
+import { unzipSync, zipSync, strToU8, strFromU8 } from 'fflate';
 import { chromium } from 'playwright-core';
 
 const candidates = [
@@ -146,8 +146,57 @@ try {
   await send('Tạo baseline C1000-24T-4G-L, 15.2(7)E14, hostname SW-LAB');
   assert.match(await page.locator('[data-cli-file="01-baseline.cli"] pre').innerText(), /hostname SW-LAB/i);
   assert.equal(requests.length, beforeOffline, 'file mode makes zero HTTP requests');
+  // Work orders run locally from the same chat entry, including when served online.
+  await page.goto(url);
+  await page.getByRole('button', {name:'Cuộc trò chuyện mới',exact:true}).click();
+  const lastHosted = submitted;
+  const fileInput = page.getByLabel('Tệp cấu hình và planning');
+  const archiveFromDelivery = async () => {
+    const completed = page.waitForEvent('download');
+    await page.getByRole('button',{name:'Tải gói kỹ thuật ZIP'}).click();
+    return unzipSync(await readFile(await (await completed).path()));
+  };
+  await fileInput.setInputFiles({name:'running-config.cfg',mimeType:'text/plain',
+    buffer:Buffer.from('config system global\nset hostname "FW-HQ"\nset admintimeout 5\nend')});
+  await send('Đổi timeout 10 phút cho FortiGate 201G chạy FortiOS 7.6.7 theo running-config đính kèm');
+  const change = await archiveFromDelivery();
+  assert.match(strFromU8(change['01-FW-HQ-delta.cli']), /set admintimeout 10/);
+  assert.match(strFromU8(change['06-FW-HQ-rollback.cli']), /set admintimeout 5/);
+  await send('Đổi timeout 12 phút');
+  assert.match(strFromU8((await archiveFromDelivery())['01-FW-HQ-delta.cli']), /set admintimeout 12/);
+  await page.getByRole('button',{name:'Kết thúc tác vụ cục bộ'}).click();
+  await send('Lưu baseline BANK@1 [project]\nDự án BANK\nFG-201G FortiOS 7.6.7 hostname FW-HQ\nTimeout 10 phút\nKhóa idleMinutes');
+  assert.match(await page.locator('.assistant-message').last().innerText(),/Đã lưu BANK@1/);
+  await send('Thiết bị mới FG-201G FortiOS 7.6.7 hostname FW-DR\nDự án BANK\nDùng baseline dự án');
+  assert.match(strFromU8((await archiveFromDelivery())['01-baseline.cli']),/set admintimeout 10/);
+  await send('Thiết bị mới FG-201G FortiOS 7.6.7 hostname FW-DR\nDự án BANK\nDùng baseline dự án\nĐổi timeout 15 phút');
+  assert.match(await page.locator('.assistant-message').last().innerText(),/bị khóa/);
+  assert.equal(await page.getByRole('button',{name:'Tải gói kỹ thuật ZIP'}).count(),0);
+  await page.getByRole('button',{name:'Kết thúc tác vụ cục bộ'}).click();
+
+  const zip = entries => Buffer.from(zipSync(Object.fromEntries(Object.entries(entries).map(([k,v])=>[k,strToU8(v)]))));
+  const nodes=[['hostname','model','firmware'],['CORE-A','C9300-24T','17.15.6'],['FW-A','FG-201G','7.6.7']];
+  const sheet=nodes.map((row,r)=>'<row>'+row.map((v,c)=>'<c t="inlineStr" r="'+String.fromCharCode(65+c)+(r+1)+'"><is><t>'+v+'</t></is></c>').join('')+'</row>').join('');
+  const planning = zip({
+    'xl/workbook.xml':'<workbook xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><sheets><sheet name="Devices" r:id="r1"/></sheets></workbook>',
+    'xl/_rels/workbook.xml.rels':'<Relationships><Relationship Id="r1" Target="worksheets/sheet1.xml"/></Relationships>',
+    'xl/worksheets/sheet1.xml':'<worksheet><sheetData>'+sheet+'</sheetData></worksheet>'
+  });
+  const rows=['Topology','VLAN 20 USERS','VLAN 90 NATIVE','Link L1 CORE-A Gi1/0/1 FW-A port9 trunk 20,90 90','IP FW-A 20 192.0.2.1/24','IP FW-A 90 198.51.100.1/24','Path CORE-A FW-A 20'];
+  const lld=zip({'word/document.xml':'<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body>'+rows.map(v=>'<w:p><w:r><w:t>'+v+'</w:t></w:r></w:p>').join('')+'</w:body></w:document>'});
+  await fileInput.setInputFiles([{name:'ip-planning.xlsx',mimeType:'application/octet-stream',buffer:planning},{name:'lld.docx',mimeType:'application/octet-stream',buffer:lld}]);
+  await send('Tạo cấu hình theo file đính kèm');
+  const topology=await archiveFromDelivery();
+  assert.ok(topology['devices/CORE-A/02-interfaces.cli'] && topology['devices/FW-A/02-interfaces.cli']);
+  await send('Thêm VLAN 200 tên SERVER vào link L1');
+  const revised=await archiveFromDelivery();
+  assert.match(strFromU8(revised['devices/CORE-A/02-interfaces.cli']),/200/);
+  assert.match(strFromU8(revised['devices/FW-A/02-interfaces.cli']),/set vlanid 200/);
+  await page.reload();
+  await page.getByRole('button',{name:'Tải gói kỹ thuật ZIP'}).waitFor();
+  assert.equal(submitted,lastHosted,'local attachments, project baseline and topology never invoke hosted planning');
   await context.close();
-  console.log('Assistant E2E passed: local offline multi-turn baseline, VLAN and ZIP, persistence, single/batch routing, HA gates and wrong-target handling.');
+  console.log('Assistant E2E passed: local offline multi-turn baseline, VLAN and ZIP, persistence, single/batch routing, HA gates wrong-target handling, brownfield delta/rollback, locked saved baseline, XLSX/DOCX topology and scoped VLAN updates.');
 } finally {
   await browser.close();
   await new Promise((resolveClose) => server.close(resolveClose));

@@ -1,0 +1,207 @@
+import { integerInRange, validHostname } from './validator.ts';
+
+export interface NetworkNode {
+  hostname: string; model: string; version: string; build?: string; hardwareRevision?: string;
+  baseline?: string | string[]; overrides?: string; dnsTransport?: 'cleartext' | 'dot' | 'doh'; dnsServerHostnames?: string;
+}
+export interface NetworkEndpoint { host: string; port: string }
+export interface NetworkLink {
+  id: string; a: NetworkEndpoint; b: NetworkEndpoint; mode: 'access' | 'trunk'; vlans: number[]; nativeVlan?: number;
+}
+export interface NetworkHaPair {
+  a: string; b: string; groupName: string; groupId: string; heartbeat1: string; heartbeat2: string; sessionPickup: boolean;
+  priorityA?: string; priorityB?: string;
+}
+export interface NetworkIntent {
+  kind: 'network-topology'; version: 1; project?: string; nodes: NetworkNode[]; links: NetworkLink[];
+  vlans: { id: number; name: string }[]; addresses: { host: string; vlan: number; cidr: string }[];
+  ha: NetworkHaPair[]; paths: { from: string; to: string; vlan: number }[];
+}
+
+export const assistantNetworkExample = [
+  'Topology', 'Node CORE-A C9300-24T 17.15.6', 'Node FW-A FG-201G 7.6.7 3704',
+  'VLAN 20 USERS', 'VLAN 90 NATIVE', 'Link L1 CORE-A Gi1/0/1 FW-A port9 trunk 20,90 90',
+  'IP FW-A 20 192.0.2.1/24', 'IP FW-A 90 198.51.100.1/24', 'Path CORE-A FW-A 20',
+].join('\n');
+
+export const assistantNetworkHaExample = assistantNetworkExample + [
+  '', 'Node FW-B FG-201G 7.6.7 3704', 'Link L2 CORE-A Gi1/0/2 FW-B port9 trunk 20,90 90',
+  'HA FW-A FW-B EDGE 42 ha port16 on', 'Baseline FW-A standard',
+].join('\n');
+
+export function isAssistantNetworkInput(input: string) {
+  const start = input.trimStart();
+  return /^topology\s*(?:\r?\n|$)/i.test(start) ||
+    (start.startsWith('{') && /"kind"\s*:\s*"network-topology"/.test(start));
+}
+
+function fail(message: string): never { throw new Error(message); }
+
+function parseRows(text: string) {
+  let project: string | undefined;
+  const nodes: NetworkNode[] = [], vlans: unknown[] = [], links: unknown[] = [], addresses: unknown[] = [], ha: unknown[] = [], paths: unknown[] = [];
+  for (const [row, line] of text.trim().split(/\r?\n/).entries()) {
+    if (!row || !line.trim()) continue;
+    const fields = line.includes('\t') ? line.trimEnd().split('\t').map(cell => cell.trim()) : line.trim().split(/\s+/);
+    const [type, ...parts] = fields;
+    const [one, two, three, four, five, six, seven, eight] = parts;
+    switch (type.toLowerCase()) {
+      case 'node':
+        if (parts.length < 3 || parts.length > 5) break;
+        nodes.push({ hostname: one, model: two, version: three, ...(four && { build: four }), ...(five && { hardwareRevision: five }) }); continue;
+      case 'project':
+        if (!parts.length || project) break;
+        project = parts.join(' '); continue;
+      case 'baseline':
+      case 'override':
+      case 'dnstransport': {
+        if (parts.length < 2) break;
+        const node = nodes.find(item => item.hostname === one);
+        if (!node) fail(`Dòng ${row + 1} cần một node đã khai báo.`);
+        const value = parts.slice(1).join(' ');
+        if (type.toLowerCase() === 'baseline') {
+          const previous = node.baseline === undefined ? [] : [node.baseline].flat();
+          node.baseline = previous.length ? [...previous, value] : value;
+        } else if (type.toLowerCase() === 'override') {
+          node.overrides = node.overrides ? node.overrides + '; ' + value : value;
+        } else {
+          if (node.dnsTransport !== undefined || !['cleartext', 'dot', 'doh'].includes(two)) break;
+          node.dnsTransport = two as NetworkNode['dnsTransport'];
+          if (parts.length > 2) node.dnsServerHostnames = parts.slice(2).join(' ');
+        }
+        continue;
+      }
+      case 'ha':
+        if (parts.length !== 7 || !['on', 'off'].includes(seven)) break;
+        ha.push({ a: one, b: two, groupName: three, groupId: four, heartbeat1: five, heartbeat2: six, sessionPickup: seven === 'on' }); continue;
+      case 'vlan':
+        if (parts.length !== 2) break;
+        vlans.push({ id: one, name: two }); continue;
+      case 'link':
+        if (parts.length < 7 || parts.length > 8) break;
+        links.push({ id: one, a: { host: two, port: three }, b: { host: four, port: five },
+          mode: six, vlans: seven.split(','), ...(eight && { nativeVlan: eight }) }); continue;
+      case 'ip':
+        if (parts.length !== 3) break;
+        addresses.push({ host: one, vlan: two, cidr: three }); continue;
+      case 'path':
+        if (parts.length !== 3) break;
+        paths.push({ from: one, to: two, vlan: three }); continue;
+    }
+    fail(`Dòng ${row + 1} trong bảng topology cần đúng cột Node, VLAN, Link, IP, Path, HA hoặc Baseline.`);
+  }
+  return { kind: 'network-topology', version: 1, nodes, vlans, links, addresses, paths, ha, ...(project && { project }) };
+}
+
+const identifier = /^[A-Za-z0-9][A-Za-z0-9_.-]{0,31}(?![\s\S])/;
+function string(value: unknown, where: string, max = 96): string {
+  if (typeof value !== 'string' || !value || value.length > max || /[\u0000-\u001f\u007f-\u009f\u2028\u2029]/.test(value) || value !== value.trim()) {
+    fail(`Giá trị ${where} chưa hợp lệ.`);
+  }
+  return value;
+}
+
+function id(value: unknown, where: string) {
+  const selected = string(value, where);
+  return identifier.test(selected) ? selected : fail(`Dùng chữ, số, gạch nối, chấm hoặc gạch dưới cho ${where}.`);
+}
+
+function host(value: unknown) {
+  const selected = string(value, 'hostname');
+  return validHostname(selected) ? selected : fail('Hostname chưa hợp lệ trong topology.');
+}
+
+function record(value: unknown, keys: string, where: string): Record<string, unknown> {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) fail(`Thiếu đối tượng ${where}.`);
+  if (Object.keys(value).some(key => !keys.split(' ').includes(key))) fail(`Có trường chưa hỗ trợ trong ${where}. Kiểm tra lại phạm vi thiết kế.`);
+  return value as Record<string, unknown>;
+}
+
+function array(value: unknown, key: string, min: number, max: number): unknown[] {
+  if (!Array.isArray(value) || value.length < min || value.length > max) fail(`${key} cần từ ${min} đến ${max} mục.`);
+  return value;
+}
+
+function vlanId(value: unknown) {
+  if ((typeof value !== 'string' && typeof value !== 'number') || !integerInRange(String(value), 1, 4094)) fail('VLAN ID phải từ 1 đến 4094.');
+  return Number(value);
+}
+
+function endpoint(value: unknown): NetworkEndpoint {
+  const e = record(value, 'host port', 'đầu link');
+  return { host: host(e.host), port: string(e.port, 'tên cổng', 64) };
+}
+
+export function readNetworkIntent(text: string): NetworkIntent {
+  if (text.length > 512_000) fail('Bảng topology quá lớn. Tách theo phạm vi mạng.');
+  if (!isAssistantNetworkInput(text)) fail('Bắt đầu bảng bằng dòng Topology hoặc dùng JSON network-topology phiên bản 1.');
+  let source: unknown;
+  if (text.trimStart().startsWith('{')) {
+    try { source = JSON.parse(text); } catch { fail('JSON topology chưa hợp lệ.'); }
+    // Native JSON.parse keeps the last duplicate; the compiler must reject conflicting duplicate declarations.
+    const objects: (Set<string> | undefined)[] = [];
+    for (const token of text.matchAll(/"(?:\\.|[^"\\])*"(?:\s*:)?|[{}\[\]]/g)) {
+      const value = token[0];
+      if (value === '{' || value === '[') objects.push(value === '{' ? new Set() : undefined);
+      else if (value === '}' || value === ']') objects.pop();
+      else if (value.endsWith(':')) {
+        const key: string = JSON.parse(value.slice(0,-1));
+        const object = objects.at(-1);
+        if (object?.has(key)) fail('JSON topology chứa khóa lặp trong cùng một đối tượng.');
+        object?.add(key);
+      }
+    }
+  } else source = parseRows(text);
+  const obj = record(source, 'kind version project nodes links vlans addresses paths ha', 'topology');
+  if (obj.version !== 1 || obj.kind !== 'network-topology') fail('Chỉ hỗ trợ manifest network-topology phiên bản 1.');
+  const nodes = array(obj.nodes, 'nodes', 2, 64).map((node): NetworkNode => {
+    const n = record(node, 'hostname model version build hardwareRevision baseline overrides dnsTransport dnsServerHostnames', 'node');
+    const references = n.baseline === undefined ? [] : (Array.isArray(n.baseline) ? array(n.baseline, 'baseline', 1, 8) : [n.baseline]).map(raw => {
+      const value = string(raw, 'baseline', 98);
+      if (value !== 'standard' && !/^[\p{L}\p{N}][\p{L}\p{N} ._-]{0,63}@[\w.-]{1,32}$/u.test(value)) fail('Ghi rõ tên và phiên bản baseline, ví dụ BANK@1.');
+      return value;
+    });
+    if (n.dnsTransport !== undefined && n.dnsTransport !== 'cleartext' && n.dnsTransport !== 'dot' && n.dnsTransport !== 'doh') fail('DNS transport cần là cleartext, dot hoặc doh.');
+    if (n.dnsServerHostnames !== undefined && (n.dnsTransport !== 'dot' && n.dnsTransport !== 'doh')) fail('Tên máy chủ xác minh DNS cần transport dot hoặc doh.');
+    const baseline = references.length ? references.length === 1 ? references[0] : references :
+      n.overrides !== undefined || n.dnsTransport !== undefined ? 'standard' : undefined;
+    return { hostname: host(n.hostname), model: string(n.model, 'SKU'), version: string(n.version, 'firmware'),
+      ...(n.build !== undefined && { build: n.build === '' ? '' : string(n.build, 'build') }),
+      ...(n.hardwareRevision !== undefined && { hardwareRevision: string(n.hardwareRevision, 'revision') }),
+      ...(baseline && { baseline }),
+      ...(n.overrides !== undefined && { overrides: string(n.overrides, 'override', 1024) }),
+      ...(n.dnsTransport && { dnsTransport: n.dnsTransport }),
+      ...(n.dnsServerHostnames !== undefined && { dnsServerHostnames: string(n.dnsServerHostnames, 'tên máy chủ DNS') }) };
+  });
+  const vlans = array(obj.vlans, 'vlans', 1, 256).map(value => {
+    const v = record(value, 'id name', 'VLAN'); return { id: vlanId(v.id), name: id(v.name, 'tên VLAN') };
+  });
+  const links = array(obj.links, 'links', 1, 128).map((value): NetworkLink => {
+    const l = record(value, 'id a b mode vlans nativeVlan', 'link');
+    if (l.mode !== 'access' && l.mode !== 'trunk') fail('Mỗi link cần mode access hoặc trunk.');
+    return { id: id(l.id, 'link ID'), a: endpoint(l.a), b: endpoint(l.b), mode: l.mode,
+      vlans: array(l.vlans, 'VLAN của link', 1, 256).map(vlanId),
+      ...(l.nativeVlan !== undefined && { nativeVlan: vlanId(l.nativeVlan) }) };
+  });
+  const addresses = array(obj.addresses === undefined ? [] : obj.addresses, 'addresses', 0, 512).map(value => {
+    const a = record(value, 'host vlan cidr', 'IP'); return { host: host(a.host), vlan: vlanId(a.vlan), cidr: string(a.cidr, 'IP/CIDR') };
+  });
+  const ha = array(obj.ha === undefined ? [] : obj.ha, 'ha', 0, 16).map((value): NetworkHaPair => {
+    const pair = record(value, 'a b groupName groupId heartbeat1 heartbeat2 sessionPickup priorityA priorityB', 'cặp FGCP HA');
+    const number = (value: unknown, max: number) => {
+      if ((typeof value !== 'string' && typeof value !== 'number') || !integerInRange(String(value), 0, max)) fail('Group ID hoặc priority FGCP ngoài phạm vi.');
+      return String(value);
+    };
+    if (typeof pair.sessionPickup !== 'boolean') fail('Khai báo bật/tắt sessionPickup cho cặp HA.');
+    return { a: host(pair.a), b: host(pair.b), groupName: id(pair.groupName, 'tên cụm FGCP'), groupId: number(pair.groupId, 1023),
+      heartbeat1: id(pair.heartbeat1, 'heartbeat 1'), heartbeat2: id(pair.heartbeat2, 'heartbeat 2'), sessionPickup: pair.sessionPickup,
+      ...(pair.priorityA !== undefined && { priorityA: number(pair.priorityA, 255) }),
+      ...(pair.priorityB !== undefined && { priorityB: number(pair.priorityB, 255) }) };
+  });
+  const paths = array(obj.paths === undefined ? [] : obj.paths, 'paths', 0, 256).map(value => {
+    const p = record(value, 'from to vlan', 'path'); return { from: host(p.from), to: host(p.to), vlan: vlanId(p.vlan) };
+  });
+  const project = obj.project === undefined ? undefined : string(obj.project, 'tên dự án', 64);
+  if (project && !/^[\p{L}\p{N}][\p{L}\p{N} ._-]*$/u.test(project)) fail('Tên dự án chưa hợp lệ.');
+  return { kind: 'network-topology', version: 1, nodes, vlans, links, addresses, paths, ha, ...(project && {project}) };
+}

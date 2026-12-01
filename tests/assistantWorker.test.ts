@@ -152,9 +152,19 @@ test('authorized assistant turn validates Cloudflare Access JWT and uses statele
       assert.equal((await invalid.json() as { plan?: unknown }).plan, undefined);
     }
 
+    providerResponse = { status: 'completed', output: [message(JSON.stringify(question))] };
+    Object.assign(env, { ASSISTANT_COMPLEX_MODEL: 'deepseek-v4-pro' });
+    assert.equal((await send('Thiết kế HA cho FG-201G')).status, 200);
+    assert.equal(providerBody?.model, 'deepseek-v4-pro');
+    assert.deepEqual(providerBody?.reasoning, { effort: 'high' });
+    assert.equal((await send('Đổi hostname')).status, 200);
+    assert.equal(providerBody?.model, 'deepseek-flash');
+
     const before = providerCalls;
     assert.equal((await send('set password sample-fixture')).status, 400);
     assert.equal((await send('Đổi hostname', { currentDesign: { platform: { alias: 'set password sample-fixture' } } })).status, 400);
+    assert.equal((await send('Đổi hostname', { catalogCandidates: [{ nested: { psk: 'example' } }] })).status, 400);
+    assert.equal((await send('PSK: EXAMPLE')).status, 400);
     assert.equal(providerCalls, before);
   } finally {
     globalThis.fetch = originalFetch;

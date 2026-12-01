@@ -1,0 +1,93 @@
+# Làm việc với Network Config Assistant
+
+Mở chat, mô tả việc cần làm rồi chọn **Tạo / cập nhật CLI**. Có thể dùng nút mẫu để thử trực tiếp với địa chỉ tài liệu. Mọi gói ZIP là hồ sơ để kỹ sư rà soát và áp dụng theo quy trình vận hành. Ứng dụng tạo tệp trong trình duyệt.
+
+## Thay đổi trên thiết bị đang chạy
+
+Đính kèm `running-config.cfg` và nhắn **“Đổi timeout 10 phút cho FortiGate 201G chạy FortiOS 7.6.7 theo running-config đính kèm”**. Assistant có thể đọc hostname từ cấu hình nguồn. Bản trích tối thiểu cho ví dụ này là
+
+```text
+config system global
+    set hostname "FW-HQ"
+    set admintimeout 5
+end
+```
+
+Gói thành công chứa delta đổi timeout thành 10, rollback về 5, precheck, verification và báo cáo liên kết từng giá trị với dòng nguồn. Trường đã đúng được ghi trong báo cáo. Nếu cần đối chiếu tuân thủ, dùng dòng đầu `Compliance FG-201G FortiOS 7.6.7 hostname FW-HQ` rồi ghi các trường đích ở dòng kế. Chế độ này chỉ xuất báo cáo.
+
+Adapter brownfield hiểu các trường được mô tả trong bảng dưới. Thiết bị phải khớp catalog và có dữ liệu hiện trạng đủ để đảo thay đổi. Giữ nguyên cấu trúc stanza của các trường đã trích. Nếu parser phát hiện thông tin xác thực, dùng bản trích đã bỏ các dòng chứa bí mật. Báo cáo ghi các dòng ngoài phạm vi phân tích.
+
+| Nền tảng | Trường hỗ trợ trong delta |
+| --- | --- |
+| FortiOS | Hostname, admin timeout, múi giờ có ánh xạ, TLS quản trị, DNS chính/phụ và hai slot NTP trong cấu hình tương thích |
+| IOS, IOS XE, NX-OS | Hostname và timeout console/VTY cho dải line mà adapter nhận diện được |
+| Junos | Hostname ở dạng `set system host-name` |
+
+## Lưu và dùng lại baseline
+
+Gửi một lượt để lưu bản đã duyệt trên trình duyệt đang dùng.
+
+```text
+Lưu baseline BANK@1 [project]
+Dự án BANK
+FG-201G FortiOS 7.6.7 hostname FW-HQ
+Timeout 10 phút
+Khóa idleMinutes
+```
+
+Áp dụng cho thiết bị khác cùng SKU/release bằng một lượt mới.
+
+```text
+Thiết bị mới FG-201G FortiOS 7.6.7 hostname FW-DR
+Dự án BANK
+Dùng baseline dự án
+```
+
+Có thể chỉ định `Dùng baseline BANK@1` và thêm override từng trường ở các dòng sau. `Danh sách baseline` liệt kê những bản đã lưu. Các lớp vendor, personal, project, device và giá trị ở yêu cầu hiện tại có thứ tự ưu tiên tăng dần. Trường khóa và hai giá trị khác nhau ở cùng mức ưu tiên tạo xung đột. Mỗi phiên bản đã lưu có nội dung bất biến.
+
+## Topology, bảng planning và cụm HA
+
+Có thể dán bảng sau vào chat hoặc đính kèm TSV, Excel và LLD Word chứa các hàng dữ liệu. Nút **Topology nhiều thiết bị** có ví dụ hoàn chỉnh.
+
+```text
+Topology
+Node CORE-A C9300-24T 17.15.6
+Node FW-A FG-201G 7.6.7 3704
+VLAN 20 USERS
+VLAN 90 NATIVE
+Link L1 CORE-A Gi1/0/1 FW-A port9 trunk 20,90 90
+IP FW-A 20 192.0.2.1/24
+IP FW-A 90 198.51.100.1/24
+Path CORE-A FW-A 20
+```
+
+Assistant đối chiếu hai đầu link, port theo SKU, access/native/tagged VLAN, IP/subnet, đường VLAN được yêu cầu và vòng L2 trong phạm vi khai báo. Kết quả có thư mục theo hostname, manifest, nguồn catalog và hồ sơ kiểm tra. Với topology đã có, thử **“Thêm VLAN 200 tên SERVER vào link L1”**. Có thể chỉ định hai hostname khi giữa chúng có một đường trunk xác định được.
+
+Excel nhận bảng nhiều sheet theo các cột `hostname/model/firmware`, `vlan id/name`, `link id/host a/port a/host b/port b/mode/allowed vlans/native vlan` và `hostname/vlan id/cidr`. Có thể đổi thứ tự cột. Word nhận đoạn văn hoặc bảng chứa các bản ghi có cấu trúc trên. Khi tài liệu có sơ đồ nhúng, công thức, cột lạ hoặc dữ liệu chưa ánh xạ, dùng bảng giá trị thể hiện rõ các liên kết và kiểm tra thông báo trong chat.
+
+Để mở rộng ví dụ thành FortiGate HA, dùng mẫu **Cụm HA và Cisco Core**. Tên hai node, heartbeat, hai port đấu xuống core và IP dùng chung phải được khai báo rõ. Gói chuẩn bị HA trả các tệp đã đủ điều kiện ở từng giai đoạn. Nếu cần xác minh console, đính kèm `FW-A.prep.txt`, `FW-B.prep.txt` hoặc `FW-B.primary.txt` theo hostname và vai trò đang quan sát. Chỉ xác nhận sau khi thực sự kiểm tra các điều kiện được liệt kê. CLI dùng chung được đặt theo Primary đã xác minh.
+
+## Route, policy và WAN
+
+Trên FortiGate vật lý standalone dùng FortiOS 7.6.7, mẫu **Route và policy** nhận static route IPv4, address object, firewall policy và interface SNAT. Phần khai báo interface cung cấp subnet dùng để kiểm tra next-hop. Trước khi áp dụng, đối chiếu IP/cổng thực tế, ID, thứ tự rule và chế độ NAT với precheck.
+
+Mẫu **SD-WAN** nhận zone, thành viên, gateway, address và rule chọn thứ tự đường truyền. Mẫu **VPN IKEv2** tạo hồ sơ Phase 1/2 với peer, proposal, nhóm DH/PFS và traffic selector. PSK được nhập trên console theo quy trình quản lý bí mật. Gói VPN xuất bản review Markdown.
+
+## Di trú một số trường đã xác định
+
+Đính kèm `source.cfg` và `destination.cfg`, ghi rõ trường cần chuyển.
+
+```text
+Migration
+Nguồn C9300-24T 17.15.6 hostname CORE-OLD
+Đích C9300-24T 17.15.6 hostname CORE-NEW
+Chuyển timeout console
+```
+
+Assistant đọc nguồn, kiểm tra adapter tương ứng, tạo delta cho đích và lấy giá trị rollback từ chính đích. Qua hai nền tảng khác nhau, phạm vi hiện có gồm hostname và timeout console/VTY giữa IOS và NX-OS có ngữ nghĩa tương ứng. Việc chuyển routing, policy hoặc toàn bộ cấu hình cần adapter riêng.
+
+## Dữ liệu và mức kiểm chứng
+
+Tệp đính kèm được đọc trên trình duyệt. Lịch sử có thể lưu kết quả biên dịch và thiết kế topology đã được nhận diện. Khi tải lại trang có thể cần đính kèm lại dữ liệu console hoặc hiện trạng. **Kết thúc tác vụ cục bộ** giải phóng tệp khỏi tác vụ hiện tại. Với chat tự do trên bản hosted, thông tin gửi đến provider theo thông báo tại ô nhập. Benchmark và E2E của dự án kiểm tra luồng tạo tệp, không xác minh trạng thái hoặc hành vi của thiết bị thật.
+
+Hai mẫu routing có phạm vi riêng. Mẫu eBGP hỗ trợ FG-201G 7.6.7 với một IPv4 neighbor trực tiếp trong VRF 0. Mẫu OSPFv2 hỗ trợ C9300-24T 17.15.6 với một SVI. Khi câu đầu chưa xác định thiết bị mới, Assistant trả bản review. Có thể bổ sung ngay trong lượt sau, ví dụ **“Thiết bị mới, trên port9 192.0.2.1/24 VRF 0”** cho eBGP. Với topology dùng baseline dự án, thêm các dòng `Project BANK` và `Baseline FW-A BANK@1` vào bảng. Baseline dùng chung của FGCP được gắn với thành viên đại diện trong thiết kế và xuất theo Primary đã xác minh.

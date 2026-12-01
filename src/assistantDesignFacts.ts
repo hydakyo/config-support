@@ -1,7 +1,7 @@
 import type { AssistantPlan, AssistantWorkspacePatch } from './assistantContract.ts';
 import type { WorkspaceDraft } from './draft.ts';
 import { evaluateWorkspace } from './evaluateWorkspace.ts';
-import { readInterfaceEntries } from './interfaceEntryDraft.ts';
+import { readInterfaceEntries, readAssistantSwitchRows } from './interfaceEntryDraft.ts';
 import type { DeviceInput } from './model.ts';
 import type { SwitchBatchWorkspace } from './switchFleet.ts';
 import { parseCidr } from './validator.ts';
@@ -115,4 +115,106 @@ export function checkAssistantDesignFacts(plan: AssistantPlan, turns: readonly s
       return `Bạn cho biết IP/CIDR quản trị của ${row.hostname} hoặc dải IP có prefix nhé.`;
     }
   }
+}
+
+// Provider fields that designate physical resources must come from this request or
+// the same existing row. A catalog match proves existence, not the user's choice.
+export function checkAssistantNetworkIntent(plan: AssistantPlan, turns: readonly string[], workspace: WorkspaceDraft, bound: boolean, batch?: SwitchBatchWorkspace) {
+  const text = turns.join(' ').normalize('NFD').replace(/[\u0300-\u036f]/g, '').replace(/đ/gi, 'd');
+  const mentioned = (value: string) => {
+    if (word(quote(value)).test(text)) return true;
+    if (/^\d+$/.test(value)) return new RegExp('\\bvlan\\s*' + value + '(?![\\d.])', 'i').test(text);
+    return false;
+  };
+  const patch = plan.workspacePatch;
+  const prior = bound && sameTarget(patch.device, workspace.project.device) ? workspace.project : undefined;
+  const old = prior?.deployment;
+  if (patch.deployment === null && old && !/\b(?:standalone|doc lap|go (?:ha|stack)|bo (?:ha|stack))\b/i.test(text)) {
+    return 'Thiết kế đang có topology. Bạn muốn giữ topology hiện tại hay chuyển sang standalone?';
+  }
+  if (patch.deployment) {
+    if (old?.kind !== patch.deployment.kind && !/\b(?:ha|fgcp|fortilink|active[ /-]passive|du phong|cluster(?:xl)?|stack(?:wise)?|virtual chassis|irf|mlag|mclag|vpc|vsf|vsx|single[ -]ip)\b/i.test(text)) return 'Bạn muốn dùng topology nào cho thiết bị?';
+    const role = (key: string) => /^(?:groupId|groupName|domainId|clusterId|controlPort|statePort|wanPort|lanPort|heartbeat[12]|management[AB]|gateway[AB]|syncAddress[AB])$/.test(key);
+    for (const [key, value] of Object.entries(patch.deployment)) {
+      if (!role(key) || typeof value !== 'string' || !value) continue;
+      const existing = old?.kind === patch.deployment.kind ? (old as unknown as Record<string, unknown>)[key] : undefined;
+      if (existing !== value && !mentioned(value)) return 'Bạn cung cấp giá trị ' + key + ' cho topology ' + patch.deployment.kind + ' nhé.';
+    }
+  }
+  const check = (values: string[], existing: string[], subject: string) => {
+    for (const item of values) if (item && !existing.some(old => old.toLowerCase() === item.toLowerCase()) && !mentioned(item)) {
+      return 'Bạn xác nhận ' + subject + ' (' + item + ') cần dùng cho yêu cầu này nhé.';
+    }
+  };
+  for (const row of patch.physical ?? []) {
+    const question = check([row.port], prior?.physical.map(before => before.port) ?? [], 'cổng vật lý');
+    if (question) return question;
+  }
+  for (const row of patch.aggregates ?? []) {
+    const before = prior?.aggregates.find(item => item.name === row.name);
+    const question = check([row.name, ...row.members], before ? [before.name, ...before.members] : [], 'tên và cổng thành viên LACP');
+    if (question) return question;
+  }
+  for (const row of patch.vlans ?? []) {
+    const before = prior?.vlans.find(item => item.name === row.name);
+    const question = check([row.name, row.parent, row.vlanId], before ? [before.name, before.parent, before.vlanId] : [], 'tên VLAN, VLAN ID và cổng cha');
+    if (question) return question;
+  }
+  for (const [key, value] of Object.entries(patch.platform ?? {})) {
+    // Structured adapter strings may contain multiple rows. Ground every IPv4 address
+    // against the explicit request or the same field of this device.
+    for (const match of value.matchAll(/(?<![.\d])(\d+(?:\.\d+){3})(?:\/(\d+))?(?![.\d/])/g)) {
+      const ip = match[0];
+      if (!mentioned(ip) && !word(quote(ip)).test(prior?.platform?.[key] ?? '')) return 'Bạn cho biết địa chỉ ' + ip + ' cho trường ' + key + ' nhé.';
+    }
+  }
+  const template = plan.switchBatchPatch?.template;
+  const existingTemplate = template?.name ? batch?.templates.find(t => t.name.toLowerCase() === template.name!.toLowerCase())
+    : batch?.templates.length === 1 ? batch.templates[0] : undefined;
+  const previousWorkspace = template ? existingTemplate?.workspace : prior ? workspace : undefined;
+  const switchRows = template?.switchRows ?? patch.values?.['switch-rows'];
+  if (switchRows) {
+    const before = readInterfaceEntries(previousWorkspace?.values ?? {})['switch-rows'] ?? [];
+    for (const row of readAssistantSwitchRows(switchRows)) {
+      const previous = before.find(oldRow => oldRow.type === row.type && (row.type === 'port'
+        ? oldRow.portsA === row.portsA && oldRow.portsB === row.portsB : oldRow.id === row.id));
+      if (row.type === 'vlan' && check([row.id, row.name], previous ? [previous.id, previous.name] : [], 'ID và tên VLAN')) return 'Bạn cung cấp rõ VLAN ID và tên VLAN cần tạo nhé.';
+      for (const ports of [row.portsA, row.portsB].filter(Boolean)) {
+        if (previous && (ports === previous.portsA || ports === previous.portsB)) continue;
+        const portPattern = /[a-z]/i.test(ports) ? word(quote(ports))
+          : new RegExp('(?:\\b(?:cong|ports?|member[s]?|interface[s]?)\\s*[:=]?\\s*|\\b(?:node|member)\\s+[ab]\\s+)' + quote(ports) + '(?![\\d+./-])', 'i');
+        if (!portPattern.test(text)) return 'Bạn cung cấp cổng hoặc dải cổng của dòng switch để xác định port membership nhé.';
+      }
+      if (row.membership) {
+        const previousIds = previous?.membership ? [previous.membership.vlanId, ...previous.membership.taggedIds] : [];
+        if (check([row.membership.vlanId, ...row.membership.taggedIds], previousIds, 'VLAN membership')) return 'Bạn xác nhận VLAN access/native/tagged cho cổng hoặc LAG nhé.';
+      }
+    }
+  }
+  for (const row of patch.vlans ?? []) {
+    const clauses = text.split(/(?=\bvlan\s*\d)|[.;\n]|(?=\b(?:heartbeat|lacp|aggregate)\b)/i);
+    for (const clause of clauses.filter(clause => new RegExp('^vlan\\s*' + quote(row.vlanId) + '(?![\\d.])', 'i').test(clause))) {
+      const statedParent = /\b(?:tren|parent|on)\s+(?:cong\s+|interface\s+)?([a-z][a-z0-9_./-]*)/i.exec(clause)?.[1];
+      if (statedParent && statedParent.toLowerCase() !== row.parent.toLowerCase()) return 'Cổng cha của VLAN ' + row.vlanId + ' trong thiết kế khác cổng đã yêu cầu.';
+    }
+  }
+}
+
+// Verify semantic objects from the compiled candidate. A port ID, group ID or IP
+// octet cannot satisfy a missing VLAN with the same number.
+export function checkCompiledVlanCoverage(turns: readonly string[], workspace: WorkspaceDraft): string | undefined {
+  const wanted = new Set(turns.flatMap(text => [...text.matchAll(/\bVLAN\s*(\d{1,4})(?![.\d])/gi)].map(hit => hit[1])));
+  if (!wanted.size) return;
+  const { resolved, result } = evaluateWorkspace(workspace);
+  const present = new Set([...resolved.vlans.map(row => row.vlanId), ...(result.switching?.vlans ?? []).map(row => row.id)]);
+  const edits = readInterfaceEntries(workspace.values);
+  for (const row of edits['switch-rows'] ?? []) if (row.type === 'vlan') present.add(row.id);
+  for (const row of edits['fortigate-rows'] ?? []) if (row.row.type === 'vlan') present.add(row.row.vlanId);
+  for (const key of ['panos-rows', 'routed-rows', 'gaia-cluster-rows', 'srx-cluster-rows'] as const) {
+    for (const row of edits[key] ?? []) if (row.kind === 'vlan') present.add(row.tag);
+  }
+  // Several topology compilers emit native VLAN objects without exposing switching.
+  const text = [...result.previewBlocks.map(block => block.cli), ...result.files.filter(file => file.name.endsWith('.cli')).map(file => file.text)].join('\n');
+  for (const hit of text.matchAll(/^\s*(?:vlan\s+|set vlanid\s+|encapsulation dot1[qQ]\s+|set vlans \S+ vlan-id\s+)(\d+)\s*(?:$|\n)/gim)) present.add(hit[1]);
+  for (const id of wanted) if (!present.has(id)) return 'Kế hoạch chưa ánh xạ VLAN ' + id + ' vào cấu hình đã biên dịch. Bạn cho biết tên và cổng hoặc đối tượng cần gán.';
 }

@@ -2,10 +2,12 @@ import { assistantResponseSchema, type AssistantPlan } from './assistantContract
 import { readAssistantSwitchRows, readInterfaceEntries } from './interfaceEntryDraft.ts';
 
 const commandLine = /^\s*(?:config(?:ure)?\s|show\s|set\s|unset\s|edit\s|delete\s|next\s*$|end\s*$|interface\s+[\w/.-]+\s*$|router\s|vlan\s+[\d,-]+\s*$|system-view\s*$|undo\s|commit\s*$|ip address\s)/i;
+const namedCredential = /(?:\b(?:psk(?:secret)?|pre[- ]shared[- ]key|api[-_ ]key|client[-_ ]secret|private[-_ ]key|auth[-_ ]token|bearer)\b(?:\s*[:=]\s*|\s+)["']?[^\s,;"']+|\b(?:password|passwd|secret|community)\s+["']?[^\s,;"']+|(?:mật khẩu|khóa bí mật|khoá bí mật)\s*(?::|=|là)\s*\S+)/i;
+const credentialKey = /^(?:password|passwd|secret|token|api[_-]?key|client[_-]?secret|private[_-]?key|psk(?:secret)?|community)$/i;
 const credentialText = /-----BEGIN [A-Z ]*PRIVATE KEY-----|\b(?:set\s+(?:admin-)?(?:password|passwd|secret|token|community|psksecret)|(?:password|passwd|secret|token|api[_ -]?key|private[_ -]?key|community)\s*[:=]|snmp-server\s+community|enable\s+secret|username\s+\S+\s+(?:privilege\s+\d+\s+)?(?:password|secret))\s*["']?[^\s"']+/i;
 
 export function looksLikeConfiguration(text: string) {
-  if (credentialText.test(text)) return true;
+  if (credentialText.test(text) || namedCredential.test(text)) return true;
   return text.split(/\r?\n/).filter((line) => commandLine.test(line)).length >= 3;
 }
 
@@ -16,7 +18,10 @@ export function containsConfigurationText(value: unknown): boolean {
     const item = pending.pop();
     if (typeof item === 'string' && looksLikeConfiguration(item)) return true;
     if (item && typeof item === 'object') {
-      for (const nested of Object.values(item)) pending.push(nested);
+      for (const [key, nested] of Object.entries(item)) {
+        if (credentialKey.test(key) && nested !== null && nested !== '') return true;
+        pending.push(nested);
+      }
     }
   }
   return false;

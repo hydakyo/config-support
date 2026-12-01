@@ -115,6 +115,13 @@ function readSwitchRows(value: unknown): SwitchDesignRow[] {
   });
 }
 
+// Conversational rows are addressed by VLAN, port range or LAG. Editor keys belong to the browser draft.
+export function readAssistantSwitchRows(value: unknown): SwitchDesignRow[] {
+  const indexed = rows(value, "dòng switch của trợ lý", (item) => record(item, "dòng switch của trợ lý"))
+    .map((row, key) => ({ ...row, key, membership: row.type === "vlan" ? null : row.membership }));
+  return readSwitchRows(indexed);
+}
+
 function readSanAliases(value: unknown): SanAliasEntry[] {
   return editorRows(value, "alias SAN", "id", (row, id) => ({ id, name: input(row, "name"),
     role: option(row, "role", ["", "initiator", "target"]), a: input(row, "a"), b: input(row, "b") }));

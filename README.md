@@ -1,6 +1,12 @@
-# Network Baseline Config Generator
+# Network Config Assistant
 
-Công cụ soạn baseline khuyến nghị và cấu hình cổng cho thiết bị mạng mới. Chọn đúng hãng, model và phiên bản OS trong wizard để xuất CLI, lệnh kiểm tra chỉ đọc và checklist. Đối chiếu các giá trị khuyến nghị với thiết kế mạng và hoàn thành thiết lập truy cập ban đầu trước khi nạp cấu hình.
+Mở ứng dụng và nhập thiết bị, baseline và thay đổi cần làm vào chat. Assistant tra SKU, OS và build trong catalog. Khi một model có nhiều firmware hoặc revision phù hợp, bạn trả lời ngay trong cuộc trò chuyện. Sau khi đủ dữ liệu, bộ sinh cấu hình của model tạo CLI, lệnh kiểm tra và các tệp review đủ điều kiện xuất.
+
+Ví dụ với một FortiGate mới, nhập **“Tạo baseline FortiGate 201G, FortiOS 7.6.7, hostname FW-LAB, múi giờ Việt Nam, timeout 10 phút, NTP 192.0.2.10.”**. Tiếp theo, nhập **“Thêm VLAN 20 tên USERS trên port19, IP 192.0.2.1/24.”** hoặc **“Đổi timeout 15 phút.”**. Mở **Tải gói review ZIP** để lấy các tệp theo kết quả kiểm tra. Một khối CLI có thể đang chờ xác minh trên thiết bị trước khi xuất.
+
+- **Chat cục bộ.** Mẫu baseline mặc định theo catalog nhận model, phiên bản và hostname. Với FortiGate, có thể ghi đè timeout, múi giờ, NTP và khai báo VLAN kèm cổng cha và IP/CIDR theo ví dụ. Các bước này chạy được khi mở trực tiếp `dist/index.html`.
+- **Baseline dán vào chat.** Với FortiGate, đặt model/firmware trước một khối `config system global` kết thúc bằng `end`. Bộ đọc cục bộ hỗ trợ `hostname`, `admintimeout`, múi giờ UTC/Việt Nam và lựa chọn TLS quản trị 1.2 + 1.3. Chỉ các thông số đã đọc mới vào hội thoại. Nếu gặp lệnh khác, trường trùng hoặc dữ liệu xác thực, cả khối được từ chối.
+- **Thiết kế tự do và switch hàng loạt.** Trên bản trực tuyến đã cấu hình Cloudflare Access và DeepSeek, nhập topology, VLAN, cổng hoặc danh sách switch trong một tin nhắn. Ví dụ **“Tạo hai switch C1000-24T-4G-L 15.2(7)E14. VLAN quản trị 20 tên MGMT, access cổng 1–12 vào VLAN 20. SW-01 dùng 192.0.2.11/24 và SW-02 dùng 192.0.2.12/24.”**. Việc sinh CLI giới hạn theo các chức năng mà bộ sinh của từng model hỗ trợ. Wizard tiếp tục dùng được để chỉnh chi tiết và ghi nhận kiểm tra trên thiết bị.
 
 ## Cấu hình hàng loạt cho switch
 
@@ -115,7 +121,7 @@ Với FG-90G/91G, chọn Rev1 hoặc Rev2 theo kết quả `get hardware status`
 
 ## Mở ứng dụng
 
-Mở **`dist/index.html`** bằng Chrome hoặc Edge để dùng wizard chi tiết khi offline. Chế độ chat chỉ hoạt động trên `https://config.kelvin.io.vn` sau khi Cloudflare Access và khóa DeepSeek được cấu hình. Bản nháp chat, lịch sử và thiết kế lưu trong IndexedDB của trình duyệt; chúng không được tải lên ứng dụng. Sinh và kiểm tra CLI vẫn dùng engine cục bộ trong trình duyệt.
+Mở **`dist/index.html`** bằng Chrome hoặc Edge để dùng chat cục bộ và wizard khi offline. Chat sử dụng DeepSeek hoạt động trên `https://config.kelvin.io.vn` sau khi Cloudflare Access và khóa DeepSeek được cấu hình. Bản nháp chat, lịch sử và thiết kế lưu trong IndexedDB của trình duyệt; chúng không được tải lên ứng dụng. Sinh và kiểm tra CLI vẫn dùng engine cục bộ trong trình duyệt.
 
 Standalone là lựa chọn mặc định. Sau khi nhập hostname và chọn đúng model/firmware, sao chép baseline trong **Xem trước** hoặc bấm **Đến Review** để tải tệp. Khi chọn HA, Stack, vPC hoặc kiểu triển khai khác, bấm **Đến Interfaces** để đi thẳng tới sơ đồ, kết nối và vai trò. **Xem trước** và **Review & Export** đưa về trường có lỗi hoặc bước xác minh còn thiếu.
 
@@ -498,7 +504,7 @@ Trước khi cho team sử dụng, cấu hình các mục sau trong Cloudflare:
 3. Thêm `DEEPSEEK_API_KEY` dưới dạng **secret** của Pages Production. Không đặt khóa trong `wrangler.jsonc`, biến `vars`, mã trình duyệt, `.dev.vars` đã commit hoặc thư mục `dist`.
 4. Giữ `ASSISTANT_APP_ORIGIN=https://config.kelvin.io.vn` trong `wrangler.jsonc`. API chỉ nhận request cùng origin, kiểm tra chữ ký RS256, issuer, AUD và thời hạn JWT của Access, rồi áp dụng giới hạn 10 lượt/phút trên mỗi danh tính.
 
-Khi người dùng gửi yêu cầu chat, DeepSeek nhận tối đa 20 lượt tin nhắn gần nhất cùng model/catalog và thiết kế mạng hiện tại. Dữ liệu có thể gồm hostname, IP, VLAN, cổng, baseline và các dòng thiết kế; giao diện chặn mẫu password/API key, CLI và kết quả console. Không gửi CLI đã sinh, kết quả `show`, hoặc thông tin xác minh phần cứng. Worker không ghi nội dung chat vào log hay lưu thiết kế phía máy chủ; lịch sử và bản nháp nằm trong IndexedDB trên trình duyệt. Yêu cầu DeepSeek dùng Responses API với structured JSON và `store:false`; sinh CLI và kiểm tra theo model vẫn do engine hiện tại thực hiện trong trình duyệt. [DeepSeek · Responses API](https://api-docs.deepseek.com/api/create-response/) · [Cloudflare · Access JWT validation](https://developers.cloudflare.com/cloudflare-one/access-controls/applications/http-apps/authorization-cookie/validating-json/)
+Với yêu cầu cần xử lý trực tuyến, DeepSeek nhận tối đa 20 tin nhắn gần nhất trong giới hạn dung lượng cùng model/catalog và thiết kế mạng hiện tại. Dữ liệu có thể gồm hostname, IP, VLAN, cổng, baseline và các dòng thiết kế; giao diện kiểm tra các mẫu thông tin xác thực và CLI trước khi gửi. Với khối baseline FortiOS được hỗ trợ, ứng dụng chỉ lưu các thông số thiết kế đã đọc. Các thông số này có thể nằm trong ngữ cảnh của lượt trực tuyến sau. Không gửi CLI đã sinh, kết quả `show`, hoặc thông tin xác minh phần cứng. Worker không ghi nội dung chat vào log hay lưu thiết kế phía máy chủ; lịch sử và bản nháp nằm trong IndexedDB trên trình duyệt. Yêu cầu DeepSeek dùng Responses API với structured JSON và `store:false`; sinh CLI và kiểm tra theo model vẫn do engine hiện tại thực hiện trong trình duyệt. [DeepSeek · Responses API](https://api-docs.deepseek.com/api/create-response/) · [Cloudflare · Access JWT validation](https://developers.cloudflare.com/cloudflare-one/access-controls/applications/http-apps/authorization-cookie/validating-json/)
 
 Giới hạn của Rate Limiting API là gần đúng theo từng Cloudflare location; có thể vượt ngưỡng trong thời gian bộ đếm cập nhật. [Cloudflare · Rate Limiting](https://developers.cloudflare.com/workers/runtime-apis/bindings/rate-limit/)
 

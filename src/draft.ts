@@ -34,6 +34,8 @@ const deviceReviews = new Set([
   "routingIntent", "auditSyslog", "dhcpDownloads", ...sanReviewFields,
 ]);
 
+export function isDeviceReviewField(key: string) { return deviceReviews.has(key); }
+
 type CleanupSelection = Pick<FactoryCleanupInput, "policyIds" | "dhcpIds" | "addressNames" | "helperIds">;
 type DraftFortiRecheck = { tables: FortiRecheckTable[]; references?: FortiRefTarget[]; networkOnly?: true };
 type DraftProject = Pick<ProjectInput, "device" | "deployment" | "profile" | "baseline" | "physical" | "aggregates" | "vlans" | "platform"> & {

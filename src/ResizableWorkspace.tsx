@@ -1,10 +1,9 @@
 import { useRef, useState, type CSSProperties, type ReactNode } from 'react';
 
-const defaultShare = 71.4;
 const minShare = 20;
 const maxShare = 80;
 
-export default function ResizableWorkspace({ children }: { children: [ReactNode, ReactNode] }) {
+export default function ResizableWorkspace({ children, defaultShare = 71.4 }: { children: [ReactNode, ReactNode]; defaultShare?: number }) {
   const layout = useRef<HTMLDivElement>(null);
   const [share, setShare] = useState(defaultShare);
   const [dragging, setDragging] = useState(false);

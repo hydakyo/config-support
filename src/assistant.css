@@ -24,12 +24,8 @@
 .assistant-panel-heading { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 13px 17px; border-bottom: 1px solid var(--border); flex: 0 0 auto; }
 .assistant-panel-heading h2 { font-size: 1.03rem; letter-spacing: -.02em; }
 .assistant-panel-heading p { margin-top: 3px; color: var(--muted); font-size: .76rem; }
-.assistant-target { display: flex; align-items: center; padding: 3px; background: #edf1f7; border-radius: 8px; }
-.assistant-target button { min-height: 31px; padding: 5px 10px; border: 0; border-radius: 6px; color: #4f5f76; background: transparent; font-size: .76rem; font-weight: 650; white-space: nowrap; }
-.assistant-target button[aria-pressed="true"] { background: white; color: #1d4fbc; box-shadow: 0 1px 4px #142b471a; }
 .assistant-chat-scroll { display: flex; flex: 1; min-height: 0; flex-direction: column; gap: 10px; overflow: auto; overscroll-behavior: contain; padding: 16px clamp(14px, 1.7vw, 24px); }
 .assistant-welcome { display: grid; align-content: center; justify-items: start; gap: 10px; flex: 1; width: min(100%, 720px); margin-inline: auto; padding: clamp(14px, 3vw, 34px); }
-.assistant-eyebrow { color: #3560ae; font-size: .7rem; font-weight: 750; letter-spacing: .11em; }
 .assistant-welcome h3 { font-size: clamp(1.3rem, 2vw, 1.8rem); letter-spacing: -.035em; }
 .assistant-welcome p { max-width: 650px; color: var(--muted); font-size: .88rem; line-height: 1.55; }
 .assistant-welcome button { min-height: 37px; padding: 7px 12px; color: #254477; background: #f7f9fd; border: 1px solid #ccd8ea; border-radius: 7px; font-size: .79rem; font-weight: 650; text-align: left; }
@@ -75,7 +71,6 @@
   .assistant-heading { align-items: flex-start; }
   .assistant-heading-actions { max-width: 53%; }
   .assistant-session-label { display: none; }
-  .assistant-target button { padding-inline: 7px; font-size: .7rem; }
   .assistant-panel-heading { padding-inline: 12px; }
   .assistant-panel-heading p { max-width: 36vw; }
 }
@@ -93,10 +88,11 @@
   .assistant-chat-scroll { min-height: 220px; }
   .assistant-panel-heading { align-items: flex-start; flex-direction: column; }
   .assistant-panel-heading p { max-width: none; }
-  .assistant-target { width: 100%; }
-  .assistant-target button { flex: 1; }
   .assistant-message { max-width: 100%; }
   .assistant-composer-footer { align-items: flex-end; }
   .assistant-preview { min-height: 55dvh; max-height: 78dvh; }
   .assistant-preview-body { min-height: 45dvh; }
 }
+
+.assistant-review-download { display: flex; justify-content: flex-end; margin-bottom: 8px; }
+.assistant-review-download .button { min-height: 32px; font-size: .75rem; }

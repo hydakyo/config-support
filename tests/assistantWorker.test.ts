@@ -1,6 +1,11 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import assistantWorker from '../src/assistantWorker.ts';
+import { readAssistantPlan } from '../src/assistantPlanValidation.ts';
+import { applyAssistantWorkspacePatch } from '../src/assistantPatch.ts';
+import { evaluateWorkspace } from '../src/evaluateWorkspace.ts';
+import { assistantResponseSchema } from '../src/assistantContract.ts';
+import { encodeAssistantTurn, assistantTurnLimits } from '../src/assistantTurn.ts';
 
 function urlsafe(bytes: Uint8Array) {
   return btoa(Array.from(bytes, (value) => String.fromCharCode(value)).join(''))
@@ -57,6 +62,11 @@ test('authorized assistant turn validates Cloudflare Access JWT and uses statele
     exp: now + 300, iat: now, sub: 'user-123', email: 'network@example.com' }, pair.privateKey);
   const originalFetch = globalThis.fetch;
   let providerBody: Record<string, unknown> | undefined;
+  const validPlan = { message: 'Đã tạo bản thiết kế.', clarifications: [], assumptions: [],
+    workspacePatch: { device: { hostname: 'SW-LAB' } } };
+  const message = (text: string) => ({ type: 'message', status: 'completed', role: 'assistant', content: [{ type: 'output_text', text }] });
+  let providerResponse: unknown = { status: 'completed', output: [message(JSON.stringify(validPlan))] };
+  let providerCalls = 0;
   globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
     const address = String(input);
     if (address.endsWith('/cdn-cgi/access/certs')) {
@@ -65,22 +75,23 @@ test('authorized assistant turn validates Cloudflare Access JWT and uses statele
     }
     assert.equal(address, 'https://api.deepseek.com/responses');
     providerBody = JSON.parse(String(init?.body)) as Record<string, unknown>;
-    return Response.json({ status: 'completed', output: [{ type: 'message', content: [{ type: 'output_text', text: JSON.stringify({
-      message: 'Đã tạo bản thiết kế.', clarifications: [], assumptions: [], workspacePatch: {},
-    }) }] }] });
+    providerCalls++;
+    return Response.json(providerResponse);
   }) as typeof fetch;
 
+  const env = {
+    ASSETS: { fetch: async () => new Response('asset') }, ASSISTANT_APP_ORIGIN: 'https://config.test',
+    ACCESS_TEAM_DOMAIN: 'https://example.cloudflareaccess.com',
+    ACCESS_AUD: 'app-aud', ACCESS_ALLOWED_EMAILS: 'network@example.com', DEEPSEEK_API_KEY: 'test-secret',
+    ASSISTANT_RATE_LIMITER: { limit: async () => ({ success: true }) },
+  };
+  const send = (content: string, context: Record<string, unknown> = { target: 'device' }) => assistantWorker.fetch(new Request('https://config.test/api/assistant/turn', {
+    method: 'POST', headers: { origin: 'https://config.test', 'content-type': 'application/json',
+      'cf-access-jwt-assertion': token },
+    body: encodeAssistantTurn([{ role: 'user', content }], context),
+  }), env);
   try {
-    const response = await assistantWorker.fetch(new Request('https://config.test/api/assistant/turn', {
-      method: 'POST', headers: { origin: 'https://config.test', 'content-type': 'application/json',
-        'cf-access-jwt-assertion': token },
-      body: JSON.stringify({ messages: [{ role: 'user', content: 'FortiGate 200F' }], context: { target: 'device' } }),
-    }), {
-      ASSETS: { fetch: async () => new Response('asset') }, ASSISTANT_APP_ORIGIN: 'https://config.test',
-      ACCESS_TEAM_DOMAIN: 'https://example.cloudflareaccess.com',
-      ACCESS_AUD: 'app-aud', ACCESS_ALLOWED_EMAILS: 'network@example.com', DEEPSEEK_API_KEY: 'test-secret',
-      ASSISTANT_RATE_LIMITER: { limit: async () => ({ success: true }) },
-    });
+    const response = await send('FortiGate 200F');
     assert.equal(response.status, 200);
     assert.equal((await response.json() as { plan: { message: string } }).plan.message, 'Đã tạo bản thiết kế.');
     assert.equal(providerBody?.model, 'deepseek-flash');
@@ -88,7 +99,80 @@ test('authorized assistant turn validates Cloudflare Access JWT and uses statele
     assert.deepEqual(providerBody?.reasoning, { effort: 'none' });
     assert.equal(providerBody?.temperature, 0.2);
     assert.equal(providerBody?.instructions && String(providerBody.instructions).includes('cổng'), true);
+    assert.deepEqual(providerBody?.text, { format: { type: 'json_schema', name: 'network_config_assistant_plan', schema: assistantResponseSchema } });
+    const input = providerBody?.input as Array<{ role: string; content: string }>;
+    assert.equal(input[0].role, 'user');
+    assert.match(input[0].content, /"target":"device"/);
+    assert.deepEqual(input.slice(1), [{ role: 'user', content: 'FortiGate 200F' }]);
+    assert.ok(!String(providerBody?.instructions).includes('"target":"device"'));
+
+    const cisco = { vendor: 'cisco', model: 'C1000-24T-4G-L', version: '15.2(7)E14', build: '', hostname: 'SW-LAB' };
+    const switchRows = [
+      { type: 'vlan', id: '20', name: 'USERS', portsA: '', portsB: '', lacp: '' },
+      { type: 'port', id: '', name: '', portsA: '1', portsB: '', lacp: '',
+        membership: { mode: 'access', vlanId: '20', taggedIds: [], tagNative: false } },
+    ];
+    const switchPlan = { ...validPlan, workspacePatch: { device: cisco, values: { 'switch-rows': switchRows } } };
+    providerResponse = { status: 'completed', output: [message(JSON.stringify(switchPlan))] };
+    const proposed = await send('C1000-24T-4G-L, IOS 15.2(7)E14, hostname SW-LAB, VLAN 20 USERS, cổng 1 access VLAN 20');
+    assert.equal(proposed.status, 200, 'provider switch rows must not require local editor keys');
+    const parsed = readAssistantPlan((await proposed.json() as { plan: unknown }).plan);
+    assert.ok(parsed);
+    const applied = applyAssistantWorkspacePatch({
+      project: { device: { vendor: 'fortinet', model: 'FG-201G', version: '7.6.7', build: '3704', hostname: '' },
+        profile: 'standard', baseline: {}, physical: [], aggregates: [], vlans: [] }, values: {},
+    }, parsed.workspacePatch);
+    assert.equal(applied.rejected, false);
+    const cli = evaluateWorkspace(applied.workspace).result.previewBlocks.find(({ file }) => file === '02-interfaces.cli')?.cli;
+    assert.match(cli ?? '', /vlan 20[\s\S]*?name USERS/);
+    assert.match(cli ?? '', /interface Gi1\/0\/1[\s\S]*?switchport access vlan 20/);
+
+    const question = { message: 'Cần biết phiên bản đang chạy.', clarifications: ['Thiết bị đang chạy firmware nào?'],
+      assumptions: [], workspacePatch: {} };
+    providerResponse = { status: 'completed', output: [message(JSON.stringify(question))] };
+    const clarification = await send('Cấu hình baseline FortiGate 201G');
+    assert.equal(clarification.status, 200);
+    assert.deepEqual(readAssistantPlan((await clarification.json() as { plan: unknown }).plan), question);
+
+    for (const bad of [
+      { status: 'incomplete', output: [message(JSON.stringify(validPlan))] },
+      { status: 'completed', output: [{ ...message(JSON.stringify(validPlan)), status: 'incomplete' }] },
+      { status: 'completed', output: [{ type: 'reasoning', content: [ { type: 'output_text', text: JSON.stringify(validPlan) } ] }] },
+      { status: 'completed', output: [message('{"message":')] },
+      { status: 'completed', output: [message(JSON.stringify({ ...validPlan, workspacePatch: { vlans: { id: '10' } } }))] },
+      { status: 'completed', output: [message(JSON.stringify({ ...validPlan, workspacePatch: { values: { 'switch-rows': [{}] } } }))] },
+      { status: 'completed', output: [message(JSON.stringify({ ...validPlan, workspacePatch: { madeUpField: '10' } }))] },
+      { status: 'completed', output: [message(JSON.stringify({ ...validPlan, message: 'set password sample-fixture' }))] },
+      { status: 'completed', output: [message(JSON.stringify({ ...validPlan, workspacePatch: { platform: { alias: 'set password sample-fixture' } } }))] },
+      { status: 'completed', output: [message(' '.repeat(140_000) + JSON.stringify(validPlan))] },
+    ]) {
+      providerResponse = bad;
+      const invalid = await send('Đổi hostname SW-LAB');
+      assert.equal(invalid.status, 502);
+      assert.equal((await invalid.json() as { plan?: unknown }).plan, undefined);
+    }
+
+    const before = providerCalls;
+    assert.equal((await send('set password sample-fixture')).status, 400);
+    assert.equal((await send('Đổi hostname', { currentDesign: { platform: { alias: 'set password sample-fixture' } } })).status, 400);
+    assert.equal(providerCalls, before);
   } finally {
     globalThis.fetch = originalFetch;
   }
+});
+
+test('chat packing respects worker UTF-8 budgets and retains the newest user turn intact', () => {
+  const messages = Array.from({ length: 22 }, (_, i) => ({
+    role: (i % 2 ? 'user' : 'assistant') as 'user' | 'assistant', content: `${i} ${'ệ'.repeat(3_200)}`,
+  }));
+  const context = { descriptions: 'ả'.repeat(9_000) };
+  const encoded = encodeAssistantTurn(messages, context);
+  const parsed = JSON.parse(encoded);
+  assert.ok(Buffer.byteLength(encoded) <= assistantTurnLimits.bodyBytes);
+  assert.ok(parsed.messages.length < 20);
+  assert.equal(parsed.messages[0].role, 'user');
+  assert.deepEqual(parsed.messages, messages.slice(-parsed.messages.length));
+  assert.deepEqual(parsed.context, context);
+  assert.throws(() => encodeAssistantTurn([{ role: 'user', content: 'x'.repeat(8_001) }], {}), /8.000/);
+  assert.throws(() => encodeAssistantTurn([{ role: 'user', content: 'ệ'.repeat(8_000) }], { rows: 'ệ'.repeat(15_000) }), /dung lượng/);
 });

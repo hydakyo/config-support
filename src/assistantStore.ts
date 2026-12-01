@@ -1,6 +1,12 @@
 import type { AssistantMessage } from './assistantContract.ts';
 
+export interface AssistantProgress {
+  deviceIdentified: boolean;
+  pendingFrom?: string;
+  localBaselinePending?: boolean;
+}
 export interface AssistantSessionRecord {
+  progress?: AssistantProgress;
   id: string;
   title: string;
   createdAt: number;

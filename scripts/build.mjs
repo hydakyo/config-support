@@ -36,7 +36,7 @@ const html = `<!doctype html>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta http-equiv="Content-Security-Policy" content="${csp}">
-  <title>Network Baseline Config Generator</title>
+  <title>Network Config Assistant</title>
   <style>${css}</style>
 </head>
 <body>

@@ -7,11 +7,13 @@ import type { WorkspaceDraft } from './draft';
 
 export default function Root() {
   const [mode, setMode] = useState<'assistant' | 'single' | 'batch'>('assistant');
+  const [fromEditor, setFromEditor] = useState<'device' | 'switch-batch'>();
+  function returnToChat() { setFromEditor(mode === 'batch' ? 'switch-batch' : 'device'); setMode('assistant'); }
   const [workspace, setWorkspace] = useState<WorkspaceDraft>(() => ({ project: structuredClone(initialProject), values: {} }));
   const [batch, setBatch] = useState(emptySwitchBatch);
-  if (mode === 'assistant') return <AssistantView workspace={workspace} setWorkspace={setWorkspace} batch={batch} setBatch={setBatch}
+  if (mode === 'assistant') return <AssistantView fromEditor={fromEditor} workspace={workspace} setWorkspace={setWorkspace} batch={batch} setBatch={setBatch}
     onOpenWizard={() => setMode('single')} onOpenBatch={() => setMode('batch')} />;
   return mode === 'single'
-    ? <App workspace={workspace} onWorkspaceChange={setWorkspace} onOpenBatch={() => setMode('batch')} onOpenAssistant={() => setMode('assistant')} />
-    : <SwitchFleet batch={batch} setBatch={setBatch} source={workspace} close={() => setMode('single')} onOpenAssistant={() => setMode('assistant')} />;
+    ? <App workspace={workspace} onWorkspaceChange={setWorkspace} onOpenBatch={() => setMode('batch')} onOpenAssistant={returnToChat} />
+    : <SwitchFleet batch={batch} setBatch={setBatch} source={workspace} close={() => setMode('single')} onOpenAssistant={returnToChat} />;
 }

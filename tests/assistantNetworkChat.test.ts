@@ -1,9 +1,10 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import type { AssistantPlan } from '../src/assistantContract.ts';
+import type { AssistantEditQuotes, AssistantEgressQuotes, AssistantLinkQuotes, AssistantPlan } from '../src/assistantContract.ts';
 import { interpretTopologyAmendment, runAssistantDesignTurn } from '../src/assistantEngineer.ts';
 import { runAssistantNetwork } from '../src/assistantNetwork.ts';
-import { assistantNetworkExample, readNetworkIntent } from '../src/assistantNetworkInput.ts';
+import { groundedNetworkChat, requestedNetworkChat } from '../src/assistantNetworkChat.ts';
+import { assistantNetworkExample, assistantNetworkHaExample, assistantNetworkHaLacpExample, readNetworkIntent } from '../src/assistantNetworkInput.ts';
 import { readAssistantPlan } from '../src/assistantPlanValidation.ts';
 import { readBranchCli } from '../src/assistantServiceReadback.ts';
 import type { AssistantProgress } from '../src/assistantStore.ts';
@@ -25,6 +26,14 @@ const turn = (turns: string[]) => ({ text: turns.at(-1)!, turns, requestMessages
   target: 'device' as const, progress: { deviceIdentified: false }, hold: 'r0', localOnly: false, offline: false });
 const plan = (excerpts: string[]): AssistantPlan => ({ message: 'Đã trích topology.', assumptions: [], clarifications: [],
   workspacePatch: {}, topologyPlan: { evidence: excerpts } });
+const freeLink: AssistantLinkQuotes = {
+  source: 'Mã link EDGE-A, trunk mang VLAN 20,90 native VLAN 90 chạy từ phía FW-A dùng cổng port9 sang bên CORE-A lấy cổng Gi1/0/1',
+  a: 'FW-A dùng cổng port9', b: 'CORE-A lấy cổng Gi1/0/1', traffic: 'trunk mang VLAN 20,90 native VLAN 90', id: 'Mã link EDGE-A',
+};
+const otherEvidence = evidence.filter((_, index) => index !== 2);
+const freeRequest = [...otherEvidence, freeLink.source].join('. ') + '.';
+const linkPlan = (links = [freeLink], excerpts = otherEvidence): AssistantPlan => ({ ...plan(excerpts),
+  topologyPlan: { evidence: excerpts, links } });
 
 function topologyThread() {
   const turns: string[] = [];
@@ -96,6 +105,101 @@ test('hosted topology extraction accepts verbatim evidence and holds inventions 
     assert.equal(result.progress.delivery, undefined);
     assert.equal(result.progress.pendingFrom, 'r0');
   }
+});
+
+test('the hosted planner routes a free-form link into the topology compiler with or without the topology preamble', async () => {
+  const interleaved = { ...freeLink, source: `${freeLink.id}, ${freeLink.a} nối với ${freeLink.b}, ${freeLink.traffic}` };
+  const otherOrder = freeRequest.replace(freeLink.source, interleaved.source);
+  assert.equal(requestedNetworkChat(otherOrder), false);
+  for (const [request, link] of [[freeRequest, freeLink], [preamble + freeRequest, freeLink], [otherOrder, interleaved]] as const) {
+    const result = await runAssistantDesignTurn(turn([request]), async (messages, context) => {
+      assert.equal(messages.at(-1)?.content, request);
+      assert.equal(context.currentDesign, undefined);
+      return readAssistantPlan(linkPlan([link]))!;
+    });
+    const delivery = result.progress.delivery;
+    assert.ok(delivery?.topology, result.message);
+    assert.deepEqual(readNetworkIntent(delivery.topology).links, [{ id: 'EDGE-A', a: { host: 'FW-A', port: 'port9' },
+      b: { host: 'CORE-A', port: 'Gi1/0/1' }, mode: 'trunk', vlans: [20, 90], nativeVlan: 90 }]);
+    assert.match(delivery.files.find(f => f.name === 'devices/CORE-A/02-interfaces.cli')?.text ?? '', /interface Gi1\/0\/1[\s\S]*native vlan 90/);
+    assert.match(delivery.files.find(f => f.name === 'devices/FW-A/02-interfaces.cli')?.text ?? '', /set interface "port9"\s+set vlanid 20/);
+    assert.equal(result.progress.pendingFrom, undefined);
+  }
+});
+
+test('a grounded link with a missing release is retained across a short offline answer', async () => {
+  const chat = topologyThread();
+  const missing = otherEvidence.map(part => part.replace(' 17.15.6', ''));
+  const initial = await chat([...missing, freeLink.source].join('. '), async () => linkPlan([freeLink], missing));
+  assert.match(initial.message, /CORE-A.*phiên bản/);
+  assert.equal(initial.progress.networkChat?.draft.links[0]?.id, 'EDGE-A');
+  const ready = await chat('17.15.6');
+  assert.ok(ready.progress.delivery?.topology, ready.message);
+  assert.match(ready.progress.delivery.files.find(f => f.name === '02-Cabling.md')?.text ?? '', /EDGE-A \| FW-A \| port9 \| CORE-A \| Gi1\/0\/1/);
+});
+
+test('an unreadable provider link is repaired once using the original public request', async () => {
+  const first = { ...plan([...otherEvidence, freeLink.source]), message: 'FIRST_PROPOSAL_ONLY' };
+  let calls = 0;
+  const result = await runAssistantDesignTurn(turn([freeRequest]), async (messages, context) => {
+    calls++;
+    assert.deepEqual(messages.map(message => message.content), [freeRequest]);
+    assert.doesNotMatch(JSON.stringify(context), /FIRST_PROPOSAL_ONLY/);
+    if (calls === 1) return first;
+    assert.deepEqual(Reflect.get(context, 'topologyContext'), { retryEvidence: true });
+    assert.equal(calls, 2);
+    return linkPlan();
+  });
+  assert.ok(result.progress.delivery?.topology, result.message);
+  assert.equal(calls, 2);
+  const stale = await runAssistantDesignTurn(turn([freeRequest]), async () => first);
+  assert.equal(stale.progress.delivery, undefined);
+  assert.match(stale.message, /Chưa ánh xạ đầy đủ/);
+});
+
+test('link claims reject invented or relocated fields, omitted qualifiers, overlap and mixed plan shapes', async () => {
+  const extraPort = 'FW-A dùng cổng port10';
+  const ambiguous = { ...freeLink, source: freeLink.source.replace(' sang bên ', ` và ${extraPort} sang bên `) };
+  const unrelated = { ...freeLink, source: [freeLink.traffic, freeLink.a, freeLink.b, freeLink.id].join(', ') };
+  const cases = [
+    [freeRequest, linkPlan([{ ...freeLink, a: extraPort }]), /chưa khớp với cụm từ gốc/],
+    [freeRequest, linkPlan([{ ...freeLink, traffic: 'trunk mang VLAN 20,90' }]), /còn yêu cầu chưa được đọc/],
+    [freeRequest, linkPlan([{ ...freeLink, id: undefined }]), /còn yêu cầu chưa được đọc/],
+    [freeRequest, linkPlan([{ ...freeLink, a: 'cổng port9' }]), /quan hệ đấu nối|mỗi đầu/],
+    [freeRequest, linkPlan([freeLink], [...otherEvidence, freeLink.a]), /dùng chung một phần trích dẫn/],
+    [freeRequest, linkPlan([freeLink, freeLink]), /hai cách đọc/],
+    [freeRequest.replace(freeLink.source, ambiguous.source), linkPlan([ambiguous]), /còn yêu cầu chưa được đọc/],
+    [freeRequest.replace(freeLink.source, unrelated.source), linkPlan([unrelated]), /quan hệ đấu nối/],
+    [freeRequest + ' Bật STP.', linkPlan(), /dữ kiện topology chưa được ánh xạ/],
+  ] as const;
+  for (const [request, response, reason] of cases) {
+    let calls = 0;
+    const result = await runAssistantDesignTurn(turn([request]), async () => { calls++; return response; });
+    assert.match(result.message, reason);
+    assert.equal(result.progress.delivery, undefined);
+    assert.equal(calls, 2);
+  }
+  assert.equal(readAssistantPlan({ ...linkPlan(), topologyPlan: { ...linkPlan().topologyPlan, kind: 'fortigate-ha' } }), undefined);
+  assert.equal(readAssistantPlan(linkPlan([{ ...freeLink, source: 'x'.repeat(513) }])), undefined);
+  assert.equal(readAssistantPlan(linkPlan([{ ...freeLink, b: 'set description\nedit "test"\nnext' }])), undefined);
+});
+
+test('the HA LACP chat example expands the VLAN range, preserves an explicit exception and previews both endpoints', async () => {
+  const result = await topologyThread()(assistantNetworkHaLacpExample);
+  const delivery = result.progress.delivery;
+  assert.ok(delivery?.topology, result.message);
+  const intent = readNetworkIntent(delivery.topology);
+  assert.deepEqual(intent.links.map(({ vlans }) => vlans), Array.from({ length: 2 }, () => [...Array.from({ length: 20 }, (_, i) => i + 20), 90]));
+  assert.deepEqual(intent.addresses.find(a => a.vlan === 20), { host: 'FW-A', vlan: 20, cidr: '10.1.120.1/24' });
+  assert.equal(intent.addresses.find(a => a.vlan === 39)?.cidr, '10.1.39.1/24');
+  const cli = delivery.previewFiles?.find(f => f.name === 'clusters/FW-A--FW-B/02-interfaces.cli')?.text ?? '';
+  assert.equal((cli.match(/\bset vlanid\b/g) ?? []).length, 20);
+  assert.match(cli, /edit "USERS"[\s\S]*?set interface "FABRIC"\s+set vlanid 20\s+set mode static\s+set ip 10\.1\.120\.1/);
+  const switching = delivery.previewFiles?.find(f => f.name === 'devices/CORE-A/02-interfaces.cli')?.text ?? '';
+  assert.match(switching, /channel-group 1 mode active/);
+  assert.match(switching, /channel-group 2 mode active/);
+  assert.match(delivery.files.find(f => f.name === '02-Cabling.md')?.text ?? '', /L2\/2 \| FW-B \| port2 \| CORE-A \| Gi1\/0\/4/);
+  assert.ok(!delivery.files.some(f => f.name.endsWith('.cli')));
 });
 
 test('a topology holds separate device identities and fills each missing link and VLAN value from short replies', async () => {
@@ -400,4 +504,292 @@ test('DeepSeek evidence for branch routing cannot change NAT, omit a policy or d
     assert.match(held.message, expected);
     assert.equal(held.progress.delivery, undefined);
   }
+});
+
+const branchSdwan = [
+  'WAN FW-A port19 IP 203.0.113.2/29 gateway 203.0.113.1',
+  'WAN fw-a PORT20 IP 198.18.1.2/29 gateway 198.18.1.1',
+  'Trên FW-A dùng SD-WAN zone INTERNET, ưu tiên port19 rồi port20, ping 203.0.113.10 và 203.0.113.11, route mặc định',
+  'Trên FW-A cho phép HTTPS từ VLAN 20 tới 198.18.2.20 qua zone INTERNET NAT bật policy 77',
+];
+
+test('one short WAN gateway reply completes the SD-WAN, HA, LACP and VLAN design retained in chat', async () => {
+  const chat = topologyThread();
+  const clauses = branchSdwan.map(clause => clause.replace(' gateway 198.18.1.1', ''));
+  const question = await chat(assistantNetworkHaLacpExample + ' ' + clauses.join('. ') + '.');
+  assert.match(question.message, /Gateway WAN của FW-A port20 \(198\.18\.1\.2\/29\)/);
+  assert.equal(question.progress.delivery, undefined);
+  const wrong = await chat('198.18.2.1');
+  assert.match(wrong.message, /gateway IPv4 là một host khác trong cùng subnet WAN/);
+  const finished = await chat('198.18.1.1');
+  const delivery = finished.progress.delivery;
+  assert.ok(delivery?.topology, finished.message);
+  const intent = readNetworkIntent(delivery.topology);
+  assert.equal(intent.vlans.length, 21);
+  assert.equal(intent.uplinks?.[1].gateway, '198.18.1.1');
+  assert.equal(intent.sdwan?.[0].routeId, 1);
+  assert.match(delivery.previewFiles?.find(file => file.name.endsWith('-services.cli'))!.text ?? '', /set priority-members 1 2[\s\S]*set sdwan-zone "INTERNET"[\s\S]*edit 77[\s\S]*set dstintf "INTERNET"/);
+  assert.ok(delivery.files.every(file => !file.name.endsWith('-services.cli')));
+});
+
+test('hosted topology evidence grounds SD-WAN member order, probe addresses and actual policy egress', async () => {
+  const text = preamble + 'Nhờ chuẩn bị theo mô tả dưới đây. ' + freeRequest + ' ' + branchSdwan.join('. ') + '.';
+  const exactEvidence = [...otherEvidence, ...branchSdwan];
+  const accepted = await runAssistantDesignTurn(turn([text]), async () => linkPlan([freeLink], exactEvidence));
+  assert.ok(accepted.progress.delivery?.topology, accepted.message);
+  const cli = accepted.progress.delivery?.files.find(file => file.name === serviceFile)?.text ?? '';
+  assert.match(cli, /set interface "port19"[\s\S]*set interface "port20"[\s\S]*set priority-members 1 2[\s\S]*set dstintf "INTERNET"/);
+  for (const supplied of [
+    exactEvidence.filter(clause => !clause.includes('SD-WAN')),
+    exactEvidence.map(clause => clause.replace('port19 rồi port20', 'port20 rồi port19')),
+    exactEvidence.map(clause => clause.replace('203.0.113.11, route', '203.0.113.12, route')),
+  ]) {
+    const refused = await runAssistantDesignTurn(turn([text]), async () => linkPlan([freeLink], supplied));
+    assert.match(refused.message, /chưa được ánh xạ|chưa khớp với cụm từ gốc/);
+    assert.equal(refused.progress.delivery, undefined);
+  }
+});
+
+const editableSdwanHa = assistantNetworkHaExample +
+  '\nWAN FW-A port19 203.0.113.2/29 gateway 203.0.113.1\nWAN FW-A 20 198.18.1.2/29 gateway 198.18.1.1' +
+  '\nSD-WAN FW-A INTERNET port19,port20 203.0.113.10,203.0.113.11 70\nEgress FW-A 77 20 HTTPS 198.18.3.20/32 INTERNET accept on';
+
+test('a single HA amendment changes both ISP addressing and the SD-WAN design in the requested order', () => {
+  const original = runLocalConversationTurn(editableSdwanHa, [], workspace, false)!;
+  const edit = [
+    'Đổi IP và gateway WAN dự phòng trên FW-B sang 198.18.2.2/29 gateway 198.18.2.1',
+    'Đặt 20 làm đường chính SD-WAN trên FW-B',
+    'Đổi gateway WAN dự phòng thành 203.0.113.3',
+    'Đổi đích ping SD-WAN trên FW-A thành 203.0.113.12 và 203.0.113.13',
+    'Đổi tên zone SD-WAN thành EDGE-INET',
+  ].join(', rồi ');
+  const amended = runLocalConversationTurn(edit, [], workspace, false, original)!;
+  assert.notEqual(amended.topology, original.topology, amended.summary);
+  const before = readNetworkIntent(original.topology!), after = readNetworkIntent(amended.topology!);
+  assert.deepEqual(after.links, before.links);
+  assert.deepEqual(after.ha, before.ha);
+  assert.deepEqual(after.uplinks?.map(({ cidr, gateway }) => [cidr, gateway]), [['203.0.113.2/29', '203.0.113.3'], ['198.18.2.2/29', '198.18.2.1']]);
+  assert.deepEqual(after.sdwan, [{ host: 'FW-A', zone: 'EDGE-INET', members: ['port20','port19'], probes: ['203.0.113.12','203.0.113.13'], routeId: 70 }]);
+  assert.deepEqual(after.egressPolicies, before.egressPolicies?.map(policy => ({ ...policy, port: 'EDGE-INET' })));
+  const cli = amended.previewFiles?.find(file => file.name.endsWith('-services.cli'))?.text ?? '';
+  assert.match(cli, /edit 1\s+set interface "port20"\s+set zone "EDGE-INET"\s+set gateway 198\.18\.2\.1[\s\S]*edit 2\s+set interface "port19"\s+set zone "EDGE-INET"\s+set gateway 203\.0\.113\.3/);
+  assert.match(cli, /set sdwan-zone "EDGE-INET"[\s\S]*edit 77[\s\S]*set dstintf "EDGE-INET"/);
+  assert.ok(amended.files.every(file => !file.name.endsWith('-services.cli')));
+});
+
+test('short replies bind WAN by host and port and keep a later valid probe answer when an earlier gateway fails', () => {
+  const original = runLocalConversationTurn(editableSdwanHa, [], workspace, false)!;
+  const edit = (text: string, prior: typeof original) => runLocalConversationTurn(text, [], workspace, false, JSON.parse(JSON.stringify(prior)))!;
+  const question = edit('Đổi gateway WAN. Đổi đích ping SD-WAN.', original);
+  assert.match(question.summary, /FW-A\/FW-B \/ port19, FW-A\/FW-B \/ port20/);
+  assert.match(edit('FW-B', question).summary, /Câu trả lời chưa khớp/);
+  const next = edit('FW-B / port20 nhé', question);
+  assert.match(next.summary, /next-hop IPv4 mới cho WAN port20 trên FW-A\/FW-B/);
+  const probes = edit('198.18.2.1', next);
+  assert.match(probes.summary, /đích ping mới/);
+  const retry = edit('203.0.113.12 và 203.0.113.13', probes);
+  assert.match(retry.summary, /port20.*gateway cùng subnet[\s\S]*next-hop IPv4 mới cho WAN port20/);
+  assert.equal(retry.topology, original.topology);
+  assert.deepEqual(retry.files, []);
+  assert.equal(retry.topologyAmendment?.question.kind, 'value');
+  const complete = edit('Gateway 198.18.1.3', retry);
+  assert.equal(complete.topologyAmendment, undefined, complete.summary);
+  const intent = readNetworkIntent(complete.topology!);
+  assert.deepEqual(intent.uplinks?.map(uplink => uplink.gateway), ['203.0.113.1','198.18.1.3']);
+  assert.deepEqual(intent.sdwan?.[0].probes, ['203.0.113.12','203.0.113.13']);
+});
+
+test('contradictory or out-of-scope SD-WAN edits keep the previous design without releasing edited CLI', () => {
+  const original = runLocalConversationTurn(editableSdwanHa, [], workspace, false)!;
+  for (const [request, message] of [
+    ['Đặt port21 làm đường chính SD-WAN', /dùng hai cổng port19 và port20/],
+    ['Đổi tên zone SD-WAN thành lan', /trùng tên interface hoặc tên dành riêng/],
+    ['Đổi đích ping SD-WAN thành 192.0.2.20', /ping health-check.*connected USERS qua USERS/],
+    ['Đổi gateway WAN dự phòng thành 198.18.1.3. Đổi gateway WAN port20 thành 198.18.1.4.', /hai giá trị next-hop IPv4/],
+    ['Đổi cổng ra policy 77 sang INTERNET. Đổi tên zone SD-WAN thành EDGE-INET.', /Policy 77.*cần zone SD-WAN/],
+  ] as const) {
+    const result = runLocalConversationTurn(request, [], workspace, false, original)!;
+    assert.match(result.summary, message);
+    assert.equal(result.topology, original.topology);
+    assert.deepEqual(result.files, []);
+    assert.equal(result.previewFiles, undefined);
+  }
+});
+
+test('a hosted SD-WAN amendment grounds role and values without passing the previous topology to DeepSeek', async () => {
+  const clauses = ['Đổi gateway WAN dự phòng trên FW-B sang 198.18.1.3', 'Đặt port20 làm đường chính SD-WAN trên FW-B'];
+  const content = 'Nhờ bạn cập nhật bản nháp này theo các mục sau: ' + clauses.join('. ') + '.';
+  const message = { id: 'sdwan-edit', role: 'user' as const, content, createdAt: 1 };
+  const source = editableSdwanHa + '\nProject BRANCH-LOCAL-ONLY';
+  const changed = readNetworkIntent(await interpretTopologyAmendment(source, message, async (messages, context) => {
+    assert.deepEqual(messages, [message]);
+    assert.deepEqual(context, { topologyContext: { amendment: true } });
+    return plan(clauses.toReversed());
+  }));
+  assert.equal(changed.project, 'BRANCH-LOCAL-ONLY');
+  assert.equal(changed.uplinks?.[1].gateway, '198.18.1.3');
+  assert.deepEqual(changed.sdwan?.[0].members, ['port20','port19']);
+  await assert.rejects(interpretTopologyAmendment(source, message, async () => plan(clauses.slice(0, 1))), /chưa được đối chiếu/);
+  await assert.rejects(interpretTopologyAmendment(source, message, async () => plan(clauses.map(clause => clause.replace('dự phòng', 'chính')))), /chưa khớp với cụm từ gốc/);
+});
+
+const freeEgressEdits: AssistantEditQuotes[] = [
+  { source: 'Để 198.18.1.3 làm gateway cho cổng port20 ở FW-B', action: 'Để', field: 'gateway', object: 'cổng port20', device: 'ở FW-B', value: '198.18.1.3' },
+  { source: 'Ở FW-B, cho port20 làm đường chính trong SD-WAN', action: 'cho', field: 'làm đường chính', object: 'SD-WAN', device: 'Ở FW-B', value: 'port20' },
+  { source: 'Với policy 77, đích đổi thành 198.18.3.21', action: 'đổi', field: 'đích', object: 'policy 77', value: '198.18.3.21' },
+];
+const quotedEditPlan = (edits: AssistantEditQuotes[], evidence: string[] = []): AssistantPlan => ({
+  ...plan(evidence), topologyPlan: { edits, evidence },
+});
+
+test('one bounded retry extracts grounded edit components when the first planner quotes use an unrecognized word order', async () => {
+  const plain = 'Đổi tên zone SD-WAN thành EDGE-INET';
+  const content = [...freeEgressEdits.map(edit => edit.source), plain].join('. ') + '.';
+  const message = { id: 'natural-edit', role: 'user' as const, content, createdAt: 0 };
+  const seen: object[] = [];
+  const edited = await interpretTopologyAmendment(editableSdwanHa + '\nProject PRIVATE-TOPOLOGY', message, async (messages, context) => {
+    assert.deepEqual(messages, [message]);
+    seen.push(context);
+    if (seen.length === 1) return plan([...freeEgressEdits.map(edit => edit.source), plain]);
+    return { ...quotedEditPlan(freeEgressEdits.toReversed(), [plain]), clarifications: ['Cần xác định cổng của WAN dự phòng.'] };
+  });
+  assert.deepEqual(seen, [{ topologyContext: { amendment: true } }, { topologyContext: { amendment: true, retryEvidence: true } }]);
+  const active = readNetworkIntent(edited);
+  assert.equal(active.project, 'PRIVATE-TOPOLOGY');
+  assert.equal(active.uplinks?.[1].gateway, '198.18.1.3');
+  assert.deepEqual(active.sdwan?.[0].members, ['port20', 'port19']);
+  assert.deepEqual(active.egressPolicies?.[0], { host: 'FW-A', id: 77, sourceVlan: 20, service: 'HTTPS', destination: '198.18.3.21/32', port: 'EDGE-INET', action: 'accept', nat: true });
+  assert.match(runAssistantNetwork(edited).previewFiles?.find(file => file.name.endsWith('-services.cli'))?.text ?? '',
+    /set interface "port20"\s+set zone "EDGE-INET"\s+set gateway 198\.18\.1\.3[\s\S]*set dstintf "EDGE-INET"/);
+});
+
+test('an edit with no new value keeps the matched WAN and asks only for that value', async () => {
+  const edit = { source: 'Ở FW-B, gateway của WAN dự phòng sửa giúp tôi', device: 'Ở FW-B', field: 'gateway', object: 'WAN dự phòng', action: 'sửa' };
+  const message = { id: 'value-question', role: 'user' as const, content: edit.source, createdAt: 0 };
+  let called = 0;
+  await assert.rejects(() => interpretTopologyAmendment(editableSdwanHa, message, async () => {
+    called++;
+    return quotedEditPlan([edit]);
+  }), /next-hop IPv4 mới cho WAN port20 trên FW-A\/FW-B/);
+  assert.equal(called, 1, 'a real missing value is asked locally without re-planning');
+});
+
+test('grounded edit fields keep routing, NAT and service changes bound to the same existing firewall', async () => {
+  const edits = [
+    { source: 'Trên FW-A, next-hop của route mặc định đổi sang 203.0.113.3', action: 'đổi', field: 'next-hop', object: 'route mặc định', device: 'Trên FW-A', value: '203.0.113.3' },
+    { source: 'Với policy 77 ở FW-A, tắt NAT', action: 'tắt', field: 'NAT', object: 'policy 77', device: 'ở FW-A' },
+    { source: 'Đặt DNS làm dịch vụ của policy 77 trên FW-A', action: 'Đặt', field: 'dịch vụ', object: 'policy 77', device: 'trên FW-A', value: 'DNS' },
+  ];
+  const edited = readNetworkIntent(await interpretTopologyAmendment(editableBranch,
+    { id: 'route-and-policy-edit', role: 'user', createdAt: 0, content: edits.map(edit => edit.source).join('. ') }, async () => quotedEditPlan(edits)));
+  assert.equal(edited.staticRoutes?.[0].gateway, '203.0.113.3');
+  assert.equal(edited.egressPolicies?.[0].nat, false);
+  assert.equal(edited.egressPolicies?.[0].service, 'DNS');
+  assert.equal(edited.egressPolicies?.[0].port, 'port19');
+});
+
+test('typed topology edits hold cross-clause values, negated changes, overlapping quotes and old values', async () => {
+  const [gateway, priority, policy] = freeEgressEdits;
+  const original = freeEgressEdits.map(edit => edit.source).join('. ');
+  const old = { source: 'Gateway 198.18.1.1 của WAN dự phòng trên FW-B đổi', device: 'trên FW-B', field: 'Gateway', object: 'WAN dự phòng', action: 'đổi', value: '198.18.1.1' };
+  const conditional = { ...priority, source: priority.source + ' nếu ISP 1 mất tín hiệu' };
+  const cases: [string, AssistantPlan, RegExp][] = [
+    [original, quotedEditPlan([{ ...gateway, value: policy.value }, priority, policy]), /chưa khớp với cụm từ gốc/],
+    [original, quotedEditPlan([{ ...gateway, object: 'gateway cho cổng port20' }, priority, policy]), /lặp hoặc chồng/],
+    [original, quotedEditPlan([gateway, priority]), /phần yêu cầu sửa chưa được đối chiếu/],
+    [priority.source + '. Không ' + policy.source, quotedEditPlan([priority, policy]), /phần yêu cầu sửa chưa được đối chiếu/],
+    [conditional.source, quotedEditPlan([conditional]), /dữ kiện hoặc điều kiện/],
+    [old.source, quotedEditPlan([old]), /Chưa xác định được giá trị mới/],
+    [`${priority.source}. ${priority.source}.`, quotedEditPlan([priority]), /lặp hoặc chồng/],
+    [gateway.source, quotedEditPlan([gateway], [gateway.source]), /lặp hoặc chồng/],
+  ];
+  for (const [content, response, expected] of cases) {
+    let calls = 0;
+    await assert.rejects(() => interpretTopologyAmendment(editableSdwanHa, { id: 'held', role: 'user', content, createdAt: 0 },
+      async () => { calls++; return response; }), expected);
+    assert.ok(calls <= 2, 'unusable evidence retries at most once');
+  }
+});
+
+test('an edit plan cannot be applied as a topology creation response or combined with topology link quotes', async () => {
+  const newRequest = preamble + 'Nhờ chuẩn bị theo mô tả dưới đây. ' + freeRequest;
+  const invalid = quotedEditPlan(freeEgressEdits, otherEvidence);
+  assert.equal(readAssistantPlan({ ...invalid, topologyPlan: { ...invalid.topologyPlan, links: [freeLink] } }), undefined);
+  const held = await runAssistantDesignTurn(turn([newRequest]), async () => invalid);
+  assert.match(held.message, /Chưa đối chiếu được thiết bị và link/);
+  assert.equal(held.progress.delivery, undefined);
+});
+
+const newBranchEgress = [
+  { kind: 'wan', source: 'Cổng port19 trên FW-A dùng IP 203.0.113.2/29 cho WAN, gateway 203.0.113.1', device: 'trên FW-A',
+    port: 'Cổng port19', address: 'IP 203.0.113.2/29', gateway: 'gateway 203.0.113.1' },
+  { kind: 'wan', source: '198.18.1.2/29 làm IP của cổng port20 trên FW-A cho WAN, next-hop 198.18.1.1', device: 'trên FW-A',
+    port: 'cổng port20', address: '198.18.1.2/29 làm IP', gateway: 'next-hop 198.18.1.1' },
+  { kind: 'sdwan', source: 'Đường dự phòng là port20, port19 làm đường chính cho SD-WAN zone INTERNET trên FW-A. Dùng ping 203.0.113.10 và 203.0.113.11, default route 70',
+    device: 'trên FW-A', zone: 'zone INTERNET', primary: 'port19 làm đường chính', backup: 'Đường dự phòng là port20', probes: 'ping 203.0.113.10 và 203.0.113.11', defaultRoute: 'default route 70' },
+  { kind: 'route', source: 'Qua cổng port9 và next-hop 198.51.100.2, FW-A dùng route tĩnh 72 tới 198.18.200.0/24', device: 'FW-A',
+    route: 'route tĩnh 72', port: 'Qua cổng port9', gateway: 'next-hop 198.51.100.2', destination: 'tới 198.18.200.0/24' },
+  { kind: 'policy', source: 'Policy 77, HTTPS tới 198.18.3.20 được cho phép từ VLAN 20 trên FW-A qua zone INTERNET, bật NAT', device: 'trên FW-A',
+    id: 'Policy 77', decision: 'cho phép', vlan: 'từ VLAN 20', service: 'HTTPS', destination: 'tới 198.18.3.20', port: 'qua zone INTERNET', nat: 'bật NAT' },
+] as const satisfies readonly AssistantEgressQuotes[];
+
+const creationText = (egress: readonly AssistantEgressQuotes[]) => preamble +
+  [...otherEvidence, freeLink.source, ...egress.map(item => item.source)].join('. ') + '.';
+const creationPlan = (egress: readonly AssistantEgressQuotes[]): AssistantPlan => ({ ...plan(otherEvidence),
+  topologyPlan: { evidence: otherEvidence, links: [freeLink], egress: [...egress].reverse() } });
+
+test('one hosted topology turn combines a free-form link, two WANs, named SD-WAN member roles, static route and scoped policy', async () => {
+  const text = creationText(newBranchEgress);
+  let calls = 0;
+  const result = await runAssistantDesignTurn(turn([text]), async (_, context) => {
+    calls++;
+    if (calls === 1) return linkPlan([freeLink], [...otherEvidence, ...newBranchEgress.map(item => item.source)]);
+    assert.equal((context as { topologyContext?: { retryEvidence?: boolean } }).topologyContext?.retryEvidence, true);
+    return readAssistantPlan(creationPlan(newBranchEgress))!;
+  });
+  assert.equal(calls, 2);
+  assert.ok(result.progress.delivery?.topology, result.message);
+  const intent = readNetworkIntent(result.progress.delivery.topology);
+  assert.deepEqual(intent.uplinks?.map(wan => wan.port), ['port19', 'port20']);
+  assert.deepEqual(intent.sdwan?.[0].members, ['port19', 'port20']);
+  assert.deepEqual(intent.staticRoutes, [{ host: 'FW-A', id: 72, destination: '198.18.200.0/24', gateway: '198.51.100.2', port: 'port9' }]);
+  const cli = result.progress.delivery.files.find(file => file.name === serviceFile)?.text ?? '';
+  assert.match(cli, /set interface "port19"[\s\S]*set interface "port20"[\s\S]*set sdwan-zone "INTERNET"[\s\S]*edit 72\s+set dst 198\.18\.200\.0 255\.255\.255\.0/);
+  assert.match(cli, /edit 77[\s\S]*set dstintf "INTERNET"[\s\S]*set nat enable/);
+  assert.match(result.progress.delivery.files.find(file => file.name === 'devices/CORE-A/02-interfaces.cli')?.text ?? '', /interface Gi1\/0\/1[\s\S]*switchport trunk allowed vlan 20,90/);
+});
+
+test('missing gateway and NAT in free-form topology are asked in turn and short answers finish the same draft locally', async () => {
+  const [wanA, wanB, group, route, policy] = newBranchEgress;
+  const egress: AssistantEgressQuotes[] = [wanA,
+    { ...wanB, source: wanB.source.replace(', next-hop 198.18.1.1', ''), gateway: undefined },
+    group, route, { ...policy, source: policy.source.replace(', bật NAT', ''), nat: undefined }];
+  // Wire JSON omits optional properties that the user did not provide.
+  const hosted = readAssistantPlan(JSON.parse(JSON.stringify(creationPlan(egress))))!;
+  const chat = topologyThread();
+  const started = await chat(creationText(egress), async () => hosted);
+  assert.match(started.message, /Gateway WAN của FW-A port20/);
+  const slot = await chat('198.18.1.1');
+  assert.match(slot.message, /FW-A policy 77.*HTTPS.*Bật hay tắt NAT/);
+  assert.equal(slot.progress.delivery, undefined);
+  const done = await chat('tắt');
+  assert.ok(done.progress.delivery?.topology, done.message);
+  const intent = readNetworkIntent(done.progress.delivery.topology);
+  assert.equal(intent.uplinks?.[1].gateway, '198.18.1.1');
+  assert.equal(intent.egressPolicies?.[0].nat, false);
+  assert.match(done.progress.delivery.files.find(file => file.name === serviceFile)?.text ?? '', /edit 77[\s\S]*set nat disable/);
+});
+
+test('creation quotes cannot swap address roles, guess a NAT setting, omit a condition or reuse a source', () => {
+  const [wanA, wanB, group, route, policy] = newBranchEgress;
+  const bind = (original: readonly AssistantEgressQuotes[], output: readonly AssistantEgressQuotes[] = original, suffix = '') =>
+    () => groundedNetworkChat([creationText(original) + suffix], creationPlan(output).topologyPlan!);
+  assert.throws(bind(newBranchEgress, [{ ...wanA, address: wanA.gateway, gateway: wanA.address }, wanB, group, route, policy]), /IP\/CIDR của cổng WAN/);
+  assert.throws(bind(newBranchEgress, [wanA, wanB, { ...group, primary: group.backup, backup: group.primary }, route, policy]), /cổng chính SD-WAN/);
+  const { nat: _, ...omittedNat } = policy;
+  assert.throws(bind(newBranchEgress, [wanA, wanB, group, route, omittedNat]), /Còn dữ kiện hoặc điều kiện/);
+  const conditioned = { ...policy, source: policy.source + ' trong giờ hành chính' };
+  assert.throws(bind([wanA, wanB, group, route, conditioned]), /Còn dữ kiện hoặc điều kiện/);
+  assert.throws(bind(newBranchEgress, newBranchEgress, ' Áp dụng chỉ khi ISP chính mất kết nối.'), /Còn dữ kiện hoặc điều kiện của topology/);
+  assert.throws(bind(newBranchEgress, [...newBranchEgress, wanA]), /hai cách đọc cùng một khai báo/);
 });

@@ -4,7 +4,8 @@ import type { WorkspaceDraft } from './draft.ts';
 import { evaluateWorkspace } from './evaluateWorkspace.ts';
 import { normalizeRequest } from './assistantIntent.ts';
 import { compileFortiWan } from './assistantFortiWan.ts';
-import { missingRoutingFields, readRoutingFields, writeRoutingFields, type RoutingFields, type RoutingProtocol } from './assistantRoutingFields.ts';
+import { compoundSdwan, readSdwanDesign } from './assistantSdwanIntent.ts';
+import { missingRoutingFields, readRoutingFields, RoutingTextError, writeRoutingFields, type RoutingFields, type RoutingProtocol } from './assistantRoutingFields.ts';
 import type { DeviceCatalogEntry, DeviceInput, ExportFile } from './model.ts';
 import { integerInRange, isUnicastIpv4, parseCidr, validHostname } from './validator.ts';
 
@@ -29,6 +30,7 @@ export function routingAdapterIssue(protocol: RoutingProtocol, device: DeviceCat
 export const routingExamples = {
   ospf: 'Thiết bị mới C9300-24T 17.15.6 hostname CORE-X, cấu hình OSPF process 2 area 0 trên VLAN 100 192.0.2.1/24, router-id 198.51.100.1.',
   bgp: 'Thiết bị mới FG-201G FortiOS 7.6.7 hostname EDGE-2, tạo BGP local AS 64512 và neighbor 192.0.2.2 remote AS 64513, router-id 192.0.2.1, trên port9 192.0.2.1/24 VRF 0.',
+  sdwan: 'Thiết bị mới FG-200F FortiOS 7.6.7 hostname EDGE-DUAL, cấu hình SD-WAN zone INTERNET. Đường chính member 1 port19 IP 192.0.2.2/30 gateway 192.0.2.1. Đường dự phòng member 2 port20 IP 198.51.100.2/30 gateway 198.51.100.1. Đặt IP tĩnh cho các cổng WAN. Kiểm tra cả hai đường bằng ping 203.0.113.10 và 203.0.113.11. Route mặc định 70 qua zone INTERNET.',
 };
 
 interface RoutingPackage {
@@ -186,8 +188,15 @@ export function routingFollowup(previous: string, reply: string): string | undef
   if (!addition) return prefix + source;
   const start = head.indices![8][0];
   const previousBody = source.slice(start).replace(/[.!?]$/, '').trim();
-  if (protocolFor(head[7]) === 'sdwan' && previousBody.includes('\n')) return;
   const protocol = protocolFor(head[7]);
+  if (protocol === 'sdwan' && /\n\s*sd[- ]?wan\s+/i.test(previousBody)) return;
+  if (protocol === 'sdwan' && compoundSdwan(previousBody)) {
+    if (!/^(?:sd[- ]?wan\s+)?(?:member|thanh vien|duong (?:chinh|du phong)|zone|sla|health[- ]check|route mac dinh|default[- ]route|rule|failover|(?:kiem tra|giam sat) ca hai duong|underlay|dat ip tinh)\b/.test(normalizeRequest(addition))) {
+      if (scope) throw new RoutingTextError('Nêu rõ thông số bổ sung theo đúng member, health-check hoặc route của thiết kế đang làm.');
+      return;
+    }
+    return prefix + source.replace(/[.!?]$/, '') + '; ' + addition;
+  }
   let extra: RoutingFields;
   try { extra = readRoutingFields(protocol, addition); }
   catch (error) {
@@ -197,6 +206,14 @@ export function routingFollowup(previous: string, reply: string): string | undef
   if (!Object.keys(extra).length) return;
   const previousFields = readRoutingFields(protocol, previousBody);
   return prefix + source.slice(0, start).trimEnd() + ' ' + writeRoutingFields({ ...previousFields, ...extra });
+}
+
+function renderSdwanOrder(device: DeviceCatalogEntry, hostname: string, body: string, orderText: string, day0: boolean, fromDraft?: string) {
+  const result = compileFortiWan(device, hostname, body);
+  const summary = [day0 ? result.summary : 'Đã có CLI xem trước. Xác nhận phạm vi thiết bị mới để đưa CLI vào ZIP.', fromDraft].filter(Boolean).join('\n');
+  if (day0) return { ...result, orderText, summary };
+  return { ...result, orderText, summary, previewFiles: result.files.filter(file => file.name.endsWith('.cli')),
+    files: [{ name: '01-Routing-Review.md', text: summary }, ...result.files.filter(file => !file.name.endsWith('.cli'))] };
 }
 
 export function runRoutingIntent(text: string, draft?: WorkspaceDraft): (RoutingDelivery & { orderText: string }) | undefined {
@@ -211,7 +228,7 @@ export function runRoutingIntent(text: string, draft?: WorkspaceDraft): (Routing
   if (folded.length !== source.length || hostname.toLowerCase() !== host || !validHostname(hostname)) reject('Hostname phải đúng định danh ASCII của thiết bị.');
   const protocol = protocolFor(name);
   // A table entered as one SD-WAN clause per line is owned by the existing WAN compiler.
-  if (protocol === 'sdwan' && raw.includes('\n')) return;
+  if (protocol === 'sdwan' && /\n\s*sd[- ]?wan\s+/i.test(raw)) return;
   const canonicalModel = model.replace(/^fortigate\s+/, 'fg-');
   const matches = devices.filter(d => d.model.toLowerCase() === canonicalModel && d.version === version &&
     (build === undefined || d.build === build) && (revision === undefined || d.hardwareRevision === 'Rev' + revision));
@@ -225,6 +242,14 @@ export function runRoutingIntent(text: string, draft?: WorkspaceDraft): (Routing
   const unsupported = routingAdapterIssue(protocol, device);
   if (unsupported) reject(unsupported);
   const body = source.slice(...head.indices![8]).replace(/[.!?]$/, '').trim();
+  if (protocol === 'sdwan') {
+    const design = readSdwanDesign(body);
+    if (design) {
+      if (!design.missing.length) return renderSdwanOrder(device, hostname, design.rows, source, Boolean(day0));
+      const summary = `SD-WAN ${hostname} còn thiếu ${design.missing.join(', ')}. Bổ sung trực tiếp trong chat, ghi ID nếu đang điền thông số member.`;
+      return { orderText: source, title: 'SD-WAN · ' + hostname, summary, files: [{ name: '01-Routing-Review.md', text: summary }] };
+    }
+  }
   const fields = readRoutingFields(protocol, body);
   const fromDraft = fillFromDraft(protocol, fields, draft, device, hostname);
   const missing = missingRoutingFields(protocol, fields);
@@ -237,11 +262,8 @@ export function runRoutingIntent(text: string, draft?: WorkspaceDraft): (Routing
     return { orderText: source, title, summary, files: [{ name: '01-Routing-Review.md', text: [title, summary, ...Object.entries(fields).map(([key, value]) => key + ' = ' + value)].join('\n') }] };
   }
   if (protocol === 'sdwan') {
-    const result = compileFortiWan(device, hostname, 'SD-WAN zone ' + fields.zone + '\nSD-WAN member ' + fields.member + ' ' + fields.port + ' ' + fields.cidr + ' gateway ' + fields.gateway);
-    const summary = [day0 ? result.summary : 'Đã có CLI xem trước. Xác nhận phạm vi thiết bị mới để đưa CLI vào ZIP.', fromDraft].filter(Boolean).join('\n');
-    if (day0) return { ...result, orderText: source, summary };
-    return { ...result, orderText: source, summary, previewFiles: result.files.filter(file => file.name.endsWith('.cli')),
-      files: [{ name: '01-Routing-Review.md', text: summary }, ...result.files.filter(file => !file.name.endsWith('.cli'))] };
+    return renderSdwanOrder(device, hostname, 'SD-WAN zone ' + fields.zone + '\nSD-WAN member ' + fields.member + ' ' + fields.port + ' ' + fields.cidr + ' gateway ' + fields.gateway,
+      source, Boolean(day0), fromDraft);
   }
   const plan = protocol === 'bgp' ? bgpRequest(fields, device) : ospfRequest(fields);
   const hasRoutingData = !plan.needs.length;

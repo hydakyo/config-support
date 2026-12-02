@@ -6,12 +6,13 @@ import { evaluateWorkspace } from './evaluateWorkspace.ts';
 import { groundedFortiHaPlan, localFortiGatePlan } from './assistantLocal.ts';
 import { assistantJobBoundary, assistantMessagesForTurns, assistantNarrowPrefix, requestedAssistantHostname } from './assistantConversation.ts';
 import { findAssistantModelHints } from './assistantCatalog.ts';
-import { matchAssistantEvidence } from './assistantEvidence.ts';
 import { localStackIntent, localSwitchIntent } from './assistantSwitchIntent.ts';
 import { applyBatchRangeToPlan, declaredSwitchBatchCount, localBatchRangePlan, readAssistantBatchRange } from './assistantBatchIntent.ts';
 import { checkPlanTarget, normalizeRequest, requestedScope, resolveAssistantDevice } from './assistantIntent.ts';
-import { groundedNetworkChat, localNetworkChat, networkChatScopeIssue, requestedNetworkChat } from './assistantNetworkChat.ts';
-import { updateAssistantNetwork } from './assistantNetwork.ts';
+import { groundedNetworkChat, localNetworkChat, networkChatScopeIssue, requestedNetworkChat, TopologyEvidenceError } from './assistantNetworkChat.ts';
+import { TopologyAmendmentTextError, updateAssistantNetwork } from './assistantNetwork.ts';
+import { networkNatReply } from './assistantNetworkEgress.ts';
+import { groundedTopologyAmendment } from './assistantTopologyAmendment.ts';
 import { checkAssistantTopologyPlan, resolveAssistantTopology } from './assistantTopologyIntent.ts';
 import { checkAssistantVniPlan, localNexusVniPlan, readAssistantVniRequest, requestsVni, unsupportedVniScope } from './assistantVxlanIntent.ts';
 import { compileRoutingPlan, requestedRoutingProtocol, routingFeatureLabels, routingLanguageHold } from './assistantRoutingPlanner.ts';
@@ -42,7 +43,7 @@ export type AssistantTurnResult = {
   message: string; steps: AssistantToolStep[];
 };
 type RequestPlan = (messages: AssistantMessage[], context: ReturnType<typeof buildAssistantContext>) => Promise<AssistantPlan>;
-type RequestAmendment = (messages: AssistantMessage[], context: { topologyContext: { amendment: true } }) => Promise<AssistantPlan>;
+type RequestAmendment = (messages: AssistantMessage[], context: { topologyContext: { amendment: true; retryEvidence?: true } }) => Promise<AssistantPlan>;
 
 async function hostedPlan(messages: AssistantMessage[], context: unknown) {
   const response = await fetchAssistantApi('/api/assistant/turn', {
@@ -58,8 +59,10 @@ async function hostedPlan(messages: AssistantMessage[], context: unknown) {
 
 export function requestedTopologyAmendment(text: string) {
   const words = normalizeRequest(text);
-  return /\b(?:doi|sua|cap nhat|chinh|thay|chuyen|them|bo sung|gan|dat|bat|tat)\b/.test(words) &&
-    /\b(?:route|tuyen|policy|vlan|wan|nat|cong|gateway|next[- ]hop)\b/.test(words) && !looksLikeConfiguration(text, 1);
+  const change = /\b(?:doi|sua|cap nhat|chinh|thay|chuyen|them|bo sung|gan|dat|chon|dung|lay|bat|tat)\b/.test(words) ||
+    /\b(?:cho|de)\b[^\r\n]*\blam\b/.test(words);
+  return change &&
+    /\b(?:route|tuyen|policy|vlan|sd[- ]?wan|wan|isp|nat|cong|gateway|next[- ]hop|lacp|port-channel)\b/.test(words) && !looksLikeConfiguration(text, 1);
 }
 
 export async function interpretTopologyAmendment(source: string, message: AssistantMessage, requestPlan: RequestAmendment = hostedPlan) {
@@ -69,16 +72,21 @@ export async function interpretTopologyAmendment(source: string, message: Assist
   // The provider interprets just the new request. The manifest, prior chat,
   // drafts, and attached console evidence stay inside the local compiler.
   const plan = await requestPlan([message], { topologyContext: { amendment: true } });
-  if (!plan.topologyPlan?.evidence.length || plan.topologyPlan.kind || plan.routingPlan || plan.switchBatchPatch || Object.keys(plan.workspacePatch).length) {
-    throw Error(plan.clarifications.join('\n') || 'Chưa trích được các thao tác sửa topology. Ghi đối tượng, thuộc tính và giá trị mới.');
+  const accept = (candidate: AssistantPlan) => {
+    const topology = candidate.topologyPlan;
+    if (!topology || (!topology.evidence.length && !topology.edits?.length) || topology.kind || topology.links?.length || topology.egress?.length ||
+        candidate.routingPlan || candidate.switchBatchPatch || Object.keys(candidate.workspacePatch).length) {
+      throw Error(candidate.clarifications.join('\n') || 'Chưa trích được các thao tác sửa topology. Ghi đối tượng, thuộc tính và giá trị mới.');
+    }
+    const edited = updateAssistantNetwork(source, groundedTopologyAmendment(text, topology));
+    if (!topology.edits?.length && candidate.clarifications.length) throw Error(candidate.clarifications.join('\n'));
+    return edited;
+  };
+  try { return accept(plan); }
+  catch (error) {
+    if (!(error instanceof TopologyAmendmentTextError) || plan.clarifications.length) throw error;
+    return accept(await requestPlan([message], { topologyContext: { amendment: true, retryEvidence: true } }));
   }
-  const { excerpts, remaining } = matchAssistantEvidence([text], plan.topologyPlan.evidence);
-  const residue = normalizeRequest(remaining[0]).replace(
-    /\b(?:cap nhat ban nhap nay theo cac muc sau|sua thiet ke hien tai nhu sau|giu nguyen (?:cac |toan bo )?(?:phan|cau hinh) con lai|nho ban|giup (?:toi|minh)|lam on|hay|xin|nhe|dong thoi|sau do|tiep theo|va|roi)\b/g, '');
-  if (/[^\s,.!?:;–—-]/u.test(residue)) throw Error('Còn phần yêu cầu sửa chưa được đối chiếu. Hãy nêu riêng từng thao tác để giữ đủ phạm vi đã giao.');
-  const edited = updateAssistantNetwork(source, excerpts.map(({ literal }) => literal));
-  if (plan.clarifications.length) throw Error(plan.clarifications.join('\n'));
-  return edited;
 }
 
 function summary(plan: AssistantPlan) {
@@ -164,50 +172,70 @@ export async function runAssistantDesignTurn(input: DesignTurn, requestPlan: Req
   const combined = turns.join(' ');
   const savedNetwork = input.progress.networkChat;
   const checkpoint = !separateJob && narrowing < 0 && savedNetwork?.anchor === input.progress.pendingFrom ? savedNetwork : undefined;
+  const finishNetwork = (parsed: ReturnType<typeof groundedNetworkChat>): AssistantTurnResult => {
+    const through = scopedMessages.findLast(message => message.role === 'user' && (localOnly || !message.localOnly));
+    if (through && result.progress.pendingFrom) {
+      result.progress.networkChat = { anchor: result.progress.pendingFrom, through: through.id, draft: parsed.draft,
+        ...(!('source' in parsed) && { slot: parsed.slot }) };
+    }
+    if (!('source' in parsed)) return stop(parsed.message);
+    steps.push('validate_design');
+    const delivery = followNetwork(parsed.source, '');
+    if (delivery.files.some(({ name }) => name.endsWith('.cli')) || delivery.previewFiles?.length) steps.push('generate_configuration');
+    return { ...result, message: delivery.summary,
+      progress: { ...result.progress, networkChat: delivery.topology ? undefined : result.progress.networkChat,
+        delivery, pendingFrom: delivery.topology ? undefined : result.progress.pendingFrom } };
+  };
+  const receiveNetworkPlan = async (plan: AssistantPlan, { messages, context, publicTurns, resume }: {
+    messages: AssistantMessage[];
+    context: ReturnType<typeof buildAssistantContext> & { topologyContext?: Record<string, unknown> };
+    publicTurns: readonly string[];
+    resume?: typeof checkpoint;
+  }): Promise<AssistantTurnResult> => {
+    const accept = (candidate: AssistantPlan) => {
+      const topology = candidate.topologyPlan;
+      if (!topology || topology.kind || topology.edits?.length || candidate.routingPlan || candidate.switchBatchPatch || Object.keys(candidate.workspacePatch).length ||
+          (!topology.evidence.length && !topology.links?.length && !topology.egress?.length)) {
+        return stop(candidate.clarifications.join('\n') || 'Chưa đối chiếu được thiết bị và link từ mô tả. Hãy ghi hostname và cổng ở mỗi đầu link.');
+      }
+      const parsed = groundedNetworkChat(publicTurns, topology, resume);
+      if ('source' in parsed && !topology.egress?.length && candidate.clarifications.length) return stop(candidate.clarifications.join('\n'));
+      return finishNetwork(parsed);
+    };
+    try { return accept(plan); }
+    catch (error) {
+      if (!(error instanceof TopologyEvidenceError) || plan.clarifications.length) throw error;
+      // Retry with the same permitted inputs. The previous proposal and local validation details stay in the browser.
+      const retryContext = { ...context, topologyContext: { ...context.topologyContext, retryEvidence: true } };
+      return accept(await requestPlan(messages, retryContext));
+    }
+  };
   if (checkpoint || requestedNetworkChat(combined)) {
     result.progress.networkChat = checkpoint;
-    const scopeIssue = networkChatScopeIssue(combined);
-    if (scopeIssue) return stop(scopeIssue);
     steps.push('plan_intent');
     try {
       const accepted = checkpoint ? scopedMessages.findIndex(m => m.role === 'user' && m.id === checkpoint.through) : -1;
       if (checkpoint && accepted < 0) return stop('Không còn mốc tin nhắn nối với bản nháp topology đã lưu. Hãy mở lại cuộc trò chuyện chứa yêu cầu.');
       const inputs = scopedMessages.slice(accepted + 1);
       const userTurns = checkpoint ? inputs.filter(m => m.role === 'user' && (localOnly || !m.localOnly)).map(m => m.content) : turns;
-      let parsed = localNetworkChat(userTurns, checkpoint);
-      if (!parsed) {
-        if (input.offline || localOnly) {
-          return stop(checkpoint ? 'Bản nháp đã giữ các dữ kiện trước. Ghi thêm hostname, VLAN hoặc mã link cho phần cần cập nhật.'
-            : 'Mô tả hostname, model, firmware và từng link trên các câu riêng hoặc dùng mẫu Topology.');
-        }
-        const messages = inputs.filter(message => !message.localOnly);
-        if (messages.at(-1)?.content !== text || containsConfigurationText(messages.map(message => message.content))) {
-          return stop('Hãy dùng mẫu Topology trên máy cho nội dung có CLI hoặc thông tin truy cập.');
-        }
-        const publicTurns = (checkpoint ? userTurns : requestedTurns).filter(turn => !localTexts.has(turn));
-        const context = { ...buildAssistantContext(workspace, emptySwitchBatch(), 'device', text, {
-          priorUserMessages: publicTurns.slice(0, -1), hasDeviceTarget: false,
-        }), ...(checkpoint && { topologyContext: { nodes: checkpoint.draft.nodes.map(({ hostname }) => hostname), awaiting: checkpoint.slot } }) };
-        const plan = await requestPlan(messages, context);
-        if (!plan.topologyPlan || plan.topologyPlan.kind || plan.routingPlan || plan.switchBatchPatch || Object.keys(plan.workspacePatch).length) {
-          if (plan.clarifications.length) return stop(plan.clarifications.join('\n'));
-          return stop('Chưa đối chiếu được thiết bị và link từ mô tả. Hãy ghi hostname và cổng ở mỗi đầu link.');
-        }
-        parsed = groundedNetworkChat(publicTurns, plan.topologyPlan.evidence, checkpoint);
-        if ('source' in parsed && plan.clarifications.length) return stop(plan.clarifications.join('\n'));
+      const natAnswer = checkpoint?.slot?.kind === 'policy-nat' && userTurns.length === 1 && networkNatReply(userTurns[0]) !== undefined;
+      const scopeIssue = natAnswer ? undefined : networkChatScopeIssue(userTurns.join(' '));
+      if (scopeIssue) return stop(scopeIssue);
+      const parsed = localNetworkChat(userTurns, checkpoint);
+      if (parsed) return finishNetwork(parsed);
+      if (input.offline || localOnly) {
+        return stop(checkpoint ? 'Bản nháp đã giữ các dữ kiện trước. Ghi thêm hostname, VLAN hoặc mã link cho phần cần cập nhật.'
+          : 'Mô tả hostname, model, firmware và từng link trên các câu riêng hoặc dùng mẫu Topology.');
       }
-      const through = scopedMessages.findLast(message => message.role === 'user' && (localOnly || !message.localOnly));
-      if (through && result.progress.pendingFrom) {
-        result.progress.networkChat = { anchor: result.progress.pendingFrom, through: through.id, draft: parsed.draft,
-          ...(!('source' in parsed) && { slot: parsed.slot }) };
+      const messages = inputs.filter(message => !message.localOnly);
+      if (messages.at(-1)?.content !== text || containsConfigurationText(messages.map(message => message.content))) {
+        return stop('Hãy dùng mẫu Topology trên máy cho nội dung có CLI hoặc thông tin truy cập.');
       }
-      if (!('source' in parsed)) return stop(parsed.message);
-      steps.push('validate_design');
-      const delivery = followNetwork(parsed.source, '');
-      if (delivery.files.some(({ name }) => name.endsWith('.cli')) || delivery.previewFiles?.length) steps.push('generate_configuration');
-      return { ...result, message: delivery.summary,
-        progress: { ...result.progress, networkChat: delivery.topology ? undefined : result.progress.networkChat,
-          delivery, pendingFrom: delivery.topology ? undefined : result.progress.pendingFrom } };
+      const publicTurns = (checkpoint ? userTurns : requestedTurns).filter(turn => !localTexts.has(turn));
+      const context = { ...buildAssistantContext(workspace, emptySwitchBatch(), 'device', text, {
+        priorUserMessages: publicTurns.slice(0, -1), hasDeviceTarget: false,
+      }), ...(checkpoint && { topologyContext: { nodes: checkpoint.draft.nodes.map(({ hostname }) => hostname), awaiting: checkpoint.slot } }) };
+      return await receiveNetworkPlan(await requestPlan(messages, context), { messages, context, publicTurns, resume: checkpoint });
     } catch (error) {
       return stop(error instanceof Error ? error.message : 'Chưa biên dịch được topology.');
     }
@@ -307,6 +335,13 @@ export async function runAssistantDesignTurn(input: DesignTurn, requestPlan: Req
     if (containsConfigurationText(messages.map(message => message.content)) || containsConfigurationText(context.currentDesign) ||
         containsConfigurationText(context.switchBatch)) return stop('Mô tả hoặc bản nháp có thông tin truy cập hoặc CLI. Hãy bỏ dữ liệu nhạy cảm hoặc dùng luồng nhập tệp trên máy.');
     plan = await requestPlan(messages, context);
+    if (plan.topologyPlan && !plan.topologyPlan.kind) {
+      const scopeIssue = networkChatScopeIssue(combined);
+      if (scopeIssue) return stop(scopeIssue);
+      if (scope === 'switch-batch' || routing) return stop('Yêu cầu có thêm phạm vi ngoài topology VLAN và link. Nêu riêng phần cần cấu hình để đối chiếu đầy đủ.');
+      try { return await receiveNetworkPlan(plan, { messages, context, publicTurns }); }
+      catch (error) { return stop(error instanceof Error ? error.message : 'Chưa đối chiếu được topology nhiều thiết bị.'); }
+    }
     const fortiHa = resolved.entry?.fortios && (requestedTopology?.kind === 'fortigate-ha' || plan.workspacePatch.deployment?.kind === 'fortigate-ha');
     if (fortiHa && !plan.clarifications.length && plan.topologyPlan?.kind !== 'fortigate-ha' &&
         /\bvlan\s+(?:tu\s+)?\d{1,4}\s*(?:[-–]|den|toi)\s*\d{1,4}\b|\{(?:id|vid)(?::0[2-4])?\}/i.test(normalizeRequest(combined))) {

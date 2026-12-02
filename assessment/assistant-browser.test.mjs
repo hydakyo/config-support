@@ -56,10 +56,11 @@ async function session(t, planner) {
     const request = route.request();
     if (request.url() === url + '/api/assistant/turn') {
       providerCalls++;
+      const plan = Array.isArray(planner) ? planner[providerCalls - 1] : planner;
       return route.fulfill({
         contentType: 'application/json',
-        status: planner ? 200 : 503,
-        body: JSON.stringify(planner ? { plan: planner } : { error: 'No hosted planner in this local assessment' }),
+        status: plan ? 200 : 503,
+        body: JSON.stringify(plan ? { plan } : { error: 'No hosted planner in this local assessment' }),
       });
     }
     if (!request.url().startsWith(url + '/')) return route.abort();
@@ -150,6 +151,31 @@ test('eBGP | Free-form role names reach the planner, preview the verified CLI an
   await app.page.getByRole('button', { name: 'Tạo / cập nhật CLI', exact: true }).click();
   const archive = unzipSync(new Uint8Array(await readFile(await (await downloaded).path())));
   assert.match(strFromU8(archive['devices/EDGE-02/01-routing.cli']), expected);
+  assert.equal(app.calls(), 1);
+});
+
+test('SD-WAN | Two ISP roles, short IP reply, preview and confirmed ZIP', async t => {
+  const evidence = [
+    'zone INTERNET', 'Đường dự phòng member 1 port19 gateway 192.0.2.1',
+    'Đường chính member 2 port20 IP 198.51.100.2/30 gateway 198.51.100.1',
+    'Đặt IP tĩnh cho các cổng WAN', 'Kiểm tra cả hai đường bằng ping 203.0.113.10 và 203.0.113.11',
+    'Route mặc định 70 qua zone INTERNET',
+  ];
+  const app = await session(t, { message: 'Đã trích thông số hai ISP.', assumptions: [], clarifications: [], workspacePatch: {},
+    routingPlan: { protocol: 'sdwan', evidence } });
+  const initial = await app.send('Nhờ chuẩn bị SD-WAN FG-200F FortiOS 7.6.7 hostname EDGE-DUAL. ' + evidence.join('. '));
+  assert.match(initial, /member 1 cần IP\/CIDR local/);
+  assert.equal(cliFiles(await app.currentZip()).length, 0);
+  assert.match(await app.send('Member 1 IP local 192.0.2.2/30'), /Đã có CLI xem trước/);
+  const preview = await app.page.locator('[data-cli-file="EDGE-DUAL-sdwan.cli"] pre').textContent();
+  assert.match(preview, /set server "203\.0\.113\.10" "203\.0\.113\.11"/);
+  assert.match(preview, /set priority-members 2 1/);
+  assert.match(preview, /config router static\s+edit 70\s+set dst 0\.0\.0\.0 0\.0\.0\.0\s+set sdwan-zone "INTERNET"/);
+  assert.equal(cliFiles(await app.currentZip()).length, 0);
+  await app.send('Xác nhận đây là thiết bị mới.');
+  const zip = await app.currentZip();
+  assert.equal(zip['EDGE-DUAL-sdwan.cli'].trim(), preview.trim());
+  assert.match(zip['06-Rollback.md'], /delete 70[\s\S]*delete "WAN-PING"/);
   assert.equal(app.calls(), 1);
 });
 
@@ -587,27 +613,44 @@ test('C04 | Topology | Natural chat produces per-device CLI and a reviewed cabli
   assert.equal(app.calls(), 0);
 });
 
-test('C06 | FGCP branch | Preview both nodes, edit WAN routes and release shared CLI for the observed Primary through chat', async t => {
+async function checkFgcpBranch(t, useSdwan) {
+  const traffic = 'trunk mang VLAN 20,90 native VLAN 90';
+  const endpoints = [
+    ['FW-A lấy port1-2 làm LACP FABRIC', 'CORE-A gom Gi1/0/1-2 vào port-channel 1'],
+    ['FW-B lấy port1 và port2 làm LACP FABRIC', 'CORE-A gom Gi1/0/3-4 vào port-channel 2'],
+  ];
+  const links = endpoints.map(([a, b]) => ({ source: `Cho ${traffic} chạy từ phía ${a} sang bên ${b}`, a, b, traffic }));
   const evidence = [
     'Switch CORE-A là C1000-24T-4G-L 15.2(7)E14',
     'Firewall FW-A là FG-200F FortiOS 7.6.7', 'Firewall FW-B là FG-200F FortiOS 7.6.7',
-    'Nối cổng Gi1/0/1 của CORE-A với cổng port9 của FW-A, trunk VLAN 20,90 native VLAN 90',
-    'Nối cổng Gi1/0/2 của CORE-A với cổng port9 của FW-B, trunk VLAN 20,90 native VLAN 90',
     'VLAN 20 tên USERS', 'VLAN 90 tên NATIVE',
     'Gateway VLAN 20 trên FW-A là 192.0.2.1/24', 'Gateway VLAN 90 trên FW-A là 198.51.100.1/24',
     'Ghép FW-A và FW-B thành HA A/P, group EDGE ID 42, heartbeat ha + port16, session pickup bật, priority 220/120',
     'Dùng baseline khuyến nghị cho FW-A',
-    'WAN FW-A port19 IP 203.0.113.2/29', 'Route mặc định trên FW-A qua 203.0.113.1 cổng port19',
-    'Trên FW-A cho phép HTTPS từ VLAN 20 tới 198.18.1.20 qua port19 NAT bật policy 77',
+    ...(useSdwan ? [] : [
+      'WAN FW-A port19 IP 203.0.113.2/29', 'Route mặc định trên FW-A qua 203.0.113.1 cổng port19',
+      'Trên FW-A cho phép HTTPS từ VLAN 20 tới 198.18.1.20 qua port19 NAT bật policy 77',
+    ]),
   ];
+  const egress = useSdwan ? [
+    { kind: 'wan', source: 'Cổng port19 trên FW-A dùng IP 203.0.113.2/29 cho WAN, gateway 203.0.113.1', device: 'trên FW-A',
+      port: 'Cổng port19', address: 'IP 203.0.113.2/29', gateway: 'gateway 203.0.113.1' },
+    { kind: 'wan', source: '198.18.1.2/29 làm IP của cổng port20 trên FW-A cho WAN, gateway 198.18.1.1', device: 'trên FW-A',
+      port: 'cổng port20', address: '198.18.1.2/29 làm IP', gateway: 'gateway 198.18.1.1' },
+    { kind: 'sdwan', source: 'Dự phòng port20 và port19 làm chính cho zone INTERNET của SD-WAN trên FW-A, ping 203.0.113.10 và 203.0.113.11, route mặc định 70',
+      device: 'trên FW-A', backup: 'Dự phòng port20', primary: 'port19 làm chính', zone: 'zone INTERNET', probes: 'ping 203.0.113.10 và 203.0.113.11', defaultRoute: 'route mặc định 70' },
+    { kind: 'policy', source: 'HTTPS tới 198.18.2.20 được cho phép từ VLAN 20 trên FW-A qua zone INTERNET, bật NAT, policy 77',
+      device: 'trên FW-A', service: 'HTTPS', decision: 'cho phép', vlan: 'từ VLAN 20', destination: 'tới 198.18.2.20', port: 'qua zone INTERNET', nat: 'bật NAT', id: 'policy 77' },
+  ] : [];
   const app = await session(t, { message: 'Đã trích yêu cầu FGCP và switch.', clarifications: [], assumptions: [], workspacePatch: {},
-    topologyPlan: { evidence } });
+    topologyPlan: { evidence, links, ...(useSdwan && { egress: egress.toReversed() }) } });
   const { page } = app;
   const command = async text => {
     await page.getByLabel('Mô tả thiết kế mạng').fill(text);
     await page.getByRole('button', { name: 'Tạo / cập nhật CLI', exact: true }).click();
   };
-  await app.send('Tạo topology thiết bị mới. Nhờ chuẩn bị chi nhánh theo những ý dưới đây. ' + evidence.join('. '));
+  const designed = await app.send('Nhờ chuẩn bị chi nhánh theo những ý dưới đây. ' + [...evidence, ...links.map(({ source }) => source), ...egress.map(({ source }) => source)].join('. '));
+  assert.match(designed, /Chuẩn bị HA|FGCP|đọc HA/iu);
   await page.context().grantPermissions(['clipboard-read', 'clipboard-write']);
   for (const [host, file, priority] of [['FW-A', '01-ha-node-a.cli', 220], ['FW-B', '02-ha-node-b.cli', 120]]) {
     await command('Xem CLI ' + host);
@@ -622,20 +665,39 @@ test('C06 | FGCP branch | Preview both nodes, edit WAN routes and release shared
   await command('Xem baseline FW-B');
   assert.match(await page.locator(`[data-cli-file="${cluster}03-ha-cluster-baseline.cli"] pre`).innerText(), /set admintimeout 5/);
   await command('Xem WAN FW-B');
-  assert.match(await page.locator(`[data-cli-file="${cluster}02-interfaces.cli"] pre`).innerText(), /set ip 203\.0\.113\.2 255\.255\.255\.248/);
-  await app.send('Đổi gateway route 1 trên FW-A thành 203.0.113.3');
-  await command('Xem policy FW-B');
-  const policyPreview = await page.locator(`[data-cli-file="${cluster}service/FW-A-services.cli"] pre`).innerText();
-  assert.match(policyPreview, /set gateway 203\.0\.113\.3/);
-  assert.match(policyPreview, /edit 77[\s\S]*set dstintf "port19"[\s\S]*set nat enable/);
+  const sharedPreview = await page.locator(`[data-cli-file="${cluster}02-interfaces.cli"] pre`).innerText();
+  assert.match(sharedPreview, /set ip 203\.0\.113\.2 255\.255\.255\.248/);
+  if (useSdwan) assert.match(sharedPreview, /edit "port20"[\s\S]*set ip 198\.18\.1\.2 255\.255\.255\.248/);
+  assert.match(sharedPreview, /edit "FABRIC"[\s\S]*set member "port1" "port2"[\s\S]*set lacp-ha-secondary enable/);
+  assert.match(sharedPreview, /edit "USERS"[\s\S]*set interface "FABRIC"\s+set vlanid 20/);
+  await command('Xem CLI CORE-A');
+  const switchPreview = await page.locator('[data-cli-file="devices/CORE-A/02-interfaces.cli"] pre').innerText();
+  assert.match(switchPreview, /channel-group 1 mode active/);
+  assert.match(switchPreview, /channel-group 2 mode active/);
+  await app.send(useSdwan ? 'Đổi đích policy 77 trên FW-A thành 198.18.2.21' : 'Đổi gateway route 1 trên FW-A thành 203.0.113.3');
+  await command(useSdwan ? 'Xem SD-WAN FW-B' : 'Xem policy FW-B');
+  const serviceBlock = page.locator(`[data-cli-file="${cluster}service/FW-A-services.cli"]`);
+  const policyPreview = await serviceBlock.locator('pre').innerText();
+  if (useSdwan) {
+    assert.match(policyPreview, /set interface "port19"[\s\S]*set interface "port20"[\s\S]*set server "203\.0\.113\.10" "203\.0\.113\.11"[\s\S]*set priority-members 1 2/);
+    assert.match(policyPreview, /edit 70[\s\S]*set sdwan-zone "INTERNET"[\s\S]*set subnet 198\.18\.2\.21 255\.255\.255\.255[\s\S]*edit 77[\s\S]*set dstintf "INTERNET"[\s\S]*set nat enable/);
+    await serviceBlock.getByRole('button', { name: 'Sao chép CLI', exact: true }).click();
+    assert.equal((await page.evaluate(() => navigator.clipboard.readText())).replace(/\r\n/g, '\n').trim(), policyPreview.trim());
+  } else {
+    assert.match(policyPreview, /set gateway 203\.0\.113\.3/);
+    assert.match(policyPreview, /edit 77[\s\S]*set dstintf "port19"[\s\S]*set nat enable/);
+  }
   assert.equal(cliFiles(await app.currentZip()).length, 0);
 
   await app.send('Tôi đã đối chiếu điều kiện topology');
   const preparation = await app.currentZip();
-  assert.match(preparation['devices/CORE-A/02-interfaces.cli'], /interface GigabitEthernet1\/0\/2|interface Gi1\/0\/2/);
+  assert.equal(preparation['devices/CORE-A/02-interfaces.cli'].trim(), switchPreview.trim());
   assert.match(preparation['devices/FW-B/02-ha-node-b.md'], /set hostname "FW-B"/);
   assert.ok(Object.keys(preparation).every(name => !name.includes('/primary-') && !name.includes('/service/')));
   assert.match(preparation['02-Cabling.md'], /FW-B \| port19 \| 203\.0\.113\.2\/29 \| TBD \| TBD \| IP dùng chung/);
+  if (useSdwan) assert.match(preparation['02-Cabling.md'], /FW-B \| port20 \| 198\.18\.1\.2\/29 \| TBD \| TBD \| IP dùng chung/);
+  assert.match(preparation['02-Cabling.md'], /L1\/2 \| FW-A \| port2 \| CORE-A \| Gi1\/0\/2/);
+  assert.match(preparation['02-Cabling.md'], /L2\/1 \| FW-B \| port1 \| CORE-A \| Gi1\/0\/3/);
 
   const serialA = 'FG2KFTLAB0000001', serialB = 'FG2KFTLAB0000002', prompt = 'FW-B(Primary) #';
   const transcript = [
@@ -648,10 +710,12 @@ test('C06 | FGCP branch | Preview both nodes, edit WAN routes and release shared
     'number of member: 2', `FW-A, ${serialA}, HA cluster index = 1`, `FW-B, ${serialB}, HA cluster index = 0`,
     'number of vcluster: 1', 'vcluster 1: work 169.254.0.1', `Primary: ${serialB}, HA operating index = 0`, `Secondary: ${serialA}, HA operating index = 1`,
     prompt + ' show system interface', 'config system interface',
-    'edit "port9"', 'set type physical', 'next', 'edit "port19"', 'set type physical', 'next', 'end',
-    prompt + ' show system virtual-switch', 'config system virtual-switch', 'end',
+    ...['port1', 'port2', 'port3', 'port19', ...(useSdwan ? ['port20'] : [])].flatMap(port => [`edit "${port}"`, 'set type physical', 'next']),
+    'edit "lan"', 'set type hard-switch', 'next', 'end',
+    prompt + ' show system virtual-switch', 'config system virtual-switch', 'edit "lan"', 'set physical-switch "sw0"',
+    'config port', 'edit "port1"', 'next', 'edit "port2"', 'next', 'edit "port3"', 'next', 'end', 'next', 'end',
     prompt + ' show system switch-interface', 'config system switch-interface', 'end',
-    prompt + ' show system dhcp server', 'config system dhcp server', 'end',
+    prompt + ' show system dhcp server', 'config system dhcp server', 'edit 7', 'set interface "lan"', 'next', 'end',
     prompt + ' show system ntp', 'config system ntp', 'end', prompt,
   ].join('\n');
   const paste = async (hostname, text) => {
@@ -675,9 +739,12 @@ test('C06 | FGCP branch | Preview both nodes, edit WAN routes and release shared
   const finished = Object.fromEntries(Object.entries(unzipSync(await readFile(await received.path())))
     .map(([name, content]) => [name, strFromU8(content)]));
   assert.match(finished[cluster + 'primary-FW-B/02-interfaces.cli'], /set vlanid 20/);
+  const cleanup = finished[cluster + 'primary-FW-B/00-factory-cleanup.cli'];
+  assert.match(cleanup, /delete "port1"\s+delete "port2"/);
+  assert.doesNotMatch(cleanup, /delete "(?:port3|lan)"|config system dhcp server/);
   assert.match(finished[cluster + 'primary-FW-B/03-ha-cluster-baseline.cli'], /set admintimeout 5/);
   assert.equal(finished[cluster + 'primary-FW-B/service/FW-B-services.cli'].trim(), policyPreview.trim());
-  assert.match(finished[cluster + 'primary-FW-B/service/06-Rollback.md'], /delete 77[\s\S]*delete 1/);
+  assert.match(finished[cluster + 'primary-FW-B/service/06-Rollback.md'], useSdwan ? /delete 77[\s\S]*delete 70[\s\S]*delete "WAN-PING"[\s\S]*delete "INTERNET"/ : /delete 77[\s\S]*delete 1/);
   assert.match(finished['devices/CORE-A/02-interfaces.cli'], /switchport trunk native vlan 90/);
   assert.deepEqual(Object.keys(finished).filter(name => name.endsWith('-services.cli')), [cluster + 'primary-FW-B/service/FW-B-services.cli']);
   await paste('FW-B', transcript.replaceAll('in-sync', 'out-of-sync'));
@@ -685,6 +752,118 @@ test('C06 | FGCP branch | Preview both nodes, edit WAN routes and release shared
   await command('Xuất ZIP');
   assert.match(await page.locator('.assistant-console-status').innerText(), /sync|đồng bộ|trạng thái/i);
   assert.doesNotMatch(await page.locator('.assistant-chat-scroll').innerText(), /FG2KFTLAB0000002.*in-sync/);
+  assert.equal(app.calls(), 1);
+}
+
+test('C06 | FGCP branch | Preview separate LACP bundles, edit WAN routes and release shared CLI for the observed Primary through chat',
+  t => checkFgcpBranch(t, false));
+
+test('C09 | FGCP SD-WAN | Copy dual ISP and zone policy CLI before Primary evidence, then compare the exported ZIP',
+  t => checkFgcpBranch(t, true));
+
+const sdwanEditingPlanning = project => [
+  'Topology', `Project ${project}`, 'Node CORE-A C9300-24T 17.15.6', 'Node FW-A FG-201G 7.6.7 3704',
+  'VLAN 20 USERS', 'VLAN 90 NATIVE', 'Link L1 CORE-A Gi1/0/1 FW-A port9 trunk 20,90 90',
+  'IP FW-A 20 192.0.2.1/24', 'IP FW-A 90 198.51.100.1/24',
+  'WAN FW-A port19 203.0.113.2/29 gateway 203.0.113.1', 'WAN FW-A port20 198.18.1.2/29 gateway 198.18.1.1',
+  'SD-WAN FW-A INTERNET port19,port20 203.0.113.10,203.0.113.11 70',
+  'Egress FW-A 77 20 HTTPS 198.18.3.20/32 INTERNET accept on',
+].join('\n');
+
+test('C10 | SD-WAN edits | Hosted interpretation and short replies update the selected WAN, probes and zone after reload', async t => {
+  const evidence = ['Đổi gateway WAN dự phòng', 'Đổi đích ping SD-WAN', 'Đặt port20 làm đường chính SD-WAN', 'Đổi tên zone SD-WAN thành EDGE-INET'];
+  const app = await session(t, { message: 'Đã trích yêu cầu sửa hai đường WAN.', clarifications: [], assumptions: [],
+    workspacePatch: {}, topologyPlan: { evidence } });
+  const requests = [];
+  app.page.on('request', request => {
+    if (request.url().endsWith('/api/assistant/turn')) requests.push(JSON.parse(request.postData()));
+  });
+  await app.send(sdwanEditingPlanning('LOCAL-SDWAN-C10'));
+  const original = await app.currentZip();
+  const name = 'devices/FW-A/service/FW-A-services.cli';
+  assert.match(original[name], /set interface "port19"[\s\S]*set interface "port20"/);
+  const opening = 'Nhờ bạn cập nhật bản nháp này theo các mục sau: ' + evidence.join('. ') + '.';
+  assert.match(await app.send(opening), /next-hop IPv4 mới cho WAN port20 trên FW-A/);
+  assert.equal(requests.length, 1);
+  assert.doesNotMatch(JSON.stringify(requests[0]), /LOCAL-SDWAN-C10|198\.18\.1\.2|203\.0\.113\.10/);
+  assert.deepEqual(await app.currentZip(), {});
+  const conversation = await app.page.locator('#assistant-session').inputValue();
+  assert.match(await app.send('198.18.2.1'), /đích ping mới cho SD-WAN trên FW-A/);
+  await app.page.reload();
+  await app.page.waitForFunction(id => document.querySelector('#assistant-session')?.value === id, conversation);
+  assert.match(await app.send('203.0.113.12 và 203.0.113.13'), /port20.*gateway cùng subnet[\s\S]*next-hop IPv4 mới cho WAN port20/);
+  assert.deepEqual(await app.currentZip(), {});
+  await app.send('198.18.1.3');
+  const updated = await app.currentZip();
+  const cli = updated[name];
+  assert.match(cli, /edit 1\s+set interface "port20"\s+set zone "EDGE-INET"\s+set gateway 198\.18\.1\.3[\s\S]*edit 2\s+set interface "port19"/);
+  assert.match(cli, /set server "203\.0\.113\.12" "203\.0\.113\.13"[\s\S]*set sdwan-zone "EDGE-INET"[\s\S]*edit 77[\s\S]*set dstintf "EDGE-INET"[\s\S]*set nat enable/);
+  assert.match(updated['devices/FW-A/service/06-Rollback.md'], /delete 77[\s\S]*delete 70[\s\S]*delete "EDGE-INET"/);
+  assert.equal(updated['devices/CORE-A/02-interfaces.cli'], original['devices/CORE-A/02-interfaces.cli']);
+  assert.equal(updated['devices/FW-A/02-interfaces.cli'], original['devices/FW-A/02-interfaces.cli']);
+  assert.equal(app.calls(), 1);
+});
+
+test('C11 | Edit word order | A bounded DeepSeek retry grounds WAN, failover and policy edits and exports one verified ZIP', async t => {
+  const edits = [
+    { source: 'Trên FW-A, gateway của WAN dự phòng đổi sang 198.18.1.3', action: 'đổi', field: 'gateway', object: 'WAN dự phòng', device: 'Trên FW-A', value: '198.18.1.3' },
+    { source: 'Ở FW-A, cho port20 làm đường chính trong SD-WAN', action: 'cho', field: 'làm đường chính', object: 'SD-WAN', device: 'Ở FW-A', value: 'port20' },
+    { source: 'Với policy 77, đích đổi thành 198.18.3.25', action: 'đổi', field: 'đích', object: 'policy 77', value: '198.18.3.25' },
+  ];
+  const plain = 'Đổi tên zone SD-WAN thành EDGE-INET';
+  const evidence = [...edits.map(edit => edit.source), plain];
+  const bare = { message: 'Đã đọc yêu cầu sửa.', clarifications: [], assumptions: [], workspacePatch: {} };
+  const app = await session(t, [
+    { ...bare, topologyPlan: { evidence } },
+    { ...bare, topologyPlan: { evidence: [plain], edits: edits.toReversed() } },
+  ]);
+  const requests = [];
+  app.page.on('request', request => {
+    if (request.url().endsWith('/api/assistant/turn')) requests.push(JSON.parse(request.postData()));
+  });
+  await app.send(sdwanEditingPlanning('LOCAL-SDWAN-C11'));
+  const before = await app.currentZip();
+  const order = evidence.join('. ') + '.';
+  await app.send(order);
+  const after = await app.currentZip();
+  const cli = after['devices/FW-A/service/FW-A-services.cli'];
+  assert.match(cli, /edit 1\s+set interface "port20"\s+set zone "EDGE-INET"\s+set gateway 198\.18\.1\.3[\s\S]*edit 2\s+set interface "port19"/);
+  assert.match(cli, /set sdwan-zone "EDGE-INET"[\s\S]*set subnet 198\.18\.3\.25 255\.255\.255\.255[\s\S]*edit 77[\s\S]*set dstintf "EDGE-INET"/);
+  assert.equal(after['devices/CORE-A/02-interfaces.cli'], before['devices/CORE-A/02-interfaces.cli']);
+  assert.equal(app.calls(), 2);
+  assert.deepEqual(requests.map(request => request.context), [{ topologyContext: { amendment: true } }, { topologyContext: { amendment: true, retryEvidence: true } }]);
+  assert.doesNotMatch(JSON.stringify(requests), /LOCAL-SDWAN-C11|203\.0\.113\.10|Gi1\/0\/1/);
+});
+
+test('C12 | Create word order | A free-form Arista and FortiGate design asks for NAT and releases the scoped branch ZIP after review', async t => {
+  const evidence = [
+    'Switch CORE-A là CCS-720XP-24Y6 4.34.9.2M', 'Firewall FW-A là FG-201G FortiOS 7.6.7',
+    'VLAN 20 tên USERS', 'VLAN 90 tên NATIVE', 'Gateway VLAN 20 trên FW-A là 192.0.2.1/24', 'Gateway VLAN 90 trên FW-A là 198.51.100.1/24',
+  ];
+  const link = { source: 'Trunk mang VLAN 20,90 native VLAN 90 chạy từ phía FW-A dùng cổng port9 sang bên CORE-A lấy cổng Ethernet1',
+    a: 'FW-A dùng cổng port9', b: 'CORE-A lấy cổng Ethernet1', traffic: 'Trunk mang VLAN 20,90 native VLAN 90' };
+  const egress = [
+    { kind: 'wan', source: 'Cổng port19 trên FW-A dùng IP 203.0.113.2/29 cho WAN', device: 'trên FW-A', port: 'Cổng port19', address: 'IP 203.0.113.2/29' },
+    { kind: 'route', source: 'Qua cổng port19 và next-hop 203.0.113.1, FW-A dùng route mặc định 70',
+      device: 'FW-A', port: 'Qua cổng port19', gateway: 'next-hop 203.0.113.1', route: 'route mặc định 70' },
+    { kind: 'policy', source: 'HTTPS tới 198.18.3.20 được cho phép từ VLAN 20 trên FW-A qua cổng port19, policy 77',
+      device: 'trên FW-A', port: 'qua cổng port19', decision: 'cho phép', vlan: 'từ VLAN 20', service: 'HTTPS', destination: 'tới 198.18.3.20', id: 'policy 77' },
+  ];
+  const app = await session(t, { message: 'Đã đọc cấu hình chi nhánh.', clarifications: [], assumptions: [], workspacePatch: {},
+    topologyPlan: { evidence, links: [link], egress: egress.toReversed() } });
+  assert.match(await app.send([...evidence, link.source, ...egress.map(item => item.source)].join('. ')), /FW-A policy 77.*Bật hay tắt NAT/);
+  assert.deepEqual(await app.currentZip(), {});
+  const id = await app.page.locator('#assistant-session').inputValue();
+  await app.page.reload();
+  await app.page.waitForFunction(value => document.querySelector('#assistant-session')?.value === value, id);
+  await app.send('tắt');
+  const service = 'devices/FW-A/service/FW-A-services.cli';
+  assert.match(await app.page.locator(`[data-cli-file="${service}"] pre`).innerText(), /edit 70[\s\S]*set gateway 203\.0\.113\.1[\s\S]*edit 77[\s\S]*set nat disable/);
+  assert.equal(cliFiles(await app.currentZip()).length, 0);
+  await app.send('Tôi đã đối chiếu điều kiện topology');
+  const files = await app.currentZip();
+  assert.match(files['devices/CORE-A/02-interfaces.cli'], /interface Ethernet1[\s\S]*switchport trunk allowed vlan 20,90/);
+  assert.match(files[service], /set srcintf "USERS"\s+set dstintf "port19"[\s\S]*set service "HTTPS"[\s\S]*set nat disable/);
   assert.equal(app.calls(), 1);
 });
 

@@ -1,5 +1,5 @@
 import { supportsFortiGateHa, type FortiGateHaInput } from './deployment.ts';
-import { factoryFilename } from './factory.ts';
+import { factoryFilename, planObservedCleanup, prepareObservedPortSelections } from './factory.ts';
 import { fgcpConsoleCommands, fgcpConsoleMaxLength, readFgcpConsoleImport } from './fgcpConsoleImport.ts';
 import { stageFgcpConsoleProject } from './fgcpConsoleProject.ts';
 import { fgcpSelectedHardware, usesLegacyFgcpGuide } from './fgcpHardware.ts';
@@ -35,10 +35,15 @@ export function validateHaPairs(intent: NetworkIntent, nodes: ReadonlyMap<string
       const end = [link.a, link.b].find(e => e.host === host);
       if (!end) return [];
       if ((link.a.host === a && link.b.host === b) || (link.a.host === b && link.b.host === a)) refuse('Đường data FGCP phải nối vào mạng đối tác; khai báo heartbeat riêng trên dòng HA.');
-      return [JSON.stringify([end.port, link.mode, link.nativeVlan, [...link.vlans].sort((x, y) => x-y)])];
+      const peer = link.a === end ? link.b : link.a;
+      if (end.members && nodes.get(peer.host)?.device.fortios) refuse(`LACP ${end.port} của ${a}/${b} cần hai nhóm riêng trên phía switch.`);
+      return [JSON.stringify([end.port, end.members?.slice().sort(), link.mode, link.nativeVlan, [...link.vlans].sort((x, y) => x-y)])];
     }).sort();
     const sides = [wiring(a), wiring(b)];
-    if (!sides[0].length || JSON.stringify(sides[0]) !== JSON.stringify(sides[1])) refuse(`Cổng data, VLAN và native VLAN của ${a}/${b} cần đối xứng trên hai đường nối thực tế.`);
+    if (!sides[0].length || JSON.stringify(sides[0]) !== JSON.stringify(sides[1])) refuse(`Cổng data, nhóm LACP, VLAN và native VLAN của ${a}/${b} cần đối xứng trên hai đường nối thực tế.`);
+    const hasLacp = intent.links.some(link => [link.a, link.b].some(end => end.host === a && end.members));
+    if (hasLacp) pair.lacpSecondary ??= 'enable';
+    else if (pair.lacpSecondary) refuse(`${a}/${b} cần link LACP trước khi chọn cách Secondary đàm phán.`);
     if (intent.addresses.some(address => address.host === b) || intent.nodes.find(node => node.hostname === b)?.baseline) {
       refuse(`Khai báo IP và baseline dùng chung một lần trên dòng thiết kế của ${a}. Primary được xác minh riêng sau khi ghép cụm.`);
     }
@@ -64,6 +69,7 @@ export function prepareNetworkHa(project: ProjectInput, device: DeviceCatalogEnt
   const deployment: FortiGateHaInput = { kind: 'fortigate-ha', peerHostname: pair.b, groupName: pair.groupName, groupId: pair.groupId,
     sessionPickup: pair.sessionPickup, heartbeat1: pair.heartbeat1, heartbeat2: pair.heartbeat2,
     priorityA: pair.priorityA, priorityB: pair.priorityB, wanPort: '', lanPort: '',
+    ...(pair.lacpSecondary && { lacpSecondary: pair.lacpSecondary }),
     ...(review?.hosts.includes(prepKey) && { haPrepReviewed: true }) };
   project = { ...project, deployment };
   const inputs = captures.filter(item => item.host === pair.a || item.host === pair.b);
@@ -88,25 +94,43 @@ export function prepareNetworkHa(project: ProjectInput, device: DeviceCatalogEnt
     primaryHost = parsed.observation.primary === 'a' ? pair.a : pair.b;
     if (capture.host !== primaryHost) refuse(`Transcript Primary phải được gắn đúng hostname ${primaryHost}.`);
     if (!parsed.evidence) refuse(`Kèm bảng show đầy đủ của ${primaryHost} sau hai lệnh status để kiểm tra cổng dùng chung.`);
-    const plannedParents = new Set([...project.physical.map(p => p.port), ...project.vlans.map(v => v.parent)]);
+    const aggregates = new Set(project.aggregates.map(aggregate => aggregate.name));
+    const plannedParents = new Set([...project.physical.map(p => p.port), ...project.vlans.map(v => v.parent)].filter(name => !aggregates.has(name)));
+    const members = project.aggregates.flatMap(aggregate => aggregate.members);
+    const observed = new Map(parsed.evidence.physicalInterfaces?.map(port => [port.name, port]));
     if (!parsed.evidence.hasBoundedInterfaceTable || !parsed.evidence.hasBothLanTables || !parsed.evidence.hasDhcpTable || !parsed.evidence.ntp ||
-      [...plannedParents].some(port => !parsed.evidence!.physicalInterfaces?.some(iface => iface.name === port && iface.mode === 'static'))) {
+      [...plannedParents].some(port => observed.get(port)?.mode !== 'static') || members.some(port => !observed.has(port))) {
       refuse('Đọc đầy đủ interface vật lý, hai bảng LAN switch, DHCP và NTP theo nhóm lệnh của Primary hiện tại.');
     }
     const staged = stageFgcpConsoleProject(project, parsed.observation, parsed.evidence);
     if ('error' in staged) refuse(staged.error);
     project = staged.project;
     const signoff = 'HA-PORTS:' + primaryHost;
-    if (review?.hosts.includes(signoff) && sameEvidence(review.captures, captures)) {
+    const reviewed = review?.hosts.includes(signoff) && sameEvidence(review.captures, captures);
+    if (members.length) {
+      const inspected = generate(project);
+      const cleanup = planObservedCleanup(project.fortiEvidence, inspected.usedPhysicalPorts, members, inspected.fortilinkPorts,
+        device.ports, inspected.memberAddresses);
+      const selection = prepareObservedPortSelections(project, cleanup, inspected.factoryKey, inspected.fortilinkPorts,
+        inspected.memberAddresses, inspected.verifiedFortiPrimary);
+      if (selection !== project) project = reviewed ? { ...selection,
+        ...(selection.factory && { factory: { ...selection.factory, confirmed: true } }),
+        ...(selection.fortilink && { fortilink: { ...selection.fortilink, confirmed: true } }),
+      } : selection;
+    }
+    if (reviewed) {
       project = { ...project, restoredPortReviewKey: generate(project).restoredPortReview?.key };
     } else reviews.push(signoff);
   }
   const result = generate(project);
   const blocking = result.issues.filter(issue => issue.severity === 'error' || issue.pending);
-  const hard = blocking.filter(issue => !issue.pending);
+  const needsMemberEvidence = !primaryHost && project.aggregates.length > 0;
+  const awaitingMemberTable = (path: string) => needsMemberEvidence && ['factory.clearZtp', 'factory.dhcpClientPorts'].includes(path);
+  const hard = blocking.filter(issue => !issue.pending && !awaitingMemberTable(issue.path));
   if (hard.length) refuse(hard.map(issue => `${pair.a}/${pair.b} · ${issue.message}`).join('\n'));
   if (blocking.some(issue => issue.path === 'deployment.haPrepReviewed')) reviews.push(prepKey);
-  pending.push(...blocking.map(issue => `${pair.a}/${pair.b} · ${issue.message}`));
+  pending.push(...blocking.filter(issue => !awaitingMemberTable(issue.path)).map(issue => `${pair.a}/${pair.b} · ${issue.message}`));
+  if (blocking.some(issue => awaitingMemberTable(issue.path))) pending.push(`${pair.a}/${pair.b} · Đọc bảng cổng trên Primary để xác định DHCP client của các member LACP.`);
   const shared = result.files.find(f => f.name === '02-interfaces.cli');
   const deliveryPrimary = !blocking.length && primaryHost && result.verifiedFortiPrimary?.name === primaryHost && shared ? primaryHost : undefined;
   if (!deliveryPrimary && !pending.length) pending.push(`${pair.a}/${pair.b} · Chờ đối chiếu cổng và Primary trước khi xuất phần dùng chung.`);

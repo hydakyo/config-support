@@ -2,6 +2,7 @@ import { isUnicastIpv4, integerInRange, parseCidr, validHostname } from './valid
 import { normalizeRequest } from './assistantIntent.ts';
 import { forwardingSegments, verifyForwardingPath } from './assistantForwarding.ts';
 import type { DeviceCatalogEntry } from './model.ts';
+import type { NetworkSdwanFailover } from './assistantNetworkInput.ts';
 
 export const fortiServiceExample = [
   'Thiết bị mới FG-201G FortiOS 7.6.7 hostname FW-HQ',
@@ -69,7 +70,7 @@ type FortiServiceCluster = { a: string; b: string; primary?: string };
 
 /** Greenfield IPv4 unicast in root VDOM, VRF 0. Parse every source line before emitting any file. */
 export function compileFortiServices(entry: DeviceCatalogEntry, hostname: string, input: string, topologyInterfaces?: ReadonlyMap<string, string>,
-  cluster?: FortiServiceCluster) {
+  cluster?: FortiServiceCluster, sdwan?: NetworkSdwanFailover) {
   if (!validHostname(hostname) || !supportsFortiServiceDesign(entry)) throw new Error('Bộ sinh route và policy này hỗ trợ FortiGate vật lý chạy FortiOS 7.6.7 build 3704.');
   const links = new Map<string, { ip: NonNullable<ReturnType<typeof parseCidr>>, source: Evidence }>();
   const addresses = new Map<string, Address>(), policies: Policy[] = [], routes: Route[] = [];
@@ -104,20 +105,27 @@ export function compileFortiServices(entry: DeviceCatalogEntry, hostname: string
       policies.push({ id, name, from, to, src, dst, service: service.toUpperCase(), action, nat, source });
     } else fail(line, 'Yêu cầu chưa được ánh xạ. Dùng mẫu Route và policy, mỗi dòng một đối tượng. Toàn bộ gói đang chờ.');
   }
-  if (!routes.length && !addresses.size && !policies.length) throw new Error('Chưa có route, address hoặc policy trong yêu cầu.');
+  if (!sdwan && !routes.length && !addresses.size && !policies.length) throw new Error('Chưa có route, address hoặc policy trong yêu cầu.');
   if (topologyInterfaces && links.size !== topologyInterfaces.size) throw new Error('Cần toàn bộ interface có CIDR trong topology để đối chiếu đường đi.');
   for (const r of routes) {
+    if (sdwan && (Number(r.id) === sdwan.routeId || r.cidr.first === 0 && r.cidr.last === 2 ** 32 - 1)) {
+      fail(r.source.line, `Route trùng ID ${sdwan.routeId} hoặc prefix của default route qua zone ${sdwan.zone}.`);
+    }
+    if (sdwan?.members.includes(r.port)) fail(r.source.line, `Cổng ${r.port} là member SD-WAN. Kiểm tra lại đích route và zone ${sdwan.zone}.`);
     const ip = links.get(r.port)?.ip, gw = network(r.gateway + '/32')!.first;
     if (!ip || r.gateway === ip.address || gw < ip.first || gw > ip.last || (ip.last - ip.first > 1 && (gw === ip.first || gw === ip.last))) fail(r.source.line, 'Gateway phải là host khác trên subnet của interface đã khai báo.');
   }
   const table = forwardingSegments([
     ...[...links].map(([port, { ip }]) => ({ first: ip.first, last: ip.last, port, kind: 'connected' as const, label: 'connected ' + port })),
     ...routes.map(r => ({ ...r.cidr, port: r.port, kind: 'static' as const, label: 'route ' + r.id })),
+    // The topology compiler has already rendered and validated the two real WAN next hops.
+    ...(sdwan ? [{ first: 0, last: 2 ** 32 - 1, port: sdwan.zone, kind: 'static' as const, label: 'default route ' + sdwan.routeId }] : []),
   ]);
   const localIps = new Set([...links.values()].map(link => link.ip.address));
-  const paths: string[] = [];
+  const paths = sdwan?.probes.map(probe => verifyForwardingPath(table, network(probe + '/32')!, sdwan.zone, 'SD-WAN · ping health-check ' + probe)) ?? [];
   for (const [i, p] of policies.entries()) {
-    if (p.from === p.to || !links.has(p.from) || !links.has(p.to) || !addresses.has(p.src) || !addresses.has(p.dst)) fail(p.source.line, 'Policy thiếu interface hoặc address đã định nghĩa, hoặc dùng cùng cổng vào và ra.');
+    if (sdwan && (sdwan.members.includes(p.from) || sdwan.members.includes(p.to))) fail(p.source.line, `Policy qua SD-WAN phải dùng zone ${sdwan.zone}.`);
+    if (p.from === p.to || !links.has(p.from) || !(links.has(p.to) || p.to === sdwan?.zone) || !addresses.has(p.src) || !addresses.has(p.dst)) fail(p.source.line, 'Policy thiếu interface hoặc address đã định nghĩa, hoặc dùng cùng cổng vào và ra.');
     const covers = (a: string, b: string) => addresses.get(a)!.cidr.first <= addresses.get(b)!.cidr.first && addresses.get(a)!.cidr.last >= addresses.get(b)!.cidr.last;
     if (policies.slice(0, i).some(prev => p.from === prev.from && p.to === prev.to && p.service === prev.service && covers(prev.src, p.src) && covers(prev.dst, p.dst))) fail(p.source.line, 'Policy bị che bởi policy trước đó trong cùng yêu cầu.');
     const context = 'Dòng ' + p.source.line + ' · Policy ' + p.id;
@@ -150,7 +158,7 @@ export function compileFortiServices(entry: DeviceCatalogEntry, hostname: string
     summary: 'Đã kiểm tra ' + routes.length + ' static route, ' + addresses.size + ' address và ' + policies.length + ' policy. Các dòng Interface là điều kiện hiện trạng cần đối chiếu trước khi áp dụng.',
     files: [
       { name: '00-Precheck.md', text: ['# ' + hostname + ' · FortiOS ' + entry.version + ' build ' + entry.build, deployment, ...primaryCheck,
-        'Xác nhận VDOM root, VRF 0, chế độ NAT/route và central NAT tắt. Đối chiếu connected route sau khi nạp interfaces và xác nhận các route hiện hữu. Dừng nếu có PBR, SD-WAN hay route khác tác động tới luồng. Sao lưu cấu hình.',
+        'Xác nhận VDOM root, VRF 0, chế độ NAT/route và central NAT tắt. Đối chiếu connected route sau khi nạp interfaces và xác nhận các route hiện hữu. Dừng nếu có PBR, SD-WAN hay route hiện hữu tác động tới luồng. Sao lưu cấu hình.',
         'Dùng show firewall address, show router static và show firewall policy để xác nhận tên object và ID còn trống. Dừng nếu interface thuộc zone/SD-WAN hoặc policy cũ che rule. So sánh trực tiếp từng IP/cổng với thiết kế.',
         ...[...links.values()].map(l => '- ' + l.source.body), 'Xác nhận chính sách chạy mọi thời điểm và ghi log toàn bộ traffic. Thay đổi route có thể chuyển hướng lưu lượng ngay.'].join('\n') },
       { name: hostname + '-services.cli', text: sections.join('\n') },

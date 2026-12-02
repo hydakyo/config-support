@@ -70,8 +70,15 @@ export function readAssistantPlan(value: unknown): AssistantPlan | undefined {
   if ([...plan.clarifications, ...plan.assumptions].some((text) => !text.trim() || text.length > 1_000 || looksLikeConfiguration(text))) return;
   if (containsConfigurationText(plan.workspacePatch) || containsConfigurationText(plan.switchBatchPatch) ||
       containsConfigurationText(plan.routingPlan) || containsConfigurationText(plan.topologyPlan)) return;
-  if (plan.topologyPlan && (plan.routingPlan || plan.switchBatchPatch || Object.keys(plan.workspacePatch).length ||
-      plan.topologyPlan.evidence.length > 60 || plan.topologyPlan.evidence.some(text => !text.trim() || text.length > 512 || /[\r\n]/.test(text)))) return;
+  if (plan.topologyPlan) {
+    const { kind, evidence, links, edits, egress } = plan.topologyPlan;
+    const invalidQuote = (text: string) => !text.trim() || text.length > 512 || /[\r\n]/.test(text);
+    if (plan.routingPlan || plan.switchBatchPatch || Object.keys(plan.workspacePatch).length ||
+        (kind && (links !== undefined || edits !== undefined || egress !== undefined)) || (edits?.length && (links?.length || egress?.length)) ||
+        evidence.length + (links?.length ?? 0) + (edits?.length ?? 0) + (egress?.length ?? 0) > 60 ||
+        evidence.some(invalidQuote) || links?.some(link => Object.values(link).some(invalidQuote)) ||
+        edits?.some(edit => Object.values(edit).some(invalidQuote)) || egress?.some(item => Object.values(item).some(invalidQuote))) return;
+  }
   if (plan.routingPlan && (plan.switchBatchPatch || Object.keys(plan.workspacePatch).length || plan.routingPlan.evidence.length > 24 ||
       plan.routingPlan.evidence.some(text => !text.trim() || text.length > 160 || /[\r\n]/.test(text)))) return;
   try {

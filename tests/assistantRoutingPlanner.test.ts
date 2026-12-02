@@ -3,6 +3,7 @@ import { test } from 'node:test';
 import type { AssistantPlan } from '../src/assistantContract.ts';
 import { runAssistantDesignTurn } from '../src/assistantEngineer.ts';
 import { readAssistantPlan } from '../src/assistantPlanValidation.ts';
+import { routingExamples } from '../src/assistantRoutingIntent.ts';
 import { assistantCapabilities } from '../src/assistantCapabilities.ts';
 import { devices } from '../src/catalog.ts';
 import { runLocalConversationTurn } from '../src/assistantWorkOrder.ts';
@@ -51,6 +52,42 @@ test('a text-only grammar error can go online while an invalid data value stays 
   assert.equal(runLocalConversationTurn(bgp, [], draft, false)?.routingNeedsInterpretation, true);
   const wrongPort = 'FG-201G 7.6.7 hostname EDGE-2, BGP local AS 64512, neighbor 192.0.2.2 remote AS 64513, router-id 192.0.2.1, trên port999 192.0.2.1/24 VRF 0.';
   assert.equal(runLocalConversationTurn(wrongPort, [], draft, false)?.routingNeedsInterpretation, false);
+});
+
+test('a single local dual-WAN request binds the intended underlay and primary/backup roles for common FortiGate models', () => {
+  for (const [model, main, standby] of [['FG-100F', 'wan1', 'wan2'], ['FG-200F', 'port19', 'port20']]) {
+    const request = routingExamples.sdwan.replace('FG-200F', model).replace('member 1 port19', 'member 1 ' + main)
+      .replace('member 2 port20', 'member 2 ' + standby);
+    const packageResult = runLocalConversationTurn(request, [], draft, false)!;
+    assert.match(packageResult.summary, new RegExp(`chính ${main}, dự phòng ${standby}`));
+    assert.match(packageResult.files.find(f => f.name.endsWith('-sdwan.cli'))?.text ?? '', /set priority-members 1 2/);
+  }
+});
+
+test('hosted dual-WAN extraction preserves member ownership across a short IP reply and greenfield confirmation', async () => {
+  const evidence = [
+    'zone INTERNET', 'Đường dự phòng member 1 port19 gateway 192.0.2.1',
+    'Đường chính member 2 port20 IP 198.51.100.2/30 gateway 198.51.100.1',
+    'Đặt IP tĩnh cho các cổng WAN', 'SLA WAN-PING ping 203.0.113.10 và 203.0.113.11', 'Route mặc định 70 qua zone INTERNET',
+  ];
+  const text = 'Nhờ dựng SD-WAN FG-200F FortiOS 7.6.7 hostname EDGE-DUAL. ' + evidence.join('. ');
+  const initial = await runAssistantDesignTurn(turn([text]), async () => plan('sdwan', evidence.toReversed()));
+  assert.match(initial.message, /member 1 cần IP\/CIDR local/);
+  const accepted = initial.progress.delivery!;
+  assert.ok(accepted.routingReview);
+  const next = runLocalConversationTurn('Member 1 IP local 192.0.2.2/30', [], draft, false, accepted)!;
+  assert.equal(next.files.some(f => f.name.endsWith('.cli')), false);
+  const preview = next.previewFiles!.find(f => f.name === 'EDGE-DUAL-sdwan.cli')!.text;
+  assert.match(preview, /edit "port19"\s+set mode static\s+set ip 192\.0\.2\.2 255\.255\.255\.252/);
+  assert.match(preview, /set priority-members 2 1/);
+  const confirmed = runLocalConversationTurn('Xác nhận đây là thiết bị mới.', [], draft, false, next)!;
+  assert.equal(confirmed.files.find(f => f.name === 'EDGE-DUAL-sdwan.cli')?.text, preview);
+  for (const invalid of [evidence.slice(0, -1), evidence.map(part => part.replace('member 1 port19', 'member 1 port20')),
+    [...evidence.slice(0, 1), 'member 1 port19 gateway 192.0.2.1', ...evidence.slice(2)]]) {
+    const held = await runAssistantDesignTurn(turn([text]), async () => plan('sdwan', invalid));
+    assert.equal(held.progress.delivery, undefined);
+    assert.match(held.message, /chưa (?:được ánh xạ|khớp)/);
+  }
 });
 
 test('FortiGate 100F and 200F advertise and compile the same verified eBGP design for their catalog release', async () => {

@@ -33,8 +33,8 @@ const rules = {
   ],
   sdwan: [
     clause(String.raw`zone` + assignment + String.raw`(?<zone>[a-z][a-z0-9_-]*)`),
-    clause(String.raw`member(?:\s+id)?` + assignment + String.raw`(?<member>\d+)`),
-    clause(String.raw`(?:gateway|next[- ]hop)` + assignment + '(?<gateway>' + ipv4 + ')'),
+    clause(String.raw`(?:member|thanh vien)(?:\s+(?:id|so))?` + assignment + String.raw`(?<member>\d+)`),
+    clause(String.raw`(?:gateway|gw|next[- ]hop|cong mac dinh)` + assignment + '(?<gateway>' + ipv4 + ')'),
     clause(String.raw`(?:(?:tren|on)\s+)?(?:(?:cong|interface)\s+)?(?<port>(?:port|wan|internal|x)\d+)`),
     hostCidr, vrf,
   ],

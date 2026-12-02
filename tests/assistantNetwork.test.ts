@@ -76,6 +76,74 @@ test('physical loops across independent switch links block the entire package', 
   assert.deepEqual(run(text).files, []);
 });
 
+test('the topology compiler uses each existing switch adapter for logical LACP membership and cable pairs', () => {
+  const samples = [
+    ['C9300-24T 17.15.6', 'Po1', 'Gi1/0/1+Gi1/0/2', /channel-group 1 mode active/],
+    ['C1000-8T-2G-L 15.2(7)E14', '1', 'Gi1/0/1+Gi1/0/2', /channel-group 1 mode active/],
+    ['C1200-24T-4G 4.1.9.94', '1', 'gi1/0/1+gi1/0/2', /channel-group 1 mode auto/],
+    ['N9K-C93180YC-FX3 10.4(8)M', '1', 'Ethernet1/1+Ethernet1/2', /channel-group 1 mode active/],
+    ['JL724A 10.13.1000', '1', '1/1/1+1/1/2', /interface lag 1\s+lacp mode active/],
+    ['JL253A WC.16.11.0027', '1', '1+2', /trunk 1,2 Trk1 lacp/],
+    ['JL828A 7.1.070 R6351P02-US', '1', 'GigabitEthernet1/0/1+GigabitEthernet1/0/2', /link-aggregation mode dynamic/],
+    ['EX4100-24T 23.4R2-S7', 'ae0', 'ge-0/0/0+ge-0/0/1', /aggregated-ether-options lacp active/],
+    ['CCS-720XP-24Y6 4.34.9.2M', 'Port-channel1', 'Ethernet1+Ethernet2', /channel-group 1 mode active/],
+    ['FS-124F 7.6.6 1137', 'FABRIC', 'port1+port2', /edit "FABRIC"\s+set mode lacp-active/],
+    ['S5735-L24T4XE-A-V2 V600R024C10', '1', 'GE1/0/1+GE1/0/2', /interface Eth-Trunk 1\s+mode lacp-static/],
+  ] as const;
+  for (const [node, lag, ports, cli] of samples) {
+    const allowed = lag === 'ae0' ? '20,90' : '20,90 90';
+    const input = `Topology\nNode SW-A ${node}\nNode SW-B ${node}\nVLAN 20 USERS\nVLAN 90 NATIVE\nLACP L1 SW-A ${lag} ${ports} SW-B ${lag} ${ports} trunk ${allowed}\nPath SW-A SW-B 20`;
+    const beforeReview = run(input);
+    const result = run(input, { input, hosts: beforeReview.factoryReviewHosts });
+    assert.equal(result.ready, true, node + ' · ' + result.summary);
+    for (const host of ['SW-A', 'SW-B']) assert.match(result.files.find(f => f.name === `devices/${host}/02-interfaces.cli`)?.text ?? '', cli, node);
+    for (const [index, member] of ports.split('+').entries()) {
+      assert.ok(result.files.find(f => f.name === '02-Cabling.md')?.text.includes(`L1/${index + 1} | SW-A | ${member} | SW-B | ${member}`), node);
+    }
+    assert.match(result.files.find(f => f.name === '05-Verification.md')!.text, /SW-A → SW-B qua L1/);
+  }
+});
+
+const haLacp = haExample.replace('Link L1 CORE-A Gi1/0/1 FW-A port9', 'LACP L1 CORE-A Po1 Gi1/0/1-2 FW-A FABRIC port9-10')
+  .replace('Link L2 CORE-A Gi1/0/2 FW-B port9', 'LACP L2 CORE-A Po2 Gi1/0/3-4 FW-B FABRIC port9-10');
+
+test('HA LACP reserves member ports, enforces separate groups and matches the shared VLANs across both nodes', () => {
+  const pending = run(haLacp);
+  assert.equal(pending.stage, 'ha-preparation', pending.summary);
+  assert.match(pending.previewFiles?.find(file => file.name === 'clusters/FW-A--FW-B/02-interfaces.cli')?.text ?? '', /set lacp-ha-secondary enable/);
+  assert.equal(run(haLacp.replace('ha port16 on', 'ha port16 on disable')).previewFiles?.some(f => f.text.includes('set lacp-ha-secondary disable')), true);
+  const changed = readNetworkIntent(update(haLacp, 'Thêm VLAN 200 tên SERVER từ CORE-A đến FW-A'));
+  assert.deepEqual(changed.links.map(l => l.vlans), [[20,90,200],[20,90,200]]);
+  const rewired = update(haLacp, 'Đổi cổng thành viên LACP của CORE-A trên link L2 thành Gi1/0/5-6. Đổi nhóm LACP của CORE-A trên link L2 thành Po3.');
+  const rewiredFiles = new Map(run(rewired).stageFiles?.map(f => [f.name, f.text]));
+  assert.match(rewiredFiles.get('02-Cabling.md') ?? '', /L2\/2 \| CORE-A \| Gi1\/0\/6 \| FW-B \| port10/);
+  const rewiredCli = run(rewired).previewFiles?.find(f => f.name === core)?.text ?? '';
+  assert.match(rewiredCli, /channel-group 1 mode active/);
+  assert.match(rewiredCli, /channel-group 3 mode active/);
+  assert.doesNotMatch(rewiredCli, /channel-group 2 mode active/);
+  const oneSided = readNetworkIntent(haLacp);
+  delete oneSided.links[0].b.members;
+  const cases = [
+    [JSON.stringify(oneSided), /cả hai đầu link LACP/],
+    [haLacp.replace('FW-B FABRIC port9-10', 'FW-B FABRIC port9-11'), /số cổng LACP bằng nhau/],
+    [haLacp.replace('FW-B FABRIC port9-10', 'FW-B FABRIC port10-11'), /cần đối xứng/],
+    [haLacp.replace('Po2 Gi1/0/3-4', '1 Gi1/0/3-4'), /LACP/],
+    [haLacp.replace('Gi1/0/1-2', 'Gi1/0/1+Gi1/0/1'), /bị lặp/],
+    [haLacp.replaceAll('port9-10', 'port9+ha'), /cổng LACP port9 \+ ha/],
+    [haLacp + '\nAccess CORE-A Gi1/0/2 20', /đã gán cho link/],
+    [haLacp + '\nWAN FW-A port10 203.0.113.2/29', /đã dùng cho link/],
+    [haLacp.replace('ha port16 on', 'ha port10 on'), /hai cổng heartbeat riêng/],
+    [haLacp.replace('LACP L2 CORE-A', 'LACP L2 ACC') + '\nNode ACC C9300-24T 17.15.6\nLink UPLINK CORE-A Gi1/0/8 ACC Gi1/0/8 access 90', /VLAN 20 bị đứt giữa các nhóm link/],
+  ] as const;
+  for (const [ input, rejection ] of cases) {
+    const result = run(input);
+    assert.equal(result.ready, false);
+    assert.match(result.summary, rejection);
+    assert.deepEqual(result.files, []);
+    assert.equal(result.previewFiles, undefined);
+  }
+});
+
 test('hardware gates can only be acknowledged for a matching planning input and an explicitly reviewed hostname', () => {
   const arista = 'Topology\nNode ACC CCS-720XP-24Y6 4.34.9.2M\nNode CORE-A C9300-24T 17.15.6\nVLAN 20 USERS\nLink L1 CORE-A Gi1/0/1 ACC Ethernet1 access 20';
   const blocked = run(arista);
@@ -207,6 +275,20 @@ test('only matching current Primary evidence plus a separate port review release
   }
 });
 
+test('HA LACP requires physical member evidence and compiles a policy from the native aggregate address', () => {
+  const input = haLacp + '\nPermitOnly FW-A 90 HTTPS 192.0.2.55';
+  const captures = [{ host: 'FW-B', phase: 'primary' as const, text: primaryCapture(['port10']) }];
+  const pending = run(input, undefined, captures);
+  assert.deepEqual(pending.factoryReviewHosts, ['HA-PORTS:FW-B'], pending.summary);
+  assert.equal(pending.ready, false);
+  const finished = run(input, { input, hosts: pending.factoryReviewHosts, captures }, captures);
+  assert.equal(finished.ready, true, finished.summary);
+  assert.match(finished.files.find(f => f.name.endsWith('primary-FW-B/service/FW-B-services.cli'))?.text ?? '', /set srcintf "FABRIC"\s+set dstintf "USERS"/);
+  const incomplete = run(input, undefined, [{ ...captures[0], text: primaryCapture() }]);
+  assert.equal(incomplete.stageFiles, undefined);
+  assert.match(incomplete.summary, /Đọc đầy đủ interface vật lý/);
+});
+
 const haWan = haExample + '\nWAN FW-A port19 203.0.113.2/29\nRoute FW-A 1 0.0.0.0/0 203.0.113.1 port19' +
   '\nEgress FW-A 77 20 HTTPS 198.18.1.20/32 port19 accept on\nPermitOnly FW-A 90 HTTPS 192.0.2.55';
 const clusterDir = 'clusters/FW-A--FW-B/';
@@ -271,6 +353,76 @@ test('FGCP WAN rejects node-specific edits, reserved links, missing WAN evidence
   const missing = run(haWan, { input: haWan, hosts: ['HA-PORTS:FW-B'], captures: noWan }, noWan);
   assert.match(missing.summary, /đầy đủ interface vật lý/);
   assert.deepEqual(missing.files, []);
+});
+
+const sdwanRows = '\nWAN FW-A port19 203.0.113.2/29 gateway 203.0.113.1\nWAN FW-A port20 198.18.1.2/29 gateway 198.18.1.1' +
+  '\nSD-WAN FW-A INTERNET PORT19,Port20 203.0.113.10,203.0.113.11 70';
+const sdwanOrder = haExample + sdwanRows + '\nEgress FW-A 77 20 HTTPS 198.18.2.20/32 internet accept on';
+
+test('FGCP SD-WAN previews both WANs and releases the same zone, route and policy only for the observed Primary', () => {
+  const draft = run(sdwanOrder);
+  assert.equal(draft.stage, 'ha-preparation', draft.summary);
+  assert.ok(draft.stageFiles?.every(file => !file.name.includes('/service/')));
+  const preview = draft.previewFiles?.find(file => file.name.endsWith('-services.cli'))!.text ?? '';
+  assert.match(preview, /config members\s+edit 1\s+set interface "port19"\s+set zone "INTERNET"\s+set gateway 203\.0\.113\.1[\s\S]*edit 2\s+set interface "port20"\s+set zone "INTERNET"\s+set gateway 198\.18\.1\.1/);
+  assert.match(preview, /edit "WAN-PING"[\s\S]*set server "203\.0\.113\.10" "203\.0\.113\.11"\s+set members 1 2[\s\S]*set priority-members 1 2/);
+  assert.doesNotMatch(preview, /config system interface/);
+  const service = readBranchCli(preview.slice(preview.indexOf('config router static')));
+  assert.equal(service.get('router static')?.get('70')?.get('sdwan-zone'), '"INTERNET"');
+  assert.equal(service.get('firewall policy')?.get('77')?.get('dstintf'), '"INTERNET"');
+  assert.equal(service.get('firewall policy')?.get('77')?.get('nat'), 'enable');
+
+  const captures = [{ host: 'FW-B', phase: 'primary' as const, text: primaryCapture(['port19', 'port20']) }];
+  const ready = run(sdwanOrder, { input: sdwanOrder, hosts: ['HA-PORTS:FW-B'], captures }, captures);
+  assert.equal(ready.ready, true, ready.summary);
+  const files = new Map(ready.files.map(({ name, text }) => [name, text]));
+  const primary = clusterDir + 'primary-FW-B/';
+  const directory = primary + 'service/';
+  assert.deepEqual([...files.keys()].filter(name => name.endsWith('-services.cli')), [directory + 'FW-B-services.cli']);
+  assert.equal(files.get(directory + 'FW-B-services.cli'), preview);
+  const interfaces = readBranchCli(files.get(primary + '02-interfaces.cli')!).get('system interface');
+  assert.equal(interfaces?.get('port19')?.get('ip'), '203.0.113.2 255.255.255.248');
+  assert.equal(interfaces?.get('port20')?.get('ip'), '198.18.1.2 255.255.255.248');
+  assert.match(files.get(directory + '00-Precheck.md')!, /Primary phải còn là FW-B[\s\S]*FGCP A\/P FW-A\/FW-B/);
+  assert.match(files.get(directory + '05-Verification.md')!, /diagnose sys sdwan health-check/);
+  assert.match(files.get(directory + '06-Rollback.md')!, /delete 77[\s\S]*delete 70[\s\S]*delete "WAN-PING"[\s\S]*delete "INTERNET"/);
+  assert.match(files.get(directory + '07-Validation.md')!, /đích DST_P77 → INTERNET qua default route 70/);
+  assert.match(files.get('05-Verification.md')!, /SNAT dùng IP port19 203\.0\.113\.2 hoặc port20 198\.18\.1\.2/);
+  const manifest = JSON.parse(files.get('manifest.json')!);
+  assert.deepEqual(manifest.sdwan, [{ host: 'FW-A', zone: 'INTERNET', members: ['port19', 'port20'], probes: ['203.0.113.10', '203.0.113.11'], routeId: 70 }]);
+  assert.ok(manifest.devices.filter((node: { hostname: string }) => node.hostname.startsWith('FW-'))
+    .every((node: { ports: string[] }) => ['port19', 'port20'].every(port => node.ports.includes(port))));
+
+  const missing = [{ ...captures[0], text: primaryCapture(['port19']) }];
+  assert.match(run(sdwanOrder, undefined, missing).summary, /đầy đủ interface vật lý/);
+});
+
+test('SD-WAN alone on a standalone topology does not grant traffic or add a second underlay block', () => {
+  const result = output(example + sdwanRows);
+  const cli = result.get('devices/FW-A/service/FW-A-services.cli')!;
+  assert.match(cli, /config system sdwan[\s\S]*set sdwan-zone "INTERNET"/);
+  assert.doesNotMatch(cli, /config firewall policy|config system interface/);
+});
+
+test('topology SD-WAN refuses incomplete gateway, collisions and contradictory forwarding', () => {
+  for (const [input, expected] of [
+    [sdwanOrder.replace(' gateway 198.18.1.1', ''), /cần IPv4\/CIDR và gateway/],
+    [sdwanOrder.replace('gateway 198.18.1.1', 'gateway 198.18.2.1'), /gateway cùng subnet/],
+    [sdwanOrder.replace('PORT19,Port20', 'PORT19,port19'), /hai cổng khác nhau/],
+    [sdwanOrder.replace('SD-WAN FW-A', 'SD-WAN FW-B'), /node đại diện FW-A/],
+    [sdwanOrder.replace('INTERNET PORT19', 'USERS PORT19'), /trùng tên interface/],
+    [sdwanOrder.replace('internet accept on', 'port19 accept on'), /Policy qua SD-WAN phải dùng zone INTERNET/],
+    [sdwanOrder + '\nRoute FW-A 70 198.18.3.0/24 198.51.100.2 port9', /Route trùng ID 70/],
+    [sdwanOrder + '\nRoute FW-A 71 0.0.0.0/0 198.51.100.2 port9', /prefix của default route/],
+    [sdwanOrder + '\nRoute FW-A 72 198.18.3.0/24 203.0.113.1 port19', /member SD-WAN/],
+    [sdwanOrder + '\nRoute FW-A 73 198.18.2.0/24 198.51.100.2 port9', /DST_P77.*chọn route 73 qua port9/],
+    [sdwanOrder + '\nRoute FW-A 74 203.0.113.10/32 198.51.100.2 port9', /ping health-check.*chọn route 74 qua port9/],
+  ] as const) {
+    const refused = run(input);
+    assert.match(refused.summary, expected);
+    assert.deepEqual(refused.files, []);
+    assert.equal(refused.previewFiles, undefined);
+  }
 });
 
 test('versioned project baselines reach the real shared HA renderer and keep the project and locked-field boundaries', () => {

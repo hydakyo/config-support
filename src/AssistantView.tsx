@@ -7,7 +7,7 @@ import { runLocalWorkOrder, runLocalConversationTurn, deliverTopologyAmendment, 
   type LocalWorkResult } from './assistantWorkOrder';
 import { assistantNetworkExample, assistantNetworkHaExample, networkHaConsoleRead } from './assistantNetwork';
 import { readEgressEditAnswer } from './assistantNetworkEgress';
-import { assistantBranchExample, readNetworkIntent } from './assistantNetworkInput';
+import { assistantBranchExample, assistantNetworkHaLacpExample, readNetworkIntent } from './assistantNetworkInput';
 import { fortiSdwanExample, fortiVpnExample } from './assistantFortiWan';
 import { routingExamples } from './assistantRoutingIntent';
 import { requestedRoutingProtocol } from './assistantRoutingPlanner';
@@ -463,7 +463,7 @@ export default function AssistantView({ fromEditor, workspace, setWorkspace, bat
     const command = normalizeRequest(raw).replace(/[.!?]+$/, '').trim();
     const awaitingTopology = progress.networkChat && progress.networkChat.anchor === progress.pendingFrom;
     const amendment = delivery?.topologyAmendment;
-    if ((awaitingTopology || amendment) && /^(?:con thieu gi|thieu gi|(?:mo|xem|show) (?:cli|interfaces?|cong|policy|route|wan|baseline)(?: (?:cua )?[a-z0-9-]+)?)$/.test(command)) {
+    if ((awaitingTopology || amendment) && /^(?:con thieu gi|thieu gi|(?:mo|xem|show) (?:cli|interfaces?|cong|policy|route|sd[- ]?wan|wan|baseline)(?: (?:cua )?[a-z0-9-]+)?)$/.test(command)) {
       const question = amendment?.prompt ?? messages.findLast(message => message.role === 'assistant')?.content;
       setConsoleStatus(question ?? 'Topology đang chờ dữ kiện bổ sung.'); setInput(''); setRequestError('');
       return true;
@@ -493,16 +493,22 @@ export default function AssistantView({ fromEditor, workspace, setWorkspace, bat
       else { setConsoleStatus(delivery.summary); setInput(''); setRequestError(''); }
       return true;
     }
-    const topologyPreview = delivery?.topology && /^(?:mo|xem|show) (cli|interfaces?|cong|policy|route|wan|baseline) (?:cua )?([a-z0-9-]+)$/.exec(command);
+    const topologyPreview = delivery?.topology && /^(?:mo|xem|show) (cli|interfaces?|cong|policy|route|sd[- ]?wan|wan|baseline) (?:cua )?([a-z0-9-]+)$/.exec(command);
     if (topologyPreview && delivery?.topology) {
       const [, section, hostname] = topologyPreview;
       const available = [...delivery.previewFiles ?? [], ...delivery.files];
+      const intent = readNetworkIntent(delivery.topology);
+      const cluster = intent.ha.find(({ a, b }) => [a, b].some(host => host.toLowerCase() === hostname));
+      const isSdwan = /^sd[- ]?wan$/.test(section);
+      if (isSdwan && !intent.sdwan?.some(row => row.host.toLowerCase() === (cluster?.a.toLowerCase() ?? hostname))) {
+        setRequestError('Thiết kế hiện tại chưa có SD-WAN cho ' + hostname + '.');
+        return true;
+      }
       const files = available.filter(({ name }) =>
         name.toLowerCase().startsWith(`devices/${hostname}/`) && name.endsWith('.cli'));
-      const suffix = section === 'policy' || section === 'route' ? '-services.cli' : section === 'baseline' ? '/01-baseline.cli' : '/02-interfaces.cli';
+      const suffix = isSdwan || section === 'policy' || section === 'route' ? '-services.cli' : section === 'baseline' ? '/01-baseline.cli' : '/02-interfaces.cli';
       let file = files.find(({ name }) => name.endsWith(suffix)) ?? (section === 'cli' ? files[0] : undefined);
       if (!file && section !== 'cli') {
-        const cluster = readNetworkIntent(delivery.topology).ha.find(({ a, b }) => [a, b].some(host => host.toLowerCase() === hostname));
         const shared = section === 'baseline' ? '/03-ha-cluster-baseline.cli' : suffix;
         if (cluster) file = available.find(({ name }) => name.startsWith(`clusters/${cluster.a}--${cluster.b}/`) && name.endsWith(shared));
       }
@@ -761,8 +767,9 @@ export default function AssistantView({ fromEditor, workspace, setWorkspace, bat
               <details><summary>Mẫu chi nhánh, HA, WAN và baseline dự án</summary>
                 {([
                   ['Chi nhánh · VLAN và policy',assistantBranchExample], ['Cụm HA và Cisco Core',assistantNetworkHaExample],
+                  ['FortiGate HA qua LACP',assistantNetworkHaLacpExample],
                   ['OSPF trên SVI',routingExamples.ospf], ['eBGP IPv4',routingExamples.bgp],
-                  ['SD-WAN',fortiSdwanExample], ['VPN IKEv2',fortiVpnExample],
+                  ['SD-WAN chính/dự phòng',routingExamples.sdwan], ['SD-WAN theo luồng',fortiSdwanExample], ['VPN IKEv2',fortiVpnExample],
                   ['Lưu baseline dự án','Lưu baseline BANK@1 [project]\nDự án BANK\nFG-201G FortiOS 7.6.7 hostname FW-HQ\nTimeout 10 phút\nKhóa idleMinutes'],
                   ['Dùng baseline đã lưu','Thiết bị mới FG-201G FortiOS 7.6.7 hostname FW-DR\nDự án BANK\nDùng baseline dự án']
                 ] as const).map(([label,example])=><button key={label} type="button" onClick={()=>{setInput(example);inputRef.current?.focus();}}>{label}</button>)}

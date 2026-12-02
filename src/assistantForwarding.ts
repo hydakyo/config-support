@@ -71,7 +71,7 @@ export function verifyForwardingPath(table: readonly ForwardingSegment[], range:
     if (last < range.first) continue;
     const address = ipv4Text(Math.max(first, range.first));
     if (!route) throw new ForwardingConflict(context + ' · Chưa có route cho ' + address + ' trong VRF 0. Cần subnet kết nối trực tiếp hoặc static route qua ' + port + '.');
-    if (route.port !== port) throw new ForwardingConflict(context + ' · ' + address + ' chọn ' + route.label + ' qua ' + route.port + ' trong VRF 0, trong khi policy yêu cầu ' + port + '. Đối chiếu lại route và cổng policy.');
+    if (route.port !== port) throw new ForwardingConflict(context + ' · ' + address + ' chọn ' + route.label + ' qua ' + route.port + ' trong VRF 0. Đối chiếu lại đường đi đã yêu cầu qua ' + port + '.');
     evidence.add(route.label);
   }
   return context + ' → ' + port + ' qua ' + [...evidence].join(', ');

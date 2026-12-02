@@ -6,12 +6,14 @@ export interface NetworkNode {
   baseline?: string | string[]; overrides?: string; dnsTransport?: 'cleartext' | 'dot' | 'doh'; dnsServerHostnames?: string;
 }
 export interface NetworkEndpoint { host: string; port: string }
+// Member selections follow cable order. A logical link reserves every physical member at both ends.
+export interface NetworkLinkEndpoint extends NetworkEndpoint { members?: string[] }
 export interface NetworkLink {
-  id: string; a: NetworkEndpoint; b: NetworkEndpoint; mode: 'access' | 'trunk'; vlans: number[]; nativeVlan?: number;
+  id: string; a: NetworkLinkEndpoint; b: NetworkLinkEndpoint; mode: 'access' | 'trunk'; vlans: number[]; nativeVlan?: number;
 }
 export interface NetworkHaPair {
   a: string; b: string; groupName: string; groupId: string; heartbeat1: string; heartbeat2: string; sessionPickup: boolean;
-  priorityA?: string; priorityB?: string;
+  priorityA?: string; priorityB?: string; lacpSecondary?: 'enable' | 'disable';
 }
 export interface NetworkService {
   firewall: string;
@@ -19,7 +21,10 @@ export interface NetworkService {
   destination: string;
   service: 'HTTPS' | 'HTTP' | 'SSH' | 'DNS' | 'PING';
 }
-export interface NetworkUplink extends NetworkEndpoint { cidr: string }
+export interface NetworkUplink extends NetworkEndpoint { cidr: string; gateway?: string }
+export interface NetworkSdwanFailover {
+  host: string; zone: string; members: [string, string]; probes: string[]; routeId: number;
+}
 export interface NetworkStaticRoute extends NetworkEndpoint { id: number; destination: string; gateway: string }
 export interface NetworkEgressPolicy extends NetworkEndpoint {
   id: number; sourceVlan: number; destination: string; service: NetworkService['service'];
@@ -31,6 +36,7 @@ export interface NetworkIntent {
   ha: NetworkHaPair[]; paths: { from: string; to: string; vlan: number }[];
   services?: NetworkService[];
   uplinks?: NetworkUplink[];
+  sdwan?: NetworkSdwanFailover[];
   staticRoutes?: NetworkStaticRoute[];
   egressPolicies?: NetworkEgressPolicy[];
   accessPorts?: { host: string; ports: string; vlan: number }[];
@@ -46,6 +52,17 @@ export const assistantNetworkHaExample = assistantNetworkExample + [
   '', 'Node FW-B FG-201G 7.6.7 3704', 'Link L2 CORE-A Gi1/0/2 FW-B port9 trunk 20,90 90',
   'HA FW-A FW-B EDGE 42 ha port16 on', 'Baseline FW-A standard',
 ].join('\n');
+
+export const assistantNetworkHaLacpExample = [
+  'Tạo topology thiết bị mới',
+  'CORE-A là C1000-24T-4G-L 15.2(7)E14', 'FW-A là FG-200F FortiOS 7.6.7', 'FW-B là FG-200F FortiOS 7.6.7',
+  'Nối LACP FABRIC cổng port1-2 của FW-A với port-channel 1 cổng Gi1/0/1-2 của CORE-A, trunk VLAN 20-39,90 native VLAN 90',
+  'Nối FW-B LACP FABRIC cổng port1 và port2 với CORE-A port-channel 2 cổng Gi1/0/3-4, trunk VLAN 20-39,90 native VLAN 90',
+  'VLAN 20-39 tên VLAN-{id}, gateway 10.1.{id}.1/24, riêng VLAN 20 tên USERS IP 10.1.120.1/24 trên FW-A',
+  'VLAN 90 tên NATIVE', 'Gateway VLAN 90 trên FW-A là 198.51.100.1/24',
+  'Ghép FW-A và FW-B thành HA A/P, group EDGE ID 42, heartbeat ha + port16, session pickup bật, priority 220/120',
+  'Dùng baseline khuyến nghị cho FW-A',
+].join('.\n') + '.';
 
 export const assistantBranchExample = [
   'Topology', 'Node ACCESS-01 C9300-24T 17.15.6', 'Node FW-BR FG-201G 7.6.7 3704',
@@ -63,10 +80,22 @@ export function isAssistantNetworkInput(input: string) {
 
 function fail(message: string): never { throw new Error(message); }
 
+export function readNetworkVlanList(value: string): number[] {
+  const ids: number[] = [];
+  for (const item of value.split(/[,;+]|\bva\b/i)) {
+    const span = /^\s*(\d{1,4})(?:\s*(?:[-–]|den|toi)\s*(\d{1,4}))?\s*$/i.exec(item);
+    if (!span) fail('VLAN của link cần ID hoặc dải, ví dụ 20-30,90.');
+    const first = vlanId(span[1]), last = vlanId(span[2] ?? span[1]);
+    if (first > last || ids.length + last - first + 1 > 256) fail('Dùng dải VLAN tăng dần và tối đa 256 VLAN mỗi link.');
+    for (let id = first; id <= last; id++) ids.push(id);
+  }
+  return ids;
+}
+
 function parseRows(text: string) {
   let project: string | undefined;
   const nodes: NetworkNode[] = [], vlans: unknown[] = [], links: unknown[] = [], addresses: unknown[] = [], ha: unknown[] = [], paths: unknown[] = [];
-  const services = [], accessPorts = [], uplinks = [], staticRoutes = [], egressPolicies = [];
+  const services = [], accessPorts = [], uplinks = [], sdwan = [], staticRoutes = [], egressPolicies = [];
   for (const [row, line] of text.trim().split(/\r?\n/).entries()) {
     if (!row || !line.trim()) continue;
     const fields = line.includes('\t') ? line.trimEnd().split('\t').map(cell => cell.trim()) : line.trim().split(/\s+/);
@@ -99,15 +128,23 @@ function parseRows(text: string) {
         continue;
       }
       case 'ha':
-        if (parts.length !== 7 || !['on', 'off'].includes(seven)) break;
-        ha.push({ a: one, b: two, groupName: three, groupId: four, heartbeat1: five, heartbeat2: six, sessionPickup: seven === 'on' }); continue;
+        if (parts.length < 7 || parts.length > 8 || !['on', 'off'].includes(seven)) break;
+        ha.push({ a: one, b: two, groupName: three, groupId: four, heartbeat1: five, heartbeat2: six, sessionPickup: seven === 'on',
+          ...(eight !== undefined && { lacpSecondary: eight }) }); continue;
       case 'vlan':
         if (parts.length !== 2) break;
         vlans.push({ id: one, name: two }); continue;
       case 'link':
         if (parts.length < 7 || parts.length > 8) break;
         links.push({ id: one, a: { host: two, port: three }, b: { host: four, port: five },
-          mode: six, vlans: seven.split(','), ...(eight && { nativeVlan: eight }) }); continue;
+          mode: six, vlans: readNetworkVlanList(seven), ...(eight && { nativeVlan: eight }) }); continue;
+      case 'lacp': {
+        if (parts.length < 9 || parts.length > 10) break;
+        const [link, a, lagA, membersA, b, lagB, membersB, mode, vlanList, nativeVlan] = parts;
+        links.push({ id: link, a: { host: a, port: lagA, members: membersA.split('+') },
+          b: { host: b, port: lagB, members: membersB.split('+') }, mode, vlans: readNetworkVlanList(vlanList),
+          ...(nativeVlan && { nativeVlan }) }); continue;
+      }
       case 'ip':
         if (parts.length !== 3) break;
         addresses.push({ host: one, vlan: two, cidr: three }); continue;
@@ -118,8 +155,12 @@ function parseRows(text: string) {
         if (parts.length !== 4) break;
         services.push({ firewall: one, sourceVlan: two, service: three, destination: four }); continue;
       case 'wan':
-        if (parts.length !== 3) break;
-        uplinks.push({ host: one, port: two, cidr: three }); continue;
+        if (parts.length !== 3 && (parts.length !== 5 || four.toLowerCase() !== 'gateway')) break;
+        uplinks.push({ host: one, port: two, cidr: three, ...(five && { gateway: five }) }); continue;
+      case 'sd-wan':
+      case 'sdwan':
+        if (parts.length !== 5) break;
+        sdwan.push({ host: one, zone: two, members: three.split(','), probes: four.split(','), routeId: five }); continue;
       case 'route':
         if (parts.length !== 5) break;
         staticRoutes.push({ host: one, id: two, destination: three, gateway: four, port: five }); continue;
@@ -130,10 +171,10 @@ function parseRows(text: string) {
         if (parts.length !== 3) break;
         accessPorts.push({ host: one, ports: two, vlan: three }); continue;
     }
-    fail(`Dòng ${row + 1} trong bảng topology cần đúng cột cho Node, VLAN, Link, IP, Path, HA, Baseline, Access, PermitOnly, WAN, Route hoặc Egress.`);
+    fail(`Dòng ${row + 1} trong bảng topology cần đúng cột cho Node, VLAN, Link, LACP, IP, Path, HA, Baseline, Access, PermitOnly, WAN, SD-WAN, Route hoặc Egress.`);
   }
   return { kind: 'network-topology', version: 1, nodes, vlans, links, addresses, paths, ha, services, accessPorts,
-    uplinks, staticRoutes, egressPolicies, ...(project && { project }) };
+    uplinks, sdwan, staticRoutes, egressPolicies, ...(project && { project }) };
 }
 
 const identifier = /^[A-Za-z0-9][A-Za-z0-9_.-]{0,31}(?![\s\S])/;
@@ -182,9 +223,10 @@ function serviceName(value: unknown) {
   return service;
 }
 
-function endpoint(value: unknown): NetworkEndpoint {
-  const e = record(value, 'host port', 'đầu link');
-  return { host: host(e.host), port: string(e.port, 'tên cổng', 64) };
+function endpoint(value: unknown): NetworkLinkEndpoint {
+  const e = record(value, 'host port members', 'đầu link');
+  return { host: host(e.host), port: e.members === undefined ? string(e.port, 'tên cổng', 64) : id(e.port, 'tên nhóm LACP'),
+    ...(e.members !== undefined && { members: array(e.members, 'Cổng LACP', 1, 64).map(member => string(member, 'cổng LACP', 64)) }) };
 }
 
 export function readNetworkIntent(text: string): NetworkIntent {
@@ -207,7 +249,7 @@ export function readNetworkIntent(text: string): NetworkIntent {
       }
     }
   } else source = parseRows(text);
-  const obj = record(source, 'kind version project nodes links vlans addresses paths ha services accessPorts uplinks staticRoutes egressPolicies', 'topology');
+  const obj = record(source, 'kind version project nodes links vlans addresses paths ha services accessPorts uplinks sdwan staticRoutes egressPolicies', 'topology');
   if (obj.version !== 1 || obj.kind !== 'network-topology') fail('Chỉ hỗ trợ manifest network-topology phiên bản 1.');
   const nodes = array(obj.nodes, 'nodes', 2, 64).map((node): NetworkNode => {
     const n = record(node, 'hostname model version build hardwareRevision baseline overrides dnsTransport dnsServerHostnames', 'node');
@@ -234,7 +276,9 @@ export function readNetworkIntent(text: string): NetworkIntent {
   const links = array(obj.links, 'links', 1, 128).map((value): NetworkLink => {
     const l = record(value, 'id a b mode vlans nativeVlan', 'link');
     if (l.mode !== 'access' && l.mode !== 'trunk') fail('Mỗi link cần mode access hoặc trunk.');
-    return { id: id(l.id, 'link ID'), a: endpoint(l.a), b: endpoint(l.b), mode: l.mode,
+    const a = endpoint(l.a), b = endpoint(l.b);
+    if (Boolean(a.members) !== Boolean(b.members)) fail('Khai báo nhóm và cổng vật lý ở cả hai đầu link LACP.');
+    return { id: id(l.id, 'link ID'), a, b, mode: l.mode,
       vlans: array(l.vlans, 'VLAN của link', 1, 256).map(vlanId),
       ...(l.nativeVlan !== undefined && { nativeVlan: vlanId(l.nativeVlan) }) };
   });
@@ -242,16 +286,18 @@ export function readNetworkIntent(text: string): NetworkIntent {
     const a = record(value, 'host vlan cidr', 'IP'); return { host: host(a.host), vlan: vlanId(a.vlan), cidr: string(a.cidr, 'IP/CIDR') };
   });
   const ha = array(obj.ha === undefined ? [] : obj.ha, 'ha', 0, 16).map((value): NetworkHaPair => {
-    const pair = record(value, 'a b groupName groupId heartbeat1 heartbeat2 sessionPickup priorityA priorityB', 'cặp FGCP HA');
+    const pair = record(value, 'a b groupName groupId heartbeat1 heartbeat2 sessionPickup priorityA priorityB lacpSecondary', 'cặp FGCP HA');
     const number = (value: unknown, max: number) => {
       if ((typeof value !== 'string' && typeof value !== 'number') || !integerInRange(String(value), 0, max)) fail('Group ID hoặc priority FGCP ngoài phạm vi.');
       return String(value);
     };
     if (typeof pair.sessionPickup !== 'boolean') fail('Khai báo bật/tắt sessionPickup cho cặp HA.');
+    if (pair.lacpSecondary !== undefined && pair.lacpSecondary !== 'enable' && pair.lacpSecondary !== 'disable') fail('LACP Secondary cần enable hoặc disable.');
     return { a: host(pair.a), b: host(pair.b), groupName: id(pair.groupName, 'tên cụm FGCP'), groupId: number(pair.groupId, 1023),
       heartbeat1: id(pair.heartbeat1, 'heartbeat 1'), heartbeat2: id(pair.heartbeat2, 'heartbeat 2'), sessionPickup: pair.sessionPickup,
       ...(pair.priorityA !== undefined && { priorityA: number(pair.priorityA, 255) }),
-      ...(pair.priorityB !== undefined && { priorityB: number(pair.priorityB, 255) }) };
+      ...(pair.priorityB !== undefined && { priorityB: number(pair.priorityB, 255) }),
+      ...(pair.lacpSecondary && { lacpSecondary: pair.lacpSecondary }) };
   });
   const paths = array(obj.paths === undefined ? [] : obj.paths, 'paths', 0, 256).map(value => {
     const p = record(value, 'from to vlan', 'path'); return { from: host(p.from), to: host(p.to), vlan: vlanId(p.vlan) };
@@ -270,8 +316,17 @@ export function readNetworkIntent(text: string): NetworkIntent {
     return nodeNames.get(name.toLowerCase()) ?? name;
   };
   const uplinks = array(obj.uplinks === undefined ? [] : obj.uplinks, 'WAN', 0, 64).map((value): NetworkUplink => {
-    const p = record(value, 'host port cidr', 'WAN');
-    return { host: wanHost(p.host), port: id(p.port, 'cổng WAN'), cidr: string(p.cidr, 'IPv4/CIDR WAN') };
+    const p = record(value, 'host port cidr gateway', 'WAN');
+    const gateway = p.gateway === undefined ? undefined : string(p.gateway, 'gateway WAN');
+    if (gateway !== undefined && !isUnicastIpv4(gateway)) fail('Gateway WAN cần IPv4 unicast.');
+    return { host: wanHost(p.host), port: id(p.port, 'cổng WAN'), cidr: string(p.cidr, 'IPv4/CIDR WAN'), ...(gateway && { gateway }) };
+  });
+  const sdwan = array(obj.sdwan === undefined ? [] : obj.sdwan, 'SD-WAN', 0, 32).map((value): NetworkSdwanFailover => {
+    const s = record(value, 'host zone members probes routeId', 'SD-WAN');
+    const [primary, backup] = array(s.members, 'Cổng chính và dự phòng', 2, 2).map(member => id(member, 'cổng SD-WAN'));
+    const probes = array(s.probes, 'Đích ping SD-WAN', 1, 2).map(probe => string(probe, 'địa chỉ ping'));
+    if (probes.some(probe => !isUnicastIpv4(probe))) fail('Đích ping SD-WAN cần IPv4 unicast.');
+    return { host: wanHost(s.host), zone: id(s.zone, 'zone SD-WAN'), members: [primary, backup], probes, routeId: sequence(s.routeId, 'ID default route SD-WAN') };
   });
   const staticRoutes = array(obj.staticRoutes === undefined ? [] : obj.staticRoutes, 'staticRoutes', 0, 128).map((value): NetworkStaticRoute => {
     const r = record(value, 'host id destination gateway port', 'static route');
@@ -293,5 +348,5 @@ export function readNetworkIntent(text: string): NetworkIntent {
   });
   return { kind: 'network-topology', version: 1, nodes, vlans, links, addresses, paths, ha,
     ...(services.length && {services}), ...(accessPorts.length && {accessPorts}), ...(project && {project}),
-    ...(uplinks.length && {uplinks}), ...(staticRoutes.length && {staticRoutes}), ...(egressPolicies.length && {egressPolicies}) };
+    ...(uplinks.length && {uplinks}), ...(sdwan.length && {sdwan}), ...(staticRoutes.length && {staticRoutes}), ...(egressPolicies.length && {egressPolicies}) };
 }

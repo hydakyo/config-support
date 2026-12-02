@@ -41,7 +41,7 @@ export function assistantCapabilities(entry: DeviceCatalogEntry) {
     ],
     topologies: topologies.map(kind => catalogTopologyLabels[kind]),
     services: entry.fortios && entry.version === '7.6.7' && entry.build === '3704' && !entry.hypervisor && !entry.cloudProvider
-      ? ['IPv4 static route', 'address', 'firewall policy và interface SNAT', 'SD-WAN manual', 'template review VPN IKEv2 site-to-site'] : [],
+      ? ['IPv4 static route', 'address', 'firewall policy và interface SNAT', 'SD-WAN manual và WAN chính/dự phòng với ping health-check', 'template review VPN IKEv2 site-to-site'] : [],
     sources: entry.sources.map(({ label, url }) => ({ label, url })),
   };
 }

@@ -244,7 +244,8 @@ async function handleTurn(request: Request, env: AssistantEnv) {
   const topologyContext = turn.context.topologyContext;
   const amendment = topologyContext !== null && typeof topologyContext === 'object' && Reflect.get(topologyContext, 'amendment') === true;
   const messages = amendment ? turn.messages.slice(-1) : turn.messages;
-  const context = amendment ? { topologyContext: { amendment: true } } : turn.context;
+  const retryEditEvidence = amendment && Reflect.get(topologyContext, 'retryEvidence') === true;
+  const context = amendment ? { topologyContext: { amendment: true, ...(retryEditEvidence && { retryEvidence: true }) } } : turn.context;
   if (messages.some(({ content }) => looksLikeConfiguration(content, amendment ? 1 : 3))) {
     return json({ error: 'Tin nhắn chứa thông tin truy cập hoặc CLI. Hãy gửi thông số thiết kế và bỏ nội dung nhạy cảm.' }, 400);
   }
@@ -266,13 +267,13 @@ async function handleTurn(request: Request, env: AssistantEnv) {
   const callIds = new Set<string>();
   try {
     for (let round = 0; round <= maxCatalogRounds; round++) {
-      const toolsAvailable = round < maxCatalogRounds && callIds.size < maxCatalogCalls;
+      const toolsAvailable = !amendment && round < maxCatalogRounds && callIds.size < maxCatalogCalls;
       const upstream = await fetch('https://api.deepseek.com/responses', {
         method: 'POST', signal, redirect: 'error',
         headers: { authorization: `Bearer ${apiKey}`, 'content-type': 'application/json', accept: 'application/json' },
         body: JSON.stringify({ model: reasoningModel ?? 'deepseek-flash', store: false, reasoning: { effort: reasoningModel ? 'high' : 'none' }, temperature: 0.2,
           max_output_tokens: reasoningModel ? 10_000 : 6_000, instructions: assistantSystemInstructions, input,
-          tools: [assistantCatalogTool], tool_choice: toolsAvailable ? 'auto' : 'none',
+          tools: amendment ? [] : [assistantCatalogTool], tool_choice: toolsAvailable ? 'auto' : 'none',
           text: { format: { type: 'json_schema', name: 'network_config_assistant_plan', schema: assistantResponseSchema } } }),
       });
       if (!upstream.ok) return upstreamFailure(upstream);
@@ -291,7 +292,7 @@ async function handleTurn(request: Request, env: AssistantEnv) {
         continue;
       }
       const plan = planFromOutput(output);
-      if (plan) return json({ plan });
+      if (plan && (amendment ? !plan.topologyPlan?.egress?.length : !plan.topologyPlan?.edits?.length)) return json({ plan });
       break;
     }
     return json({ error: 'Câu trả lời chưa theo đúng cấu trúc thiết kế. Hãy diễn đạt ngắn hơn rồi thử lại.' }, 502);

@@ -3,6 +3,8 @@ import { requestedAssistantHostname } from './assistantConversation.ts';
 import { normalizeRequest } from './assistantIntent.ts';
 import { readRoutingEvidence, routingProtocolPatterns, writeRoutingFields, type RoutingFields, type RoutingProtocol } from './assistantRoutingFields.ts';
 import { routingWorkResult, runRoutingIntent } from './assistantRoutingIntent.ts';
+import { compoundSdwan } from './assistantSdwanIntent.ts';
+import { matchAssistantEvidence } from './assistantEvidence.ts';
 import { sameDeviceTarget } from './deviceIdentity.ts';
 import type { WorkspaceDraft } from './draft.ts';
 import type { DeviceCatalogEntry } from './model.ts';
@@ -21,8 +23,10 @@ export function routingLanguageHold(text: string) {
       /^(?:(?:hay|nho ban)\s+)?(?:kiem tra|doi chieu|xac minh|kiem chung|verify)\b/.test(words)) {
     return 'Yêu cầu routing cho thiết bị đang vận hành cần đối chiếu hiện trạng. Bản thiết kế này đang hỗ trợ cấu hình thiết bị mới.';
   }
-  if (/\b(?:ibgp|ospfv3|ipv6|area range|virtual link|multi[ -]?hop|prefix[ -]?list|quang ba|advertis\w*|redistribu\w*|route[ -]?map|network statement|timers?|authentication|xac thuc|auth(?:entication)?|md5|bfd|passive[ -]interface|sla|dns|ntp|syslog|baseline|lacp|acl|dhcp|trunk|policy|pptp|nat|ospf network type|xoa|tat|vo hieu hoa|bo qua|remove|delete|disable|except|unless|khong|(?:hai|ba|nhieu|two|multiple)\s+(?:neighbors?|peers?|members?|svi))\b/.test(words) || /(?:^|\s)(?:đừng|dừng)\s/iu.test(text)) {
-    return 'Bộ sinh hỗ trợ một SVI OSPFv2, một neighbor eBGP IPv4 trực tiếp hoặc một SD-WAN member tĩnh. Nêu riêng phần cần cấu hình và các điều kiện còn lại để rà soát.';
+  const sdwan = requestedRoutingProtocol(words) === 'sdwan';
+  if (/\b(?:ibgp|ospfv3|ipv6|area range|virtual link|multi[ -]?hop|prefix[ -]?list|quang ba|advertis\w*|redistribu\w*|route[ -]?map|network statement|timers?|authentication|xac thuc|auth(?:entication)?|md5|bfd|passive[ -]interface|dns|ntp|syslog|baseline|lacp|acl|dhcp|trunk|policy|pptp|nat|ospf network type|xoa|tat|vo hieu hoa|bo qua|remove|delete|disable|except|unless|khong|(?:hai|ba|nhieu|two|multiple)\s+(?:neighbors?|peers?|svi))\b/.test(words) ||
+      (!sdwan && /\b(?:sla|(?:hai|ba|nhieu|two|multiple)\s+members?)\b/.test(words)) || /(?:^|\s)(?:đừng|dừng)\s/iu.test(text)) {
+    return 'Bộ sinh hỗ trợ một SVI OSPFv2, một neighbor eBGP IPv4 trực tiếp và SD-WAN tĩnh với health-check ping. Nêu riêng phần cần cấu hình và các điều kiện còn lại để rà soát.';
   }
 }
 
@@ -48,15 +52,23 @@ export function compileRoutingPlan(plan: NonNullable<AssistantPlan['routingPlan'
   const hostname = requestedAssistantHostname(turns) || known?.hostname;
   if (!hostname || !validHostname(hostname)) throw Error('Bạn muốn cấu hình routing cho hostname nào?');
   const sources = turns.map(turn => turn.normalize('NFC'));
+  const groupedSdwan = protocol === 'sdwan' && compoundSdwan(sources.join(' '));
   const coverage: RegExp[] = [];
   const fields: RoutingFields = {};
-  for (const evidence of plan.evidence) {
+  const excerpts = groupedSdwan ? matchAssistantEvidence(sources, plan.evidence).excerpts : undefined;
+  if (excerpts?.some((excerpt, index) => {
+    const prior = excerpts[index - 1];
+    return prior && prior.turn === excerpt.turn && prior.offset + prior.literal.length > excerpt.offset;
+  })) throw Error('Các cụm SD-WAN chồng lên nhau. Cần giữ trọn thông số của từng đường.');
+  for (const evidence of excerpts?.map(excerpt => excerpt.literal) ?? plan.evidence) {
     if (typeof evidence !== 'string' || !evidence.trim() || evidence.length > 160 || /[\r\n]/.test(evidence)) {
       throw Error('Cần trích cụm từ ngắn từ yêu cầu để đối chiếu giá trị routing.');
     }
     const excerpt = evidence.trim().normalize('NFC');
     const expression = literalInText(excerpt);
     if (!sources.some(source => [...source.matchAll(expression)].length)) throw Error('Một thông số routing chưa có cụm từ gốc để đối chiếu.');
+    coverage.push(expression);
+    if (groupedSdwan) continue;
     let identified: RoutingFields;
     try { identified = readRoutingEvidence(protocol, excerpt); }
     catch { throw Error('Chưa xác định được vai trò routing của cụm “' + excerpt + '”. Hãy nêu rõ vai trò và giá trị tương ứng.'); }
@@ -65,7 +77,6 @@ export function compileRoutingPlan(plan: NonNullable<AssistantPlan['routingPlan'
       if (fields[name] !== undefined && fields[name] !== value) throw Error('Cụm “' + excerpt + '” mâu thuẫn với giá trị ' + fields[name] + ' đã nêu. Hãy xác nhận giá trị cần dùng.');
       fields[name] = value;
     }
-    coverage.push(expression);
   }
 
   const identity = [entry.model, entry.product, entry.product.replace(/\s*\([^()]+\)$/, ''), entry.version, hostname,
@@ -74,14 +85,16 @@ export function compileRoutingPlan(plan: NonNullable<AssistantPlan['routingPlan'
   const knownSpans = [...coverage, ...identity.filter((name): name is string => Boolean(name)).map(name => literalInText(name, true))];
   const residual = normalizeRequest(sources.map(source => removeSpans(source, knownSpans)).join(' '));
   const uncovered = residual.replace(/\b(?:ospfv2|ipv4|layer[ -]3|l3)\b/g, ' ');
-  if (/\d|\b(?:asn?|peer|neighbou?r|router[- ]id|process|tien trinh|area|backbone|vlan|vrf|zone|member|thanh vien|gateway|next[- ]hop|cidr|uplink)\b/.test(uncovered)) {
+  if (/\d|\b(?:asn?|peer|neighbou?r|router[- ]id|process|tien trinh|area|backbone|vlan|vrf|zone|member|thanh vien|gateway|next[- ]hop|cidr|uplink)\b/.test(uncovered) ||
+      (groupedSdwan && /\b(?:ping|sla|underlay|health[- ]check|route mac dinh|default[- ]route|duong chinh|du phong|failover|latency|jitter|packet loss|mat goi|can bang tai)\b/.test(uncovered))) {
     throw Error('Còn thông số routing chưa được ánh xạ. Hãy xác nhận các giá trị, cổng và vai trò cần cấu hình.');
   }
 
   const day0 = sources.some(source => /^(?:(?:dung|xac nhan)[, ]+)?(?:day la )?(?:thiet bi moi|greenfield|new device)\b(?![^.!?\n]*\b(?:hay cu|hay dang van hanh|chua ro)\b)/.test(normalizeRequest(source.trim())));
   const header = [day0 && 'Thiết bị mới', entry.model, entry.version, entry.build && 'build ' + entry.build,
     entry.hardwareRevision, 'hostname', hostname].filter(Boolean).join(' ');
-  const compiled = runRoutingIntent(header + ', ' + protocol + ' ' + writeRoutingFields(fields), draft);
+  const body = excerpts ? excerpts.map(excerpt => excerpt.literal).join('; ') : writeRoutingFields(fields);
+  const compiled = runRoutingIntent(header + ', ' + protocol + ' ' + body, draft);
   if (!compiled) throw Error('Chưa có bộ sinh routing khớp thiết bị và yêu cầu đã đối chiếu.');
   return routingWorkResult(compiled);
 }

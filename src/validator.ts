@@ -57,6 +57,12 @@ export function parseCidr(value: string): ParsedAddress | undefined {
   };
 }
 
+export function isOnLinkNextHop(local: ParsedAddress, nextHop: string) {
+  const remote = parseCidr(nextHop + '/32');
+  if (!remote || remote.address === local.address || remote.first < local.first || remote.first > local.last) return false;
+  return local.last - local.first <= 1 || (remote.first !== local.first && remote.first !== local.last);
+}
+
 export interface InterfaceAddressing {
   name: string;
   alias: string;

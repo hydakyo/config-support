@@ -82,15 +82,15 @@ export function fortiVlanPlanReader() {
     return false;
   }
 
-  function build(aggregate: string) {
+  function build(aggregate?: string) {
     if (!parent && !range && !namePattern && !addressPattern && !sample && !names.size && !addresses.size) return [];
-    if (!aggregate || (parent && parent.toLowerCase() !== aggregate.toLowerCase())) throw Error('Xác nhận tên aggregate chứa các VLAN được yêu cầu.');
+    if (aggregate === '' || (parent && parent.toLowerCase() !== aggregate?.toLowerCase())) throw Error('Xác nhận tên aggregate chứa các VLAN được yêu cầu.');
     if (range && (range[0] < 1 || range[1] > 4094 || range[1] < range[0] || range[1] - range[0] + 1 > rangeLimit)) {
       throw Error(`Dải phải tăng dần, trong VLAN 1–4094 và tối đa ${rangeLimit} VLAN mỗi yêu cầu.`);
     }
     const ids = range ? Array.from({ length: range[1] - range[0] + 1 }, (_, index) => range![0] + index) : [...names.keys()];
     if (!ids.length || ids.length > rangeLimit || (count !== undefined && count !== ids.length)) {
-      throw Error(`Kiểm tra số lượng, dải ID hoặc danh sách VLAN trên ${aggregate}.`);
+      throw Error(`Kiểm tra số lượng, dải ID hoặc danh sách VLAN${aggregate ? ` trên ${aggregate}` : ''}.`);
     }
     if ([...names.keys(), ...addresses.keys()].some(id => !ids.includes(id))) throw Error('Có tên hoặc IP gán cho VLAN nằm ngoài danh sách yêu cầu.');
     const example = sample;

@@ -181,6 +181,26 @@ test('authorized assistant turn validates Cloudflare Access JWT and uses statele
     assert.deepEqual((providerBody?.tools as { type: string; name: string }[]).map(({ type, name }) => ({ type, name })),
       [{ type: 'function', name: 'lookup_device_catalog' }]);
 
+    const link = { source: 'Trunk VLAN 20 chạy từ FW-A cổng port9 sang CORE-A cổng Gi1/0/1',
+      a: 'FW-A cổng port9', b: 'CORE-A cổng Gi1/0/1', traffic: 'Trunk VLAN 20' };
+    const topology = { ...validPlan, workspacePatch: {}, topologyPlan: { evidence: [], links: [link] } };
+    providerSequence = [{ status: 'completed', output: [message(JSON.stringify(topology))] }];
+    const groundedLink = await send(link.source, { target: 'device', topologyContext: { retryEvidence: true } });
+    assert.equal(groundedLink.status, 200);
+    assert.deepEqual(await groundedLink.json(), { plan: topology });
+    assert.match(JSON.stringify(providerBody?.input), /retryEvidence/);
+
+    const egress = { kind: 'policy', source: 'HTTPS tới 198.18.3.20 được cho phép từ VLAN 20 trên FW-A qua cổng port19',
+      device: 'trên FW-A', service: 'HTTPS', destination: 'tới 198.18.3.20', decision: 'cho phép', vlan: 'từ VLAN 20', port: 'qua cổng port19' };
+    const declaration = { ...validPlan, workspacePatch: {}, topologyPlan: { evidence: [], links: [link], egress: [egress] } };
+    const declarationOutput = { status: 'completed', output: [message(JSON.stringify(declaration))] };
+    providerSequence = [declarationOutput];
+    const groundedCreation = await send(link.source + '. ' + egress.source);
+    assert.equal(groundedCreation.status, 200);
+    assert.deepEqual(await groundedCreation.json(), { plan: declaration });
+    providerSequence = [declarationOutput];
+    assert.equal((await send(egress.source, { topologyContext: { amendment: true } })).status, 502);
+
     const beforeAmendment = providerCalls;
     const privateContext = { topologyContext: { amendment: true }, currentDesign: { hostname: 'LOCAL-DRAFT-ONLY' } };
     const amendment = 'Đổi next-hop của route mặc định trên FW-A sang 203.0.113.3';
@@ -194,6 +214,24 @@ test('authorized assistant turn validates Cloudflare Access JWT and uses statele
     assert.match(amendmentInput[0].content, /"amendment":true/);
     assert.doesNotMatch(JSON.stringify(amendmentInput), /LOCAL-DRAFT-ONLY|LOCAL-HISTORY-ONLY/);
     assert.deepEqual(amendmentInput.slice(1), [{ role: 'user', content: amendment }]);
+    assert.deepEqual(providerBody?.tools, []);
+    assert.equal(providerBody?.tool_choice, 'none');
+
+    const edit = { source: 'Trên FW-B, gateway của WAN dự phòng đổi sang 198.18.1.3', device: 'Trên FW-B',
+      field: 'gateway', object: 'WAN dự phòng', action: 'đổi', value: '198.18.1.3' };
+    const editPlan = { ...validPlan, workspacePatch: {}, topologyPlan: { evidence: [], edits: [edit] } };
+    const editOutput = { status: 'completed', output: [message(JSON.stringify(editPlan))] };
+    providerSequence = [editOutput];
+    const groundedEdit = await send(edit.source, { ...privateContext,
+      topologyContext: { amendment: true, retryEvidence: true, draft: 'LOCAL-DRAFT-ONLY' } },
+      [{ role: 'user', content: 'LOCAL-HISTORY-ONLY' }]);
+    assert.equal(groundedEdit.status, 200);
+    assert.deepEqual(await groundedEdit.json(), { plan: editPlan });
+    const retryInput = providerBody?.input as { role: string; content: string }[];
+    assert.deepEqual(JSON.parse(retryInput[0].content.split('\n')[1]), { topologyContext: { amendment: true, retryEvidence: true } });
+    assert.deepEqual(retryInput.slice(1), [{ role: 'user', content: edit.source }]);
+    providerSequence = [editOutput];
+    assert.equal((await send(edit.source)).status, 502, 'edit quotes require an existing topology amendment');
 
     const catalogCall = (call_id: string, name = 'lookup_device_catalog') => ({ type: 'function_call', status: 'completed', call_id, name,
       arguments: { model: 'N9K-C93180YC-FX3', version: '10.4(8)M', topology: 'nexus-vpc', port: 'Ethernet1/49' } });

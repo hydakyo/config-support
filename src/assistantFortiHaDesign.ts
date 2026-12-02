@@ -1,16 +1,34 @@
 import type { AssistantPlan, AssistantWorkspacePatch } from './assistantContract.ts';
-import { foldLocalText, localClauseReader } from './assistantLocalClauses.ts';
+import { foldLocalText, localClauseReader, takeFortiBaselineField } from './assistantLocalClauses.ts';
+import { fortiVlanPlanReader } from './assistantFortiVlanPlan.ts';
 import { fgcpPriorityDefaults } from './fortigateHa.ts';
 import { fgcpSelectedHardware } from './fgcpHardware.ts';
 import type { DeviceCatalogEntry, ProjectInput } from './model.ts';
+import { portNameMap, resolvePortSelection } from './portRange.ts';
 import { integerInRange, parseCidr, validHostname } from './validator.ts';
+
+const portLabel = String.raw`(?:[a-z]+\s*\d{1,3}|[a-z]+|\d{1,3})`;
+const portPair = String.raw`(${portLabel})\s*(?:\+|va|,|&)\s*(${portLabel})`;
+const heartbeatFirst = new RegExp(String.raw`^(?:(?:port|cong)\s+ha\s+(?:la\s+)?|ha\s+(?:dung|su dung)\s+)(?:cong\s+)?${portPair}`, 'i');
+const heartbeatLast = new RegExp(String.raw`^(?:(?:cong|port)\s+)?${portPair}\s+lam\s+(?:heartbeat|ha)\b`, 'i');
+const wanFirst = new RegExp(String.raw`^(?:port|cong)\s+wan\s+(?:la\s+)?${portPair}`, 'i');
+const member = String.raw`(?:(?:[a-z]+\s*)?\d{1,3}|[ab]\b)`;
+const memberList = String.raw`${member}(?:\s*[-–]\s*${member})?(?:\s*(?:\+|va|,|&)\s*${member}(?:\s*[-–]\s*${member})?)*`;
+const lacpFirst = new RegExp(String.raw`^(?:lacp|lcap)\s+(?:(?:ten|name)\s+)?([a-z0-9_-]+)\s+(?:(?:gom|dung|su dung)\s+)?(?:(?:(\d+)\s+)?members?\s+)?(?:cong\s+)?(${memberList})`, 'id');
+const lacpLast = new RegExp(String.raw`^(?:(?:cong|port)\s+)?(${memberList})\s+lam\s+(?:lacp|lcap)\s+(?:(?:ten|name)\s+)?([a-z0-9_-]+)`, 'id');
+const networkStart = new RegExp([
+  String.raw`\b(?:(?:port|cong)\s+(?:wan|ha)|ha\s+(?:dung|su dung)|(?:lacp|lcap)\s+(?:ten|name))\b`,
+  String.raw`\b(?:(?:cong|port)\s+)?${portPair}\s+lam\s+(?:heartbeat|ha)\b`,
+  String.raw`\b(?:(?:cong|port)\s+)?${memberList}\s+lam\s+(?:lacp|lcap)\b`,
+].join('|'), 'i');
 
 // This grammar consumes the entire network portion. Keep unrelated instructions
 // together for the hosted planner instead of silently compiling a partial design.
 export function splitFortiHaDesign(first: string) {
-  const offset = first.search(/\b(?:(?:port|cổng)\s+(?:WAN|HA)|LACP\s+(?:tên|ten|name))\b/iu);
+  const source = first.normalize('NFC');
+  const offset = foldLocalText(source).search(networkStart);
   if (offset < 0) return;
-  return { header: first.slice(0, offset).trim(), network: first.slice(offset) };
+  return { header: source.slice(0, offset).trim(), network: source.slice(offset) };
 }
 
 type HaOption = { key: string; value: string | boolean };
@@ -49,57 +67,73 @@ function suggestedPeer(hostname: string) {
   return base.slice(0, 22).replace(/-+$/, '') + '-B';
 }
 
-export function planFortiHaDesign(network: string, replies: readonly string[], device: DeviceCatalogEntry,
+export function planFortiHaDesign(network: string, replies: readonly (string | Record<string, string>)[], device: DeviceCatalogEntry,
   patch: AssistantWorkspacePatch, existing?: ProjectInput): AssistantPlan | undefined {
-  const port = (value: string) => /^\d+$/.test(value) ? 'port' + value : value.toLowerCase().replace(/\s+/g, '');
   const ask = (question: string): AssistantPlan => ({ workspacePatch: {}, clarifications: [question], assumptions: [], message: '' });
-  let wan: string[] | undefined, heartbeat: string[] | undefined, members: string[] | undefined;
-  let aggregate = '', parent = '', vlanCount = 0, mode = '', secondary = '', peer = '', group = '', groupId = '';
+  const portNames = portNameMap(device.ports, false);
+  const port = (value: string) => {
+    const name = value.toLowerCase().replace(/\s/g, '');
+    return portNames.get(name) ?? name;
+  };
+  let wan: string[] = [], heartbeat: string[] = [], members: string[] = [];
+  let aggregate = '', mode = '', secondary = '', peer = '', group = '', groupId = '';
   let priorityA = '', priorityB = '', heartbeatPriority1 = '', heartbeatPriority2 = '', sessionPickup: boolean | undefined;
-  let sample: { id: number; cidr: string; from: number; to: number } | undefined;
   let keepWan = false;
-  const wanIps = new Map<string, string>(), vlanIps = new Map<number, string>();
-  const vlanList: { id: number; name: string }[] = [];
-  let problem = '';
+  const wanIps = new Map<string, string>();
+  const vlanInput = fortiVlanPlanReader();
+  const baseline = { ...patch.baseline };
   const options: Record<string,string|boolean> = {};
-  for (const clause of [network, ...replies]) {
-    const reader = localClauseReader(clause);
-    const { take } = reader;
-    const supplied = new Map<string,string|boolean>();
-    while (reader.rest) {
-    let hit: RegExpExecArray | undefined;
-    if (!wan && (hit = take(/^(?:port|cong)\s+wan\s+(?:la\s+)?((?:port\s*)?\d+)\s*(?:va|,|&)\s*((?:port\s*)?\d+)/i))) {
-      wan = [port(hit[1]), port(hit[2])];
-    } else if (!heartbeat && (hit = take(/^(?:port|cong)\s+ha\s+(?:la\s+)?(ha\d*|(?:port\s*)?\d+)\s*(?:va|,|&)\s*(ha\d*|(?:port\s*)?\d+)/i))) {
-      heartbeat = [port(hit[1]), port(hit[2])];
-    } else if (!aggregate && (hit = take(/^lacp\s+(?:(?:ten|name)\s+)?([A-Z0-9_-]+)\s+(?:gom\s+)?(?:(\d+)\s+)?members?\s+(?:port\s*)?(\d+)\s*(-|–|va|&)\s*(?:port\s*)?(\d+)/id, [1]))) {
-      aggregate = hit[1];
-      const first = Number(hit[3]), last = Number(hit[5]);
-      if ((/^[-–]$/.test(hit[4]) && last !== first + 1) || (hit[2] && Number(hit[2]) !== 2)) {
-        problem = 'Cần đúng hai cổng member LACP. Đối chiếu số lượng và danh sách cổng.';
+  let vlanList: ReturnType<typeof vlanInput.build>;
+  try {
+    for (const clause of [network, ...replies]) {
+      if (typeof clause !== 'string') { Object.assign(baseline, clause); continue; }
+      const reader = localClauseReader(clause);
+      const { take } = reader;
+      const supplied = new Map<string,string|boolean>();
+      while (reader.rest) {
+        const wanPort = !wan.length && take(wanFirst);
+        if (wanPort) { wan = [port(wanPort[1]), port(wanPort[2])]; continue; }
+        const hb = !heartbeat.length && (take(heartbeatFirst) ?? take(heartbeatLast));
+        if (hb) { heartbeat = [port(hb[1]), port(hb[2])]; continue; }
+        const lacp = !aggregate && take(lacpFirst, [1]);
+        const reversed = !aggregate && !lacp ? take(lacpLast, [2]) : undefined;
+        if (lacp || reversed) {
+          aggregate = lacp ? lacp[1] : reversed![2];
+          const ports = (lacp ? lacp[3] : reversed![1]).replace(/\s*(?:\bva\b|[,&])\s*/gi, '+').replace(/–/g, '-');
+          const resolved = resolvePortSelection(ports.replace(/([a-z]+)\s+(\d)/gi, '$1$2'), portNames);
+          if (typeof resolved === 'string') return ask(resolved);
+          members = resolved.names;
+          if (members.length < 2 || (lacp && lacp[2] && Number(lacp[2]) !== members.length)) {
+            return ask('Đối chiếu số lượng và danh sách cổng member LACP. Cần từ hai cổng trở lên.');
+          }
+          continue;
+        }
+        if (vlanInput.read(reader)) continue;
+        const wanAddress = take(/^(port\d+|wan\d+)\s+(?:IP\s+)?([\d.]+\/\d+)/i);
+        if (wanAddress) {
+          const name = port(wanAddress[1]);
+          if (wanIps.has(name)) return ask('Khai báo CIDR WAN trùng. Xác nhận lại địa chỉ của ' + name + '.');
+          wanIps.set(name, wanAddress[2]);
+          continue;
+        }
+        if (take(/^(?:(?:voi|cau hinh|ap dung|dung)\s+)*baseline(?:\s+(?:khuyen nghi|mac dinh|FGT-BL-001))?\b/i)) continue;
+        const setting = takeFortiBaselineField(reader);
+        if (setting) {
+          if (supplied.has(setting[0]) && supplied.get(setting[0]) !== setting[1]) return ask('Xác nhận giá trị baseline cần dùng cho ' + setting[0] + '.');
+          supplied.set(setting[0], setting[1]);
+          baseline[setting[0]] = setting[1];
+          continue;
+        }
+        const option = readHaOption(reader, Boolean(options.groupName));
+        if (!option) return;
+        if (supplied.has(option.key) && supplied.get(option.key) !== option.value) return ask('Có hai giá trị cho ' + option.key + ' trong cùng lượt. Xác nhận lại.');
+        supplied.set(option.key, option.value);
+        options[option.key] = option.value;
       }
-      members = [port(hit[3]), port(hit[5])];
-    } else if (!parent && (hit = take(/^trong\s+([A-Z0-9_-]+)\s+co\s+(\d+)\s+vlan\b/id, [1]))) {
-      parent = hit[1]; vlanCount = Number(hit[2]);
-      while ((hit = take(/^(\d{1,4})\s+(?:ten\s+)?([A-Z0-9_-]+)/id, [2]))) vlanList.push({ id: Number(hit[1]), name: hit[2] });
-    } else if (!sample && (hit = take(/^(?:voi\s+)?(?:ip\s+(?:range\s+)?)?(?:moi\s+)?vlan[\s,]+(?:vi\s+du\s+)?(?:vlan\s*)?(\d+)\s+(?:la\s+)?([\d.]+\/\d+)\s*[,;]?\s*tuong\s+tu\s+(?:voi\s+)?(?:cac\s+)?vlan\s+(\d+)\s*(?:-|–|den)\s*(\d+)/i))) {
-      sample = { id: Number(hit[1]), cidr: hit[2], from: Number(hit[3]), to: Number(hit[4]) };
     }
-    else if ((hit = take(/^(port\d+)\s+(?:IP\s+)?([\d.]+\/\d+)/i))) {
-      if (wanIps.has(port(hit[1]))) problem = 'Khai báo CIDR WAN trùng. Xác nhận lại địa chỉ của ' + port(hit[1]) + '.';
-      wanIps.set(port(hit[1]), hit[2]);
-    } else if ((hit = take(/^vlan\s*(\d+)\s+IP\s+([\d.]+\/\d+)/i))) {
-      if (vlanIps.has(Number(hit[1]))) problem = 'Khai báo CIDR VLAN trùng. Xác nhận lại địa chỉ VLAN ' + hit[1] + '.';
-      vlanIps.set(Number(hit[1]), hit[2]);
-    } else {
-      const option = readHaOption(reader, Boolean(options.groupName));
-      if (!option) return;
-      if (supplied.has(option.key) && supplied.get(option.key) !== option.value) return ask('Có hai giá trị cho ' + option.key + ' trong cùng lượt. Xác nhận lại.');
-      supplied.set(option.key, option.value);
-      options[option.key] = option.value;
-    }
-    }
-  }
+    if (!heartbeat.length) return;
+    vlanList = vlanInput.build(aggregate);
+  } catch (error) { return ask(error instanceof Error ? error.message : 'Kiểm tra các thông số VLAN.'); }
   const str = (key: string) => typeof options[key] === 'string' ? String(options[key]) : '';
   peer = str('peerHostname'); group = str('groupName'); groupId = str('groupId');
   mode = str('mode'); secondary = str('lacpSecondary');
@@ -107,41 +141,16 @@ export function planFortiHaDesign(network: string, replies: readonly string[], d
   heartbeatPriority1 = str('heartbeatPriority1'); heartbeatPriority2 = str('heartbeatPriority2');
   sessionPickup = typeof options.sessionPickup === 'boolean' ? options.sessionPickup : undefined;
   keepWan = options.keepWan === true;
-  if (!wan || !heartbeat || !members || !aggregate || !parent) return;
-  if (problem) return ask(problem);
   const hardware = fgcpSelectedHardware(device, { heartbeat1: heartbeat[0], heartbeat2: heartbeat[1] });
   if (!hardware) return ask('Cần xác nhận hai cổng heartbeat của ' + device.model + ': ' + heartbeat.join(', ') + '.');
   const assigned = [...wan, ...heartbeat, ...members];
   const duplicate = assigned.find((name, i) => assigned.indexOf(name) !== i);
   if (duplicate) return ask(duplicate + ' xuất hiện nhiều lần trong phân bổ WAN, heartbeat hoặc LACP. Xác nhận lại cổng đích trước khi tạo cấu hình.');
-  if (parent !== aggregate || vlanList.length !== vlanCount || !vlanCount || vlanCount > 64 ||
-    new Set(vlanList.map(row => row.id)).size !== vlanCount || new Set(vlanList.map(row => row.name.toLowerCase())).size !== vlanCount) {
-    return ask('Kiểm tra tên aggregate, số VLAN và danh sách ID/tên VLAN duy nhất trên ' + aggregate + '.');
-  }
   const badPort = [...wan, ...members].find(name => !device.ports.some(p => p.name === name && p.physical && p.cliNameVerified !== false && (!members.includes(name) || p.lacp)));
   if (badPort) return ask('Cổng ' + badPort + ' chưa khớp catalog của ' + device.model + '.');
-  if ([...wanIps].some(([name, ip]) => !wan!.includes(name) || !parseCidr(ip)) || keepWan && wanIps.size) return ask('Xác nhận lại CIDR trên từng cổng WAN hoặc giữ nguyên cả hai WAN.');
-  if ([...vlanIps].some(([id, ip]) => !vlanList.some(row => row.id === id) || !parseCidr(ip))) return ask('Kiểm tra ID VLAN và địa chỉ host/CIDR của từng VLAN.');
-  const addresses = new Map(vlanIps);
-  if (sample) {
-    const parsed = parseCidr(sample.cidr);
-    const anchor = sample;
-    const octets = parsed?.address.split('.');
-    // Only extrapolate an explicitly requested /24 pattern with the VLAN ID
-    // unambiguously in the third octet, and only across enumerated VLANs.
-    if (parsed && parsed.mask === '255.255.255.0' && octets && octets[2] === String(anchor.id) &&
-      octets.filter(n => n === String(anchor.id)).length === 1 && vlanList.some(row => row.id === anchor.id)) {
-      for (const { id } of vlanList) {
-        if (!addresses.has(id) && id <= 255 && (id === anchor.id || (id >= anchor.from && id <= anchor.to))) {
-          addresses.set(id, [octets[0], octets[1], id, octets[3]].join('.') + '/24');
-        }
-      }
-    }
-  }
-  const withoutIp = vlanList.filter(row => !addresses.has(row.id));
-  if (withoutIp.length) return ask('Cần IP/CIDR gateway cho ' + withoutIp.map(row => row.name).join(', ') + '. Ghi “VLAN <ID> IP <địa chỉ/prefix>” cho từng VLAN cần xác nhận.');
-  const vlans = vlanList.map(({ id, name }) => ({
-    vlanId: String(id), name, parent, cidr: addresses.get(id)!, alias: existing?.vlans.find(row => row.name === name)?.alias ?? '',
+  if ([...wanIps].some(([name, ip]) => !wan.includes(name) || !parseCidr(ip)) || keepWan && wanIps.size) return ask('Xác nhận lại CIDR trên từng cổng WAN hoặc giữ nguyên cả hai WAN.');
+  const vlans = vlanList.map(({ id, name, cidr }) => ({
+    vlanId: String(id), name, parent: aggregate, cidr, alias: existing?.vlans.find(row => row.name === name)?.alias ?? '',
   }));
   const hostname = patch.device!.hostname!;
   const oldAggregate = existing?.aggregates.find(row => row.name === aggregate);
@@ -159,22 +168,25 @@ export function planFortiHaDesign(network: string, replies: readonly string[], d
     if (!peer) { peer = suggestedPeer(hostname); if (peer.toLowerCase() === hostname.toLowerCase()) peer = hostname.slice(0, 22).replace(/-+$/, '') + '-A'; chosen.push('hostname node B ' + peer); }
     if (!group) { group = hostname + '-HA'; chosen.push('group name ' + group); }
     if (!groupId) { groupId = suggestedGroupId(hostname); chosen.push('group ID ' + groupId + ' (chưa đặt chỗ; kiểm tra không trùng trong miền L2)'); }
-    if (!mode) { mode = 'active'; chosen.push('LACP active'); }
-    if (!secondary) { secondary = 'disable'; chosen.push('lacp-ha-secondary disable (đề xuất bảo thủ khi chưa rõ switch đối tác; kiểm tra khả năng LAG và failover trước khi nạp)'); }
+    if (aggregate && !mode) { mode = 'active'; chosen.push('LACP active'); }
+    if (aggregate && !secondary) { secondary = 'disable'; chosen.push('lacp-ha-secondary disable (đề xuất bảo thủ khi chưa rõ switch đối tác, kiểm tra khả năng LAG và failover trước khi nạp)'); }
   }
   const pending = [!peer && 'hostname node B', !group && 'group name', !groupId && 'group ID',
-    !mode && 'LACP active/passive', !secondary && 'LACP secondary enable/disable'].filter(Boolean);
+    aggregate && !mode && 'LACP active/passive', aggregate && !secondary && 'LACP secondary enable/disable'].filter(Boolean);
   if (pending.length) return ask('Bản thiết kế đã có từ trước còn thiếu ' + pending.join(', ') + '. Không tự thay đổi định danh HA hiện hữu.');
   if (!validHostname(peer) || peer.toLowerCase() === hostname.toLowerCase() || !/^[A-Za-z0-9][A-Za-z0-9._-]{0,31}$/.test(group) || !integerInRange(groupId, 0, 1023)) return ask('Kiểm tra hostname node B, group name và group ID HA.');
-  if (!['active','passive'].includes(mode) || !['enable','disable'].includes(secondary)) return ask('Kiểm tra mode LACP và LACP secondary.');
+  if (aggregate && (!['active','passive'].includes(mode) || !['enable','disable'].includes(secondary))) return ask('Kiểm tra mode LACP và LACP secondary.');
+  if (!aggregate && options.mode) return ask('Nêu tên aggregate và cổng member cần đặt mode LACP.');
   priorityA ||= previous?.priorityA ?? fgcpPriorityDefaults.a;
   priorityB ||= previous?.priorityB ?? fgcpPriorityDefaults.b;
   heartbeatPriority1 ||= previous?.heartbeatPriority1 ?? String(hardware.priorities[0]);
   heartbeatPriority2 ||= previous?.heartbeatPriority2 ?? String(hardware.priorities[1]);
   sessionPickup ??= previous?.sessionPickup ?? true;
   if (![priorityA, priorityB].every(v => integerInRange(v, 0, 255)) || ![heartbeatPriority1, heartbeatPriority2].every(v => integerInRange(v, 0, 512))) return ask('Kiểm tra priority node và priority heartbeat theo dải hỗ trợ.');
-  const summary = [hostname + ' · ' + device.product + ' ' + device.version, 'WAN ' + wan.join(', '), 'heartbeat ' + heartbeat.join(', '),
-    'LACP ' + aggregate + ' (' + members.join(', ') + ')', ...vlans.map(v => v.name + ' ' + v.cidr)].join(' · ');
+  const vlanDetails = vlans.length > 8 ? [`${vlans.length} VLAN`, vlans[0].name + ' ' + vlans[0].cidr,
+    vlans[vlans.length - 1].name + ' ' + vlans[vlans.length - 1].cidr] : vlans.map(v => v.name + ' ' + v.cidr);
+  const summary = [hostname + ' · ' + device.product + ' ' + device.version, wan.length && 'WAN ' + wan.join(', '), 'heartbeat ' + heartbeat.join(', '),
+    aggregate && 'LACP ' + aggregate + ' (' + members.join(', ') + ')', ...vlanDetails].filter(Boolean).join(' · ');
   const pendingWan = wan.filter(name => !wanIps.has(name) && !existing?.physical.some(p => p.port === name && p.cidr));
   const notes = [
     ...(options.delegate ? ['Các dữ kiện còn thiếu sẽ được bổ sung sau; không tự gán IP, route hoặc trạng thái thiết bị.'] : []),
@@ -184,9 +196,9 @@ export function planFortiHaDesign(network: string, replies: readonly string[], d
   ];
   return {
     workspacePatch: {
-      ...patch, deployment: { kind: 'fortigate-ha', peerHostname: peer, groupName: group, groupId,
-        heartbeat1: heartbeat[0], heartbeat2: heartbeat[1], lacpSecondary: secondary, priorityA, priorityB, heartbeatPriority1, heartbeatPriority2, sessionPickup },
-      aggregates: [{ name: aggregate, members, mode, cidr: oldAggregate?.cidr ?? '', alias: oldAggregate?.alias ?? '' }], vlans,
+      ...patch, baseline, deployment: { kind: 'fortigate-ha', peerHostname: peer, groupName: group, groupId,
+        heartbeat1: heartbeat[0], heartbeat2: heartbeat[1], ...(secondary && { lacpSecondary: secondary }), priorityA, priorityB, heartbeatPriority1, heartbeatPriority2, sessionPickup },
+      ...(aggregate && { aggregates: [{ name: aggregate, members, mode, cidr: oldAggregate?.cidr ?? '', alias: oldAggregate?.alias ?? '' }] }), vlans,
       physical: [...wanIps].map(([name, cidr]) => ({ port: name, cidr, alias: existing?.physical.find(p => p.port === name)?.alias ?? '' })),
     },
     message: summary + '.\nĐã tạo bản xem trước với các giá trị thiết kế có thể tự chọn. Bạn có thể yêu cầu đổi các giá trị này. Đối chiếu group ID, switch đối tác, Primary và membership trước khi xuất phần interface dùng chung.',

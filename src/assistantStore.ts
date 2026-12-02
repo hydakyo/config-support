@@ -1,5 +1,6 @@
 import type { LocalWorkResult } from './assistantWorkOrder.ts';
 import type { AssistantMessage } from './assistantContract.ts';
+import type { NetworkChatCheckpoint } from './assistantNetworkChat.ts';
 import { assistantStorageName } from './assistantSession.ts';
 
 export interface AssistantProgress {
@@ -8,6 +9,7 @@ export interface AssistantProgress {
   localDesign?: boolean;
   trace?: { requestIds:string[]; steps:string[]; sections:string[] }[];
   pendingFrom?: string;
+  networkChat?: NetworkChatCheckpoint;
   localBaselinePending?: boolean;
 }
 export interface AssistantSessionRecord {

@@ -1,6 +1,7 @@
 import { catalogNamePrefix, findAssistantModelHints } from './assistantCatalog.ts';
 import type { AssistantMessage } from './assistantContract.ts';
 import { fortiLinkRoleText, isFortiLinkRequest, normalizeRequest, requestedScope } from './assistantIntent.ts';
+import { requestedNetworkChat } from './assistantNetworkChat.ts';
 import type { DeviceInput } from './model.ts';
 import { validHostname } from './validator.ts';
 
@@ -44,18 +45,30 @@ function isDeviceOrder(text: string) {
 
 // A named device or an explicit switch batch starts its own work order. Short
 // replies, firmware corrections and updates to the same hostname stay together.
-export function assistantJobBoundary(turns: readonly string[], current?: DeviceInput, target: Scope = 'device') {
+export function assistantJobBoundary(turns: readonly string[], current?: DeviceInput, target: Scope = 'device', networkHosts: readonly string[] = []) {
   let previous: ReturnType<typeof requestIdentity> = { hostname: current?.hostname, model: current?.model.toUpperCase(), scope: target };
+  let previousNetwork = false;
+  const known = new Set(networkHosts.map(hostname => hostname.toLowerCase()));
   let boundary: number | undefined;
   for (const [index, turn] of turns.entries()) {
+    if (requestedNetworkChat(turn)) {
+      if (index || previous.hostname || previous.scope === 'switch-batch') boundary = index;
+      previous = { hostname: undefined, model: undefined, scope: 'device' };
+      previousNetwork = true;
+      continue;
+    }
     const next = requestIdentity(turn);
-    const differentTarget = (previous.hostname && previous.hostname.toLowerCase() !== next.hostname?.toLowerCase()) ||
+    const attachedDevice = previousNetwork && next.hostname && known.has(next.hostname.toLowerCase()) &&
+      !/^(?:tao|cau hinh|soan|gen|baseline|thiet bi moi|greenfield|new device)\b/.test(normalizeRequest(turn.trim()));
+    if (attachedDevice) continue;
+    const differentTarget = previousNetwork || (previous.hostname && previous.hostname.toLowerCase() !== next.hostname?.toLowerCase()) ||
       (previous.model && previous.model !== next.model) || previous.scope === 'switch-batch';
     const newSingle = next.scope !== 'switch-batch' && next.hostname && differentTarget;
-    const newBatch = next.scope === 'switch-batch' && previous.scope === 'device' && (previous.model || previous.hostname);
+    const newBatch = next.scope === 'switch-batch' && previous.scope === 'device' && (previousNetwork || previous.model || previous.hostname);
     if (next.model && (newSingle || newBatch) && isDeviceOrder(turn)) {
       boundary = index;
       previous = { ...next, scope: next.scope ?? 'device' };
+      previousNetwork = false;
     } else {
       previous = { hostname: next.hostname ?? previous.hostname, model: next.model ?? previous.model, scope: next.scope ?? previous.scope };
     }

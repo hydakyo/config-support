@@ -177,6 +177,40 @@ test('Conversations | A new device parks an unresolved job and can resume it by 
   assert.equal(app.calls(), 0);
 });
 
+test('Conversations | A stored multi-device topology resumes its exact questions after another job and reload', async t => {
+  const evidence = ['Switch CORE-KEEP là C9300-24T 17.15.6', 'Firewall FW-KEEP là FG-201G',
+    'Nối cổng Gi1/0/1 của CORE-KEEP với cổng port9 của FW-KEEP, trunk VLAN 20 và 90',
+    'VLAN 20 tên USERS', 'VLAN 90 tên NATIVE', 'Gateway VLAN 20 trên FW-KEEP là 192.0.2.1/24'];
+  const app = await session(t, { message: 'Đã trích yêu cầu topology.', clarifications: ['Nêu firmware của firewall.'], assumptions: [],
+    workspacePatch: {}, topologyPlan: { evidence } });
+  const question = await app.send('Tạo topology thiết bị mới. Nhờ xem qua các ý sau. ' + evidence.join('. '));
+  assert.match(question, /FW-KEEP.*phiên bản/);
+  assert.equal(cliFiles(await app.currentZip()).length, 0);
+  const selector = app.page.getByLabel('Cuộc trò chuyện', { exact: true });
+  const topologyId = await selector.inputValue();
+
+  await app.send('Tạo baseline C1000-24T-4G-L 15.2(7)E14 hostname SW-OTHER');
+  const otherId = await selector.inputValue();
+  assert.notEqual(otherId, topologyId);
+  assert.match(changeCli(await app.currentZip()), /hostname SW-OTHER/);
+  await app.page.reload();
+  await app.page.waitForFunction(id => document.querySelector('#assistant-session')?.value === id, otherId);
+  await app.page.getByLabel('Mô tả thiết kế mạng').fill('Quay lại FW-KEEP');
+  await app.page.getByRole('button', { name: 'Tạo / cập nhật CLI', exact: true }).click();
+  await app.page.waitForFunction(id => document.querySelector('#assistant-session')?.value === id, topologyId);
+  await app.page.getByLabel('Mô tả thiết kế mạng').fill('Xem CLI FW-KEEP');
+  await app.page.getByRole('button', { name: 'Tạo / cập nhật CLI', exact: true }).click();
+  assert.match(await app.page.locator('.assistant-console-status').innerText(), /FW-KEEP.*phiên bản/);
+  assert.match(await app.send('7.6.7'), /L1.*native VLAN/);
+  assert.match(await app.send('90'), /Gateway IPv4\/CIDR của VLAN 90 trên FW-KEEP/);
+  const ready = await app.send('198.51.100.1/24');
+  const files = await app.currentZip();
+  assert.match(files['devices/CORE-KEEP/02-interfaces.cli'], /switchport trunk native vlan 90/, ready);
+  assert.match(files['devices/FW-KEEP/02-interfaces.cli'], /set ip 198\.51\.100\.1 255\.255\.255\.0/);
+  assert.equal(JSON.parse(files['intent.json']).nodes.find(node => node.hostname === 'FW-KEEP')?.version, '7.6.7');
+  assert.equal(app.calls(), 1);
+});
+
 test('OSPF | Complete design appears in the CLI preview before ZIP scope confirmation', async t => {
   const app = await session(t);
   const answer = await app.send('Trên C9300-24T 17.15.6 hostname CORE-X, cấu hình OSPF process 2 area 0 trên VLAN 100 192.0.2.1/24, router-id 198.51.100.1.');
@@ -217,6 +251,37 @@ test('FortiGate 201G | Chat chooses proposed HA defaults and previews the design
     assert.ok(vlan.includes('set ip 192.168.' + id + '.1 255.255.255.0'));
   }
   assert.equal(app.calls(), 0);
+});
+
+test('FortiGate 200F | Hosted interpretation reaches copyable HA, baseline and the full VLAN range', async t => {
+  const evidence = ['Cấu hình FortiGate 200F FortiOS 7.6.7 hostname FW-A', 'Port ha + port16 làm HA',
+    'Port1-2 làm LCAP tên ABCXYZ', 'Trong LACP ABCXYZ có 20 VLAN 1-20', 'tên theo mẫu VLAN-{id:02}',
+    'gateway 10.1.{id}.1/24', 'VLAN 20 tên CCTV IP 10.8.20.1/24', 'timeout 10 phút'];
+  const app = await session(t, { message: 'Đã trích yêu cầu HA.', clarifications: [], assumptions: [], workspacePatch: {},
+    topologyPlan: { kind: 'fortigate-ha', evidence } });
+  const answer = await app.send('Nhờ lo giùm các phần sau nhé. ' + evidence.join('. '));
+  assert.match(answer, /20 VLAN/, answer);
+  const preview = app.page.getByRole('complementary', { name: 'Xem trước CLI' });
+  const cli = async name => (await preview.locator(`[data-cli-file="${name}"] pre`).allTextContents()).join('\n');
+  assert.match(await cli('01-ha-node-a.md'), /set hbdev "ha" \d+ "port16" \d+/);
+  assert.match(await cli('02-ha-node-b.md'), /set hostname "FW-B"/);
+  assert.match(await cli('03-ha-cluster-baseline.cli'), /set admintimeout 10/);
+  const commands = await cli('02-interfaces.cli');
+  assert.match(commands, /set member "port1" "port2"/);
+  for (let id = 1; id <= 20; id++) {
+    const name = id === 20 ? 'CCTV' : `VLAN-${String(id).padStart(2, '0')}`;
+    const address = id === 20 ? '10.8.20.1' : `10.1.${id}.1`;
+    const vlan = tableLines(commands, 'system interface', `"${name}"`);
+    assert.ok(vlan.includes(`set vlanid ${id}`), name);
+    assert.ok(vlan.includes('set interface "ABCXYZ"'), name);
+    assert.ok(vlan.includes(`set ip ${address} 255.255.255.0`), name);
+  }
+  await app.page.context().grantPermissions(['clipboard-read', 'clipboard-write']);
+  const block = preview.locator('[data-cli-file="02-interfaces.cli"]');
+  await block.getByRole('button', { name: 'Sao chép CLI', exact: true }).click();
+  await app.page.waitForFunction(async () => (await navigator.clipboard.readText()).includes('set ip 10.8.20.1 255.255.255.0'));
+  assert.ok(!Object.hasOwn(await app.currentZip(), '02-interfaces.cli'));
+  assert.equal(app.calls(), 1);
 });
 
 test('Catalyst StackWise | One sentence keeps both stack member ranges in the CLI preview', async t => {
@@ -520,6 +585,45 @@ test('C04 | Topology | Natural chat produces per-device CLI and a reviewed cabli
   assert.match(files['devices/ACC-A/02-interfaces.cli'], /switchport access vlan 20/);
   assert.equal(files['02-Cabling.md'], draft['02-Cabling.md']);
   assert.equal(app.calls(), 0);
+});
+
+test('C05 | Branch WAN | One hosted request links switch CLI, WAN and SNAT and supports a scoped gateway correction', async t => {
+  const evidence = ['Switch CORE-A là C9300-24T 17.15.6', 'Firewall FW-A là FG-201G FortiOS 7.6.7',
+    'Switch ACC-A là CCS-720XP-24Y6 4.34.9.2M',
+    'Nối cổng Gi1/0/1 của CORE-A với cổng port9 của FW-A, trunk VLAN 20 và 90, native VLAN 90',
+    'Nối cổng Gi1/0/2 của CORE-A với cổng Ethernet1 của ACC-A, access VLAN 20',
+    'VLAN 20 tên USERS', 'VLAN 90 tên NATIVE', 'Gateway VLAN 20 trên FW-A là 192.0.2.1/24',
+    'Gateway VLAN 90 trên FW-A là 198.51.100.1/24', 'Dùng baseline khuyến nghị cho FW-A',
+    'WAN FW-A port19 IP 203.0.113.2/29', 'Route mặc định trên FW-A qua 203.0.113.1 cổng port19',
+    'Trên FW-A cho phép HTTPS từ VLAN 20 tới 198.18.1.20 qua port19 NAT bật'];
+  const app = await session(t, { message: 'Đã trích topology chi nhánh.', clarifications: [], assumptions: [], workspacePatch: {},
+    topologyPlan: { evidence } });
+  await app.send('Tạo topology thiết bị mới. Nhờ chuẩn bị chi nhánh theo những ý dưới đây. ' + evidence.join('. '));
+  const service = 'devices/FW-A/service/FW-A-services.cli';
+  const preview = app.page.locator(`[data-cli-file="${service}"] pre`);
+  assert.match(await preview.innerText(), /set gateway 203\.0\.113\.1/);
+  const reviewZip = await app.currentZip();
+  assert.equal(cliFiles(reviewZip).length, 0);
+  assert.match(reviewZip['02-Cabling.md'], /port19 \| 203\.0\.113\.2\/29 \| TBD/);
+  await app.page.getByLabel('Mô tả thiết kế mạng').fill('Xem policy FW-A');
+  await app.page.getByRole('button', { name: 'Tạo / cập nhật CLI', exact: true }).click();
+  assert.equal(await app.page.getByLabel('Phần cấu hình', { exact: true }).inputValue(), service);
+
+  await app.send('Đổi gateway route 1 trên FW-A thành 203.0.113.3');
+  assert.match(await preview.innerText(), /set gateway 203\.0\.113\.3/);
+  const review = app.page.getByRole('button', { name: 'Xác nhận đã hoàn tất kiểm tra nêu trên' });
+  await review.click();
+  await review.waitFor({ state: 'hidden' });
+  const files = await app.currentZip();
+  assert.match(files['devices/CORE-A/02-interfaces.cli'], /switchport trunk native vlan 90/);
+  assert.match(files['devices/ACC-A/02-interfaces.cli'], /switchport access vlan 20/);
+  assert.ok(tableLines(files['devices/FW-A/02-interfaces.cli'], 'system interface', '"port19"').includes('set ip 203.0.113.2 255.255.255.248'));
+  assert.ok(tableLines(files[service], 'router static', '1').includes('set gateway 203.0.113.3'));
+  const policy = tableLines(files[service], 'firewall policy', '1');
+  for (const line of ['set srcintf "USERS"', 'set dstintf "port19"', 'set service "HTTPS"', 'set nat enable']) assert.ok(policy.includes(line), line);
+  assert.ok(files['devices/FW-A/01-baseline.cli']);
+  assert.match(files['devices/FW-A/service/06-Rollback.md'], /config firewall policy[\s\S]*config router static/);
+  assert.equal(app.calls(), 1);
 });
 
 test('C02 | WAN | A specific clarification in chat completes the original single-member request', async t => {

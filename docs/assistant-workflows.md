@@ -16,6 +16,14 @@ Nhắn **“Xem CLI ACC-100”** để chuyển bản xem trước. **“Xem đi
 
 Với FortiGate HA, nhắn **“xác minh Primary”** để mở mục đọc trạng thái cụm. Sao chép nhóm lệnh chỉ đọc, chạy từ đúng console rồi chọn **Dán kết quả qua chat**. Trình duyệt kiểm tra transcript và cập nhật điều kiện xuất tệp. Dữ liệu console thô chỉ dùng cho lượt xác minh tại chỗ. Nhắn **“xuất gói ZIP”** để tải những tệp đủ điều kiện của thiết kế đang mở.
 
+## FortiGate HA với dải VLAN
+
+> Cấu hình FortiGate 200F FortiOS 7.6.7 hostname FW-A. Port ha + port16 làm HA. Port1-2 làm LACP tên ABCXYZ. Trong LACP ABCXYZ có 20 VLAN 1-20, tên theo mẫu VLAN-{id:02}, gateway 10.1.{id}.1/24. VLAN 20 tên CCTV IP 10.8.20.1/24. Dùng baseline khuyến nghị, timeout 10 phút.
+
+`{id}` lấy VLAN ID. `{id:02}` thêm số 0 đầu cho tên như `VLAN-01`. Bạn có thể bỏ mẫu và ghi tên, IP/CIDR cho từng VLAN. Một VLAN có tên hoặc IP ghi riêng sẽ dùng đúng giá trị riêng. WAN có thể bổ sung sau. Khi đủ thông số, phần xem trước có CLI hai node, baseline cụm và các interface để sao chép. Tệp cấu hình dùng chung được mở trong ZIP sau khi hoàn tất các bước xác minh của cụm.
+
+Nếu thiếu firmware, hostname hoặc mẫu gateway, trả lời ngay trong cùng hội thoại. Với câu viết tự do cần DeepSeek, Assistant đối chiếu cụm từ gốc trước khi mở rộng dải và tạo CLI. [DeepSeek · Responses API](https://api-docs.deepseek.com/guides/responses_api/)
+
 ## Thay đổi trên thiết bị đang chạy
 
 Đính kèm `running-config.cfg` và nhắn **“Đổi timeout 10 phút cho FortiGate 201G chạy FortiOS 7.6.7 theo running-config đính kèm”**. Assistant có thể đọc hostname từ cấu hình nguồn. Bản trích tối thiểu cho ví dụ này là
@@ -69,6 +77,8 @@ Trong hội thoại trực tuyến, DeepSeek có thể dùng hàm chỉ đọc �
 
 Với mạng mới có nhiều thiết bị, có thể giao việc ngay trong chat. Ví dụ **“Tạo topology thiết bị mới. Switch CORE-A là C9300-24T 17.15.6. Firewall FW-A là FG-201G FortiOS 7.6.7. Nối cổng Gi1/0/1 của CORE-A với cổng port9 của FW-A, trunk VLAN 20 và 90, native VLAN 90. VLAN 20 tên USERS. VLAN 90 tên NATIVE. Gateway VLAN 20 trên FW-A là 192.0.2.1/24. Gateway VLAN 90 trên FW-A là 198.51.100.1/24.”** Nhắn **“Xem CLI FW-A”** để mở cấu hình cổng của firewall. Gói ZIP có `02-Cabling.md` ghi hai đầu từng link. Khi chỉ còn điều kiện kiểm tra xuất xưởng, CLI hiện để xem trước và ZIP cấu hình được mở sau khi xác nhận.
 
+Nếu còn thiếu dữ kiện, Assistant giữ bản nháp và hỏi theo đúng thiết bị hoặc link. Có thể trả lời `7.6.7` khi đang được hỏi firmware của FW-A, hoặc ghi **“FW-A dùng FortiOS 7.6.7”** khi bổ sung theo thứ tự khác. Tên VLAN, native VLAN và gateway cũng nhận câu trả lời ngắn theo câu hỏi đang mở. Nếu phát hiện cổng sai, dùng **“Đổi cổng của FW-A trên link L1 thành port9”** để sửa đầu cáp trên bản nháp. Nhắn **“Quay lại FW-A”** để tiếp tục topology đã lưu khi đang làm thiết bị khác hoặc sau khi tải lại trang.
+
 Có thể dán bảng sau vào chat hoặc đính kèm TSV, Excel và LLD Word chứa các hàng dữ liệu. Nút **Topology nhiều thiết bị** có ví dụ hoàn chỉnh.
 
 ```text
@@ -92,6 +102,14 @@ Excel nhận bảng nhiều sheet theo các cột `hostname/model/firmware`, `vl
 ## Route, policy và WAN
 
 Trên FortiGate vật lý standalone dùng FortiOS 7.6.7, mẫu **Route và policy** nhận static route IPv4, address object, firewall policy và interface SNAT. Phần khai báo interface cung cấp subnet dùng để kiểm tra next-hop. Trước khi áp dụng, đối chiếu IP/cổng thực tế, ID, thứ tự rule và chế độ NAT với precheck.
+
+Có thể đưa WAN, route và policy vào cùng yêu cầu tạo topology cho chi nhánh mới. Dùng ví dụ CORE-A/FW-A ở trên rồi thêm các câu sau vào cùng tin nhắn hoặc gửi tiếp trong cuộc trò chuyện đó.
+
+> WAN FW-A port19 IP 203.0.113.2/29. Route mặc định trên FW-A qua 203.0.113.1 cổng port19. Trên FW-A cho phép HTTPS từ VLAN 20 tới 198.18.1.20 qua port19 NAT bật.
+
+Assistant xuất cấu hình switch, baseline và interfaces của FortiGate kèm route, address object và policy WAN. Có thể khai nhiều policy cho một VLAN. Đích policy là IPv4 host hoặc prefix cụ thể. ID route và policy được cấp trong manifest thiết bị mới khi bỏ trống. Trình duyệt kiểm tra next-hop nằm cùng subnet, cổng WAN chưa dùng cho LAN và route cụ thể nhất khớp cổng ra ở từng policy. ZIP có precheck, kiểm chứng, rollback và bảng đấu nối. Các cổng upstream chưa khai báo hiện `TBD`.
+
+Nhắn **“Xem policy FW-A”** để mở CLI route và policy. Có thể dùng **“Đổi gateway route 1 trên FW-A thành 203.0.113.3”** hoặc **“Đổi đích policy 1 trên FW-A thành 198.18.1.23”** để sửa riêng đối tượng theo ID trong manifest. Khi gặp xung đột, Assistant giữ lại thiết kế đã chấp nhận để bạn sửa. Trong bảng topology, các dòng bổ sung tương ứng là `WAN FW-A port19 203.0.113.2/29`, `Route FW-A 1 0.0.0.0/0 203.0.113.1 port19` và `Egress FW-A 1 20 HTTPS 198.18.1.20/32 port19 accept on`.
 
 Mẫu **SD-WAN** nhận zone, thành viên, gateway, address và rule chọn thứ tự đường truyền. Mẫu **VPN IKEv2** tạo hồ sơ Phase 1/2 với peer, proposal, nhóm DH/PFS và traffic selector. PSK được nhập trên console theo quy trình quản lý bí mật. Gói VPN xuất bản review Markdown.
 

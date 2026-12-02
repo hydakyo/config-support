@@ -61,9 +61,13 @@ export function amendPolicyEgress(order: string, request: string) {
   return lines.join('\n');
 }
 
+export function supportsFortiServiceDesign(entry: DeviceCatalogEntry) {
+  return entry.fortios && entry.version === '7.6.7' && entry.build === '3704' && !entry.cloudProvider && !entry.hypervisor;
+}
+
 /** Standalone greenfield, IPv4 unicast, root VDOM. Parse every source line before emitting any file. */
 export function compileFortiServices(entry: DeviceCatalogEntry, hostname: string, input: string, topologyInterfaces?: ReadonlyMap<string, string>) {
-  if (!validHostname(hostname) || !entry.fortios || entry.version !== '7.6.7' || entry.build !== '3704' || entry.cloudProvider || entry.hypervisor) throw new Error('Bộ sinh route và policy này hỗ trợ FortiGate vật lý standalone chạy FortiOS 7.6.7.');
+  if (!validHostname(hostname) || !supportsFortiServiceDesign(entry)) throw new Error('Bộ sinh route và policy này hỗ trợ FortiGate vật lý standalone chạy FortiOS 7.6.7.');
   const links = new Map<string, { ip: NonNullable<ReturnType<typeof parseCidr>>, source: Evidence }>();
   const addresses = new Map<string, Address>(), policies: Policy[] = [], routes: Route[] = [];
   const fail = (line: number, reason: string): never => { throw new Error('Dòng ' + line + ' · ' + reason); };

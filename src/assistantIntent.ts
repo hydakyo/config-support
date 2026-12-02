@@ -1,7 +1,7 @@
 import { devices } from './catalog.ts';
 import { findAssistantModelHints } from './assistantCatalog.ts';
 import type { AssistantPlan, AssistantWorkspacePatch } from './assistantContract.ts';
-import type { DeviceInput } from './model.ts';
+import type { DeviceCatalogEntry, DeviceInput } from './model.ts';
 
 type DevicePatch = NonNullable<AssistantWorkspacePatch['device']>;
 type TurnTarget = 'device' | 'switch-batch';
@@ -40,8 +40,31 @@ function includesToken(text: string, token: string) {
   return new RegExp('(?:^|[^a-z0-9.])' + escaped + '(?=$|[^a-z0-9.]|\\.(?:\\s|$))', 'i').test(text);
 }
 
+export type AssistantReleaseSelection = { version?: string; build?: string; revision?: string };
+type ReleaseResolution = { entry: DeviceCatalogEntry; question?: never; field?: never }
+  | { entry?: never; question: string; field: keyof AssistantReleaseSelection };
+
+export function resolveAssistantRelease(model: string, { version = '', build = '', revision = '' }: AssistantReleaseSelection): ReleaseResolution {
+  const entries = devices.filter(entry => entry.model === model);
+  const releases = version ? entries.filter(entry => entry.version.toLowerCase() === version.toLowerCase()) : entries;
+  const builds = build ? releases.filter(entry => entry.build === build) : releases;
+  const matches = revision ? builds.filter(entry => entry.hardwareRevision?.replace(/\D/g, '') === revision) : builds;
+  if (!matches.length) {
+    const field = !releases.length ? 'version' : !builds.length ? 'build' : 'revision';
+    return { field, question: `Catalog chưa có tổ hợp ${model} ${[version, build && 'build ' + build, revision && 'Rev' + revision].filter(Boolean).join(' ')}. Bạn kiểm tra lại model và phiên bản trên thiết bị nhé.` } as const;
+  }
+  if (matches.length !== 1) {
+    const versions = [...new Set(matches.map(entry => entry.version))];
+    if (versions.length > 1) return { field: 'version', question: `${model} đang chạy phiên bản nào? Catalog có ${versions.slice(0, 8).join(', ')}.` } as const;
+    const revisions = [...new Set(matches.map(entry => entry.hardwareRevision).filter(Boolean))];
+    if (revisions.length > 1) return { field: 'revision', question: `Bạn dùng revision nào của ${model} (${revisions.join(', ')})?` } as const;
+    return { field: 'build', question: `Bạn cho biết build chính xác của ${model} ${versions[0]} nhé.` } as const;
+  }
+  return { entry: matches[0] };
+}
+
 // Only prior, unresolved requests participate. A new SKU starts a new identity scope.
-export function resolveAssistantDevice(turns: readonly string[], current?: DeviceInput) {
+export function resolveAssistantDevice(turns: readonly string[], current?: DeviceInput): ReleaseResolution | { entry?: never; question: string } {
   const fortilink = turns.some(isFortiLinkRequest);
   const switchModels = fortilink && turns.map(turn => findAssistantModelHints(fortiLinkRoleText(turn, 'switch')))
     .flatMap(({ exactModels, unknownModels }) => [...exactModels, ...unknownModels]);
@@ -65,7 +88,6 @@ export function resolveAssistantDevice(turns: readonly string[], current?: Devic
   if (!model) return { question: family ? 'Bạn dùng SKU cụ thể nào? Hãy ghi nguyên mã model trên thiết bị.' : 'Bạn muốn tạo cấu hình cho model/SKU nào?' };
   const entries = devices.filter(entry => entry.model === model);
   const source = targetTurns.slice(first);
-  let matches = entries;
   // Resolve the most recent explicit release/build/revision independently.
   let version = '', build = '', revision = '';
   for (const original of source) {
@@ -82,18 +104,8 @@ export function resolveAssistantDevice(turns: readonly string[], current?: Devic
   const sameModel = current?.model === model;
   if (!version && !build && sameModel) version = current.version;
   if (!build && sameModel && version === current.version) build = current.build;
-  if (version) matches = matches.filter(entry => entry.version.toLowerCase() === version.toLowerCase());
-  if (build) matches = matches.filter(entry => entry.build === build);
-  if (revision) matches = matches.filter(entry => entry.hardwareRevision?.replace(/\D/g, '') === revision);
-  else if (sameModel && current.hardwareRevision) matches = matches.filter(entry => entry.hardwareRevision === current.hardwareRevision);
-  if (!matches.length) return { question: `Catalog chưa có tổ hợp ${model} ${[version, build && 'build ' + build, revision && 'Rev' + revision].filter(Boolean).join(' ')}. Bạn kiểm tra lại model và phiên bản trên thiết bị nhé.` };
-  if (matches.length !== 1) {
-    const versions = [...new Set(matches.map(entry => entry.version))];
-    if (versions.length > 1) return { question: `${model} đang chạy phiên bản nào? Catalog có ${versions.slice(0, 8).join(', ')}.` };
-    const revisions = [...new Set(matches.map(entry => entry.hardwareRevision).filter(Boolean))];
-    return { question: revisions.length > 1 ? `Bạn dùng revision nào của ${model} (${revisions.join(', ')})?` : `Bạn cho biết build chính xác của ${model} ${versions[0]} nhé.` };
-  }
-  return { entry: matches[0] };
+  if (!revision && sameModel && current.hardwareRevision) revision = current.hardwareRevision.replace(/\D/g, '');
+  return resolveAssistantRelease(model, { version, build, revision });
 }
 
 export function checkPlanTarget(plan: AssistantPlan, turns: readonly string[], currentDevice: DeviceInput | undefined, target: TurnTarget, templateDevice?: DeviceInput) {

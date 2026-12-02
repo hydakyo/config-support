@@ -40,7 +40,7 @@ export interface AssistantPlan {
   workspacePatch: AssistantWorkspacePatch;
   switchBatchPatch?: AssistantSwitchBatchPatch;
   routingPlan?: { protocol: RoutingProtocol; evidence: string[] };
-  topologyPlan?: { evidence: string[] };
+  topologyPlan?: { kind?: 'fortigate-ha'; evidence: string[] };
 }
 
 export interface AssistantSwitchBatchPatch {
@@ -116,7 +116,8 @@ export const assistantResponseSchema = {
     assumptions: stringArray,
     routingPlan: { type: 'object', additionalProperties: false, required: ['protocol', 'evidence'],
       properties: { protocol: { type: 'string', enum: ['ospf', 'bgp', 'sdwan'] }, evidence: stringArray } },
-    topologyPlan: { type: 'object', additionalProperties: false, required: ['evidence'], properties: { evidence: stringArray } },
+    topologyPlan: { type: 'object', additionalProperties: false, required: ['evidence'],
+      properties: { kind: { type: 'string', enum: ['fortigate-ha'] }, evidence: stringArray } },
     switchBatchPatch: {
       type: 'object', additionalProperties: false,
       properties: {
@@ -202,6 +203,9 @@ export const assistantSystemInstructions = [
   'Bản xem trước CLI do ứng dụng tạo từ bộ sinh theo đúng vendor, model, firmware và baseline.',
   'Với OSPFv2 trên một SVI, eBGP IPv4 trực tiếp hoặc một SD-WAN member tĩnh, trả routingPlan gồm protocol và evidence. evidence là các cụm từ trích nguyên văn từ lượt người dùng, mỗi cụm giữ vai trò và giá trị, ví dụ "AS phía mình là 64512", "IP bên đối tác là 192.0.2.2". Tách mỗi trường thành một cụm ngắn, bỏ qua thông tin đã có trong bản nháp. Giữ workspacePatch rỗng và không dùng switchBatchPatch. Ứng dụng xác định thiết bị, đọc từng giá trị và quyết định phạm vi xuất. Với mục tiêu vượt khả năng của bộ sinh, ghi clarifications cụ thể.',
   'Với topology nhiều thiết bị mô tả qua chat, trả topologyPlan.evidence là các cụm trích nguyên văn từ yêu cầu. Mỗi cụm nên gắn đủ dữ kiện của một thiết bị, link, VLAN, gateway, access, đường kiểm tra hoặc policy. Ví dụ "CORE-A là C9300-24T 17.15.6", "nối cổng Gi1/0/1 của CORE-A với cổng port9 của FW-A, trunk VLAN 20,90 native VLAN 90", "VLAN 20 tên USERS" và "gateway VLAN 20 trên FW-A là 192.0.2.1/24". Giữ cả hai đầu link trong một cụm, không đổi cổng, native VLAN hoặc gán địa chỉ sang thiết bị khác. Dùng clarifications nếu còn thiếu dữ kiện. Với topologyPlan, workspacePatch rỗng và bỏ switchBatchPatch, routingPlan.',
+  'Khi topology thiếu dữ kiện, vẫn trích các phần người dùng đã cung cấp, ví dụ "CORE-A là C9300-24T" khi chưa có firmware. Trình duyệt sẽ giữ các dữ kiện này và hỏi theo từng hostname hoặc link. Khi context có topologyContext, chỉ trích nội dung người dùng vừa bổ sung, kể cả câu trả lời ngắn cho awaiting. Không lặp lại hoặc tự thêm dữ kiện đã lưu trong bản nháp.',
+  'Với topology chi nhánh gồm WAN, static route và policy WAN, trích cả khối vai trò và giá trị trong từng cụm, ví dụ "WAN FW-A port19 IP 203.0.113.2/30", "Route mặc định trên FW-A qua 203.0.113.1 cổng port19", "Trên FW-A cho phép HTTPS từ VLAN 20 tới 198.51.100.22 qua port19 NAT bật". Giữ nguyên đích, next-hop, cổng ra, action và lựa chọn NAT của người dùng. Dùng cùng topologyPlan kể cả khi có baseline, switch và trunk.',
+  'Với FortiGate HA có dải VLAN trên một LACP, dùng topologyPlan.kind="fortigate-ha" và trích nguyên văn các cụm gồm model/firmware/hostname, hai cổng heartbeat, tên/cổng LACP, dải VLAN, quy tắc tên và gateway, từng ngoại lệ và baseline. Giữ trọn từng cụm liên quan, ví dụ "port1-2 làm LCAP tên ABCXYZ", "tên theo mẫu VLAN-{id}", "gateway 10.1.{id}.1/24". Trình duyệt tự mở rộng dải theo quy tắc người dùng và so từng giá trị với catalog. Không tự khai WAN hoặc tự nội suy địa chỉ khi chưa có quy tắc rõ.',
   'Chỉ đặt giá trị người dùng đã nói rõ hoặc giá trị có trong catalog/baseline được gửi kèm. Không tự bịa hostname, IP, VLAN, cổng, firmware, build, port-channel ID, HA group ID hoặc phương thức xác minh.',
   'Nếu thiếu thông tin bắt buộc, hỏi gọn các câu còn thiếu. Ghi câu hỏi trong clarifications. Không thêm giá trị phỏng đoán vào workspacePatch.',
   'Chỉ hỏi khi thiếu dữ kiện thực sự chặn việc tạo bản thiết kế. Không hỏi lại điều người dùng đã cung cấp hoặc có thể suy ra chắc chắn. Với trường tùy chọn có mặc định hợp lệ được catalog hoặc engine công bố, sử dụng mặc định đó (hoặc bỏ trường để engine tự điền) và ghi rõ giả định. Không tự cấp phát địa chỉ mạng, không phỏng đoán hiện trạng và không bỏ qua bước xác minh.',

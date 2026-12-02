@@ -1,9 +1,22 @@
-import { catalogNamePrefix, findAssistantModelHints } from './assistantCatalog.ts';
-import { normalizeRequest, resolveAssistantDevice } from './assistantIntent.ts';
+import { findAssistantModelHints } from './assistantCatalog.ts';
+import { matchAssistantEvidence } from './assistantEvidence.ts';
+import { normalizeRequest } from './assistantIntent.ts';
+import { appendNetworkEgress, assignNetworkEgressIds, reviseNetworkEgress } from './assistantNetworkEgress.ts';
 import { readNetworkIntent, type NetworkEndpoint, type NetworkIntent, type NetworkNode, type NetworkService } from './assistantNetworkInput.ts';
+import { readTopologyIdentityAnswer, readTopologyNode, resolveTopologyNode, type TopologyIdentity, type TopologyIdentityField, type TopologyNodeDraft } from './assistantTopologyNode.ts';
+import { switchInputFormat } from './switchInput.ts';
+import type { DeviceCatalogEntry } from './model.ts';
+import { parseCidr } from './validator.ts';
 
 const preamble = /^(?:(?:hãy|giúp tôi|nhờ bạn)\s+)?(?:tạo|soạn|sinh|lập|cấu hình|thiết kế)\s+(?:topology|sơ đồ đấu nối|mạng chi nhánh)(?:\s+(?:cho )?(?:các )?thiết bị mới)?\s*[:,-]?\s*/iu;
-const quote = (s: string) => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+
+type TopologyDraft = Omit<NetworkIntent, 'nodes'> & { nodes: TopologyNodeDraft[] };
+type TopologyQuestion = { kind: 'identity'; hostname: string; field: TopologyIdentityField } | { kind: 'vlan'; id: number }
+  | { kind: 'native'; link: string } | { kind: 'gateway'; hostname: string; vlan: number };
+type PendingTopology = { draft: TopologyDraft; slot?: TopologyQuestion };
+type TopologyChatResult = { source: string; draft: TopologyDraft } | (PendingTopology & { message: string });
+export type NetworkChatCheckpoint = PendingTopology & { anchor: string; through: string };
+class InvalidTopologyAnswer extends Error {}
 
 export function requestedNetworkChat(text: string) {
   const normalized = normalizeRequest(text.trim());
@@ -18,29 +31,89 @@ export function networkChatScopeIssue(text: string) {
   if (/\b(?:brownfield|running[- ]config|dang van hanh|existing (?:device|system)|production)\b/.test(words)) {
     return 'Với topology đang vận hành, cần port mapping và bản chụp hiện trạng để lập thay đổi theo từng thiết bị.';
   }
-  if (/\b(?:khong|bo qua|tru khi|ngoai tru|xoa|huy|tat|remove|delete|disable|unless|except)\b/.test(words) || /(?:^|\s)(?:đừng|dừng)\s/iu.test(text)) {
+  const scope = words.replace(/\bnat\s+(?:tat|off|disable)\b/g, 'nat');
+  if (/(?<![\w.-])(?:khong|bo qua|tru khi|ngoai tru|xoa|huy|tat|remove|delete|disable|unless|except)(?![\w.-])/.test(scope) || /(?:^|\s)(?:đừng|dừng)\s/iu.test(text)) {
     return 'Có điều kiện loại trừ hoặc thao tác gỡ trong yêu cầu. Hãy nêu rõ topology cần tạo hoặc thiết kế hiện tại cần sửa.';
   }
 }
 
-function newIntent(): NetworkIntent {
+function newIntent(): TopologyDraft {
   return { kind: 'network-topology', version: 1, nodes: [], links: [], vlans: [], addresses: [], paths: [], ha: [] };
 }
 
-function readNode(hostname: string, description: string): NetworkNode | undefined {
-  const identity = description.replace(/^(?:model|SKU)\s+/iu, '');
-  const modelName = catalogNamePrefix(identity);
-  if (!modelName) return;
-  const resolved = resolveAssistantDevice([identity]);
-  const entry = resolved.entry;
-  if (!entry) throw Error(hostname + ' · ' + resolved.question);
-  const release = normalizeRequest(identity.slice(modelName.length).trim());
-  const revision = entry.hardwareRevision?.replace(/\D/g, '');
-  const token = ['dang', 'chay', 'dung', 'firmware', 'version', 'phien ban', ...(entry.os ? [quote(normalizeRequest(entry.os))] : [])].join('|');
-  const build = entry.build ? `(?:\\s+build\\s+${quote(entry.build)})?` : '';
-  const rev = revision ? `(?:\\s+rev(?:ision)?\\s*${quote(revision)})?` : '';
-  if (release && !new RegExp(`^(?:(?:${token})\\s+)*v?${quote(entry.version.toLowerCase())}${build}${rev}$`).test(release)) return;
-  return { hostname, model: entry.model, version: entry.version, build: entry.build, hardwareRevision: entry.hardwareRevision };
+function nodeDraft(intent: TopologyDraft, hostname: string): TopologyNodeDraft {
+  const existing = intent.nodes.find(node => node.hostname.toLowerCase() === hostname.toLowerCase());
+  if (existing) return existing;
+  const node = { hostname };
+  intent.nodes.push(node);
+  return node;
+}
+
+function applyIdentity(node: TopologyNodeDraft, update: TopologyIdentity, seen: Map<string, string>) {
+  for (const [key, value] of Object.entries(update) as [TopologyIdentityField, string][]) {
+    const field = node.hostname.toLowerCase() + '/' + key;
+    if (seen.has(field) && seen.get(field) !== value.toLowerCase()) throw Error(`Có hai giá trị ${key} cho ${node.hostname} trong cùng tin nhắn.`);
+    seen.set(field, value.toLowerCase());
+  }
+  if (update.model && node.model && normalizeRequest(update.model) !== normalizeRequest(node.model)) {
+    const before = findAssistantModelHints(node.model);
+    const after = findAssistantModelHints(update.model);
+    const sameModel = after.exactModels.length === 1 && before.exactModels.includes(after.exactModels[0]);
+    if (!sameModel && before.exactModels.length && !before.unknownModels.length) {
+      node.version = undefined;
+      node.build = undefined;
+      node.revision = undefined;
+    }
+  }
+  if (update.version && node.version && update.version !== node.version) node.build = undefined;
+  Object.assign(node, update);
+}
+
+function setNative(intent: TopologyDraft, linkId: string, vlan: number) {
+  const link = intent.links.find(row => row.id.toLowerCase() === linkId.toLowerCase());
+  if (!link || link.mode !== 'trunk') throw Error(`${linkId} cần là một link trunk đã khai báo.`);
+  if (!link.vlans.includes(vlan)) throw new InvalidTopologyAnswer(`Native VLAN của ${link.id} phải thuộc danh sách VLAN ${link.vlans.join(', ')}.`);
+  link.nativeVlan = vlan;
+}
+
+function setGateway(intent: TopologyDraft, hostname: string, vlan: number, cidr: string) {
+  const host = nodeDraft(intent, hostname).hostname;
+  const existing = intent.addresses.find(item => item.host === host && item.vlan === vlan);
+  if (existing && existing.cidr !== cidr) throw Error(`Gateway VLAN ${vlan} trên ${host} đã là ${existing.cidr}. Hãy kiểm tra lại IP planning.`);
+  if (!existing) intent.addresses.push({ host, vlan, cidr });
+}
+
+function applyAnswer(intent: TopologyDraft, source: string, slot: TopologyQuestion | undefined, seen: Map<string, string>) {
+  if (!slot) return false;
+  switch (slot.kind) {
+    case 'identity': {
+      const update = readTopologyIdentityAnswer(source, slot.field);
+      if (!update) return false;
+      const node = nodeDraft(intent, slot.hostname);
+      if (slot.field === 'model' && node.model && update.model) {
+        const known = findAssistantModelHints(node.model);
+        const reply = findAssistantModelHints(update.model);
+        if (known.familyModels.length && reply.exactModels.length && !reply.exactModels.some(model => known.familyModels.includes(model))) {
+          throw new InvalidTopologyAnswer(`SKU ${update.model} khác dòng đã nêu cho ${node.hostname}. Để đổi dòng, ghi rõ ${node.hostname} là ${update.model}.`);
+        }
+      }
+      applyIdentity(node, update, seen);
+      return true;
+    }
+    case 'vlan':
+      if (!/^[a-z0-9][a-z0-9_.-]{0,31}$/i.test(source) || /\d+\.\d+/.test(source)) return false;
+      intent.vlans.push({ id: slot.id, name: source });
+      return true;
+    case 'native':
+      if (!/^\d{1,4}$/.test(source)) return false;
+      setNative(intent, slot.link, Number(source));
+      return true;
+    case 'gateway':
+      if (!/^\d+(?:\.\d+){3}\/\d{1,2}$/.test(source)) return false;
+      if (!parseCidr(source)) throw new InvalidTopologyAnswer(`IPv4/CIDR chưa hợp lệ cho VLAN ${slot.vlan} trên ${slot.hostname}.`);
+      setGateway(intent, slot.hostname, slot.vlan, source);
+      return true;
+  }
 }
 
 function readEndpoint(value: string): NetworkEndpoint | undefined {
@@ -53,30 +126,46 @@ function readEndpoint(value: string): NetworkEndpoint | undefined {
   if (hostFirst) return { host: read(hostFirst, 1), port: read(hostFirst, 2) };
 }
 
-function appendClause(intent: NetworkIntent, excerpt: string) {
+function appendClause(intent: TopologyDraft, excerpt: string, seen: Map<string, string>) {
   const source = excerpt.trim().normalize('NFC').replace(/[.!?]$/, '');
+  if (appendNetworkEgress(intent, source) || reviseNetworkEgress(intent, source)) return true;
   const words = normalizeRequest(source);
   if (source.length !== words.length) return false;
   const literal = (match: RegExpExecArray, key: number) => source.slice(...match.indices![key]);
-  const node = /^(?:(?:switch|firewall|core|thiet bi|node)\s+)?([a-z0-9-]+)\s+(?:la|dung|model)\s+(.+)$/d.exec(words);
-  const reverseNode = /^(?:(?:switch|firewall|core|thiet bi|node)\s+)?(.+)\s+hostname\s+([a-z0-9-]+)$/d.exec(words);
-  if (node || reverseNode) {
-    const identified = node ? readNode(literal(node, 1), literal(node, 2)) : readNode(literal(reverseNode!, 2), literal(reverseNode!, 1));
-    if (identified) { intent.nodes.push(identified); return true; }
+  const baseline = /^(?:(?:dung|ap dung)\s+)?baseline\s+(standard|mac dinh|khuyen nghi)\s+(?:cho|tren)\s+([a-z0-9-]+)$/d.exec(words);
+  if (baseline) {
+    nodeDraft(intent, literal(baseline, 2)).baseline = 'standard';
+    return true;
+  }
+  const node = readTopologyNode(source, new Set(intent.nodes.map(item => item.hostname.toLowerCase())));
+  if (node) {
+    applyIdentity(nodeDraft(intent, node.hostname), node.update, seen);
+    return true;
   }
   const link = /^(?:link\s+([a-z0-9_.-]+)\s*:\s*)?(?:noi|ket noi|dau noi)\s+(.+?)\s+(?:voi|den|toi|sang|->|↔)\s+(.+?)\s*,?\s+(?:(?:mode|che do)\s+)?(access|trunk)\s+(?:(?:cho phep|mang|cho)\s+)?(?:vlan\s+)?(\d+(?:\s*(?:[,;+]|\bva\b)\s*\d+)*)(?:\s*,?\s*\bnative\s+(?:vlan\s+)?(\d+))?$/d.exec(words);
   if (link) {
     const a = readEndpoint(literal(link, 2)), b = readEndpoint(literal(link, 3));
     if (!a || !b) return false;
+    for (const end of [a, b]) end.host = nodeDraft(intent, end.host).hostname;
     intent.links.push({ id: link[1] ? literal(link, 1) : '', a, b, mode: link[4] === 'access' ? 'access' : 'trunk',
       vlans: link[5].split(/\s*(?:[,;+]|\bva\b)\s*/).map(Number), ...(link[6] && { nativeVlan: Number(link[6]) }) });
     return true;
   }
+  const port = /^(?:doi|sua|cap nhat)\s+cong\s+(?:cua\s+)?([a-z0-9-]+)\s+(?:tren|cua)\s+link\s+([a-z0-9_.-]+)\s+(?:thanh|sang)\s+([a-z0-9./_-]+)$/d.exec(words);
+  if (port) {
+    const target = intent.links.find(row => row.id.toLowerCase() === port[2]);
+    const end = target && [target.a, target.b].find(item => item.host.toLowerCase() === port[1]);
+    if (!end) throw Error(`${literal(port, 1)} chưa phải đầu cáp của link ${literal(port, 2)}.`);
+    end.port = literal(port, 3);
+    return true;
+  }
+  const native = /^native\s+vlan\s*(\d{1,4})\s+(?:tren|cua)\s+link\s+([a-z0-9_.-]+)$/.exec(words);
+  if (native) { setNative(intent, native[2], Number(native[1])); return true; }
   const vlan = /^(?:tao\s+)?vlan\s*(\d{1,4})\s+(?:ten\s+)?([a-z0-9_][\w.-]*)$/d.exec(words);
   if (vlan) { intent.vlans.push({ id: Number(vlan[1]), name: literal(vlan, 2) }); return true; }
   const address = /^(?:gateway|ip(?:v4)?|dia chi ip)\s+vlan\s*(\d{1,4})\s+(?:tren|tai|cua|on)\s+([a-z0-9-]+)\s*(?:la\s+|[:=]\s*)?(\d+(?:\.\d+){3}\/\d{1,2})$/d.exec(words);
   if (address) {
-    intent.addresses.push({ host: literal(address, 2), vlan: Number(address[1]), cidr: literal(address, 3) });
+    setGateway(intent, literal(address, 2), Number(address[1]), literal(address, 3));
     return true;
   }
   const access = /^(?:gan\s+)?(?:cong|ports?)\s+([a-z0-9./+_-]+)\s+(?:tren|cua|tai)\s+([a-z0-9-]+)\s+access\s+(?:vlan\s*)?(\d{1,4})$/d.exec(words);
@@ -95,9 +184,18 @@ function appendClause(intent: NetworkIntent, excerpt: string) {
   return false;
 }
 
-function complete(intent: NetworkIntent) {
-  if (intent.nodes.length < 2) throw Error('Nêu hostname, model/SKU và firmware của từng thiết bị trong topology.');
-  if (!intent.links.length) throw Error('Nêu cổng và hostname ở hai đầu mỗi link, cùng mode access hoặc trunk và danh sách VLAN.');
+function complete(intent: TopologyDraft): TopologyChatResult {
+  const ask = (message: string, slot?: TopologyQuestion) => ({ draft: intent, message, slot });
+  if (intent.nodes.length > 64 || intent.links.length > 128) throw Error('Topology cần tối đa 64 thiết bị và 128 link.');
+  if (!intent.links.length) return ask('Nêu cổng và hostname ở hai đầu mỗi link, cùng mode access hoặc trunk và danh sách VLAN.');
+  const nodes: NetworkNode[] = [];
+  const catalog = new Map<string, DeviceCatalogEntry>();
+  for (const node of intent.nodes) {
+    const identified = resolveTopologyNode(node);
+    if (!identified.node) return ask(identified.question, { kind: 'identity', hostname: node.hostname, field: identified.field });
+    nodes.push(identified.node);
+    catalog.set(node.hostname, identified.device);
+  }
   const ids = new Set(intent.links.map(({ id }) => id.toLowerCase()).filter(Boolean));
   let ordinal = 1;
   for (const link of intent.links) if (!link.id) {
@@ -105,38 +203,62 @@ function complete(intent: NetworkIntent) {
     link.id = 'L' + ordinal++;
   }
   const known = new Set(intent.vlans.map(({ id }) => id));
-  const missing = [...new Set(intent.links.flatMap(({ vlans }) => vlans))].filter(id => !known.has(id));
-  if (missing.length) throw Error('Nêu tên cho VLAN ' + missing.join(', ') + ' được dùng trên link.');
-  return JSON.stringify(readNetworkIntent(JSON.stringify(intent)), null, 2);
-}
-
-export function localNetworkChat(turns: readonly string[]) {
-  const intent = newIntent();
-  const clauses = turns.flatMap(turn => turn.replace(preamble, '').split(/[.!?](?=\s|$)|[;\r\n]+/)).map(clause => clause.trim()).filter(Boolean);
-  if (!clauses.length || !clauses.every(clause => appendClause(intent, clause))) return;
-  return complete(intent);
-}
-
-export function groundedNetworkChat(turns: readonly string[], evidence: readonly string[]) {
-  const intent = newIntent();
-  if (!Array.isArray(evidence) || !evidence.length || evidence.length > 60) throw Error('Chưa có đủ trích dẫn để đối chiếu topology.');
-  const requests = turns.map(turn => turn.normalize('NFC'));
-  const uncovered = requests.map(turn => turn.split(''));
-  for (const excerpt of new Set(evidence)) {
-    if (typeof excerpt !== 'string' || !excerpt.trim() || excerpt.length > 512 || /[\r\n]/.test(excerpt)) throw Error('Trích dẫn topology cần là một cụm liền mạch trong yêu cầu.');
-    const literal = excerpt.trim().normalize('NFC');
-    const expression = new RegExp('(?<![\\w./-])' + quote(literal) + '(?=$|[^\\w./-]|\\.(?=\\s|$))', 'g');
-    let found = false;
-    for (const [index, request] of requests.entries()) for (const match of request.matchAll(expression)) {
-      found = true;
-      uncovered[index].fill(' ', match.index, match.index + match[0].length);
+  const missing = intent.links.flatMap(({ vlans }) => vlans).find(id => !known.has(id));
+  if (missing !== undefined) return ask(`VLAN ${missing} dùng tên gì?`, { kind: 'vlan', id: missing });
+  for (const link of intent.links) {
+    const interfaces = [link.a, link.b].map(end => switchInputFormat(catalog.get(end.host)?.os)?.syntax);
+    if (link.mode === 'trunk' && link.nativeVlan === undefined && !interfaces.includes('junos') && interfaces.some(Boolean)) {
+      return ask(`Link ${link.id} giữa ${link.a.host} và ${link.b.host} dùng native VLAN nào? Chọn trong ${link.vlans.join(', ')}.`, { kind: 'native', link: link.id });
     }
-    if (!found) throw Error('Có thông số topology chưa khớp với cụm từ gốc.');
-    if (!appendClause(intent, literal)) throw Error('Chưa ánh xạ được cụm “' + literal + '” vào thiết bị, link, VLAN hoặc IP.');
+    const untagged = link.mode === 'access' ? link.vlans[0] : link.nativeVlan;
+    if (untagged !== undefined) for (const end of [link.a, link.b]) {
+      if (catalog.get(end.host)?.fortios && !intent.addresses.some(item => item.host === end.host && item.vlan === untagged)) {
+        return ask(`Gateway IPv4/CIDR của VLAN ${untagged} trên ${end.host} là gì?`, { kind: 'gateway', hostname: end.host, vlan: untagged });
+      }
+    }
   }
-  const remaining = normalizeRequest(uncovered.map(chars => chars.join('').replace(preamble, '')).join(' '));
-  if (/\d|\b(?:vlan|trunk|native|tagged|gateway|ip|hostname|uplink|cong|firmware|baseline|policy|nat|route|lacp|access|bgp|ospf|sdwan|vsx|vpc|ha|dhcp|ntp|syslog)\b/.test(remaining)) {
+  for (const flow of [...(intent.services ?? []).map(item => ({ host: item.firewall, sourceVlan: item.sourceVlan })), ...(intent.egressPolicies ?? [])]) {
+    const hostname = intent.nodes.find(node => node.hostname.toLowerCase() === flow.host.toLowerCase())?.hostname;
+    if (hostname && catalog.get(hostname)?.fortios && intent.links.some(link => link.vlans.includes(flow.sourceVlan) && [link.a.host, link.b.host].includes(hostname)) &&
+        !intent.addresses.some(item => item.host === hostname && item.vlan === flow.sourceVlan)) {
+      return ask(`Gateway IPv4/CIDR của VLAN ${flow.sourceVlan} trên ${hostname} là gì?`, { kind: 'gateway', hostname, vlan: flow.sourceVlan });
+    }
+  }
+  const design: NetworkIntent = { ...intent, nodes };
+  assignNetworkEgressIds(design);
+  return { source: JSON.stringify(readNetworkIntent(JSON.stringify(design)), null, 2), draft: intent };
+}
+
+function parseClauses(clauses: readonly { literal: string; turn: number }[], pending?: PendingTopology) {
+  const intent = pending ? structuredClone(pending.draft) : newIntent();
+  let current = -1;
+  const seen = new Map<string, string>();
+  try {
+    for (const { literal, turn } of clauses) {
+      if (turn !== current) { seen.clear(); current = turn; }
+      const source = literal.trim().normalize('NFC').replace(/[.!?]$/, '');
+      if (!appendClause(intent, source, seen) && !applyAnswer(intent, source, pending?.slot, seen)) return;
+    }
+  } catch (error) {
+    if (pending && clauses.length === 1 && error instanceof InvalidTopologyAnswer) return { ...pending, message: error.message };
+    throw error;
+  }
+  if (clauses.length) return complete(intent);
+}
+
+export function localNetworkChat(turns: readonly string[], pending?: PendingTopology) {
+  const clauses = turns.flatMap((turn, index) => turn.replace(preamble, '').split(/[.!?](?=\s|$)|[;\r\n]+/)
+    .map(literal => literal.trim()).filter(Boolean).map(literal => ({ literal, turn: index })));
+  return parseClauses(clauses, pending);
+}
+
+export function groundedNetworkChat(turns: readonly string[], evidence: readonly string[], pending?: PendingTopology) {
+  const grounded = matchAssistantEvidence(turns, evidence);
+  const remaining = normalizeRequest(grounded.remaining.map(text => text.replace(preamble, '')).join(' '));
+  if (/\d|\b(?:vlan|trunk|native|tagged|gateway|ip|hostname|wan|uplink|cong|firmware|baseline|policy|nat|route|tuyen|dns|https|http|ssh|lacp|access|bgp|ospf|sdwan|vsx|vpc|ha|dhcp|ntp|syslog)\b/.test(remaining)) {
     throw Error('Còn dữ kiện topology chưa được ánh xạ. Hãy đối chiếu các cổng, VLAN và địa chỉ trong yêu cầu.');
   }
-  return complete(intent);
+  const parsed = parseClauses(grounded.excerpts, pending);
+  if (!parsed) throw Error('Chưa ánh xạ đầy đủ mô tả vào thiết kế topology.');
+  return parsed;
 }

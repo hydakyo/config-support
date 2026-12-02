@@ -3,7 +3,7 @@ import { assistantCapabilities, capabilityQuestion, unsupportedAssistantFeatures
 import { localCatalogBaselinePlan } from './assistantCatalogBaseline.ts';
 import { checkFortiBaselineProposal, describeFortiRequirements, readFortiRequirements, verifyFortiBaseline } from './assistantFortiRequirements.ts';
 import { evaluateWorkspace } from './evaluateWorkspace.ts';
-import { localFortiGatePlan } from './assistantLocal.ts';
+import { groundedFortiHaPlan, localFortiGatePlan } from './assistantLocal.ts';
 import { assistantJobBoundary, assistantMessagesForTurns, assistantNarrowPrefix, requestedAssistantHostname } from './assistantConversation.ts';
 import { findAssistantModelHints } from './assistantCatalog.ts';
 import { localStackIntent, localSwitchIntent } from './assistantSwitchIntent.ts';
@@ -88,7 +88,8 @@ function normalizeNetworkPatch(input: AssistantWorkspacePatch, portNames: readon
 
 export async function runAssistantDesignTurn(input: DesignTurn, requestPlan: RequestPlan = hostedPlan): Promise<AssistantTurnResult> {
   const { text, localOnly } = input;
-  const boundary = assistantJobBoundary(input.turns, input.progress.deviceIdentified ? input.workspace.project.device : undefined, input.target);
+  const networkHosts = input.progress.networkChat?.draft.nodes.map(({ hostname }) => hostname);
+  const boundary = assistantJobBoundary(input.turns, input.progress.deviceIdentified ? input.workspace.project.device : undefined, input.target, networkHosts);
   const separateJob = boundary !== undefined;
   const workspace: WorkspaceDraft = separateJob ? {
     project: { device: { ...input.workspace.project.device, hostname: '' }, profile: 'standard',
@@ -120,7 +121,7 @@ export async function runAssistantDesignTurn(input: DesignTurn, requestPlan: Req
   const scopedMessages = assistantMessagesForTurns(input.requestMessages, requestedTurns);
   const steps: AssistantToolStep[] = ['identify_device', 'get_capabilities'];
   const result: AssistantTurnResult = { workspace: input.workspace, batch: input.batch, target: input.target, message: '', steps,
-    progress: { ...input.progress, pendingFrom: boundary ? assistantMessagesForTurns(input.requestMessages, scopedTurns)[0]?.id ?? input.hold : input.hold,
+    progress: { ...input.progress, networkChat: undefined, pendingFrom: boundary ? assistantMessagesForTurns(input.requestMessages, scopedTurns)[0]?.id ?? input.hold : input.hold,
       localBaselinePending: localOnly } };
   const stop = (message: string) => ({ ...result, message });
   const current = progress.deviceIdentified ? workspace.project.device : undefined;
@@ -133,36 +134,52 @@ export async function runAssistantDesignTurn(input: DesignTurn, requestPlan: Req
       ...(caps.workOrders.length ? ['Tác vụ qua chat: '+caps.workOrders.join(' · ')] : []), 'Topology: ' + ['standalone', ...caps.topologies].join(', '), ...(caps.services.length ? ['Yêu cầu greenfield standalone: ' + caps.services.join(', ')] : []), 'Nguồn theo catalog: ' + caps.sources.slice(0, 2).map(source => source.url).join(' · ')].join('\n'));
   }
   const combined = turns.join(' ');
-  if (requestedNetworkChat(combined)) {
+  const savedNetwork = input.progress.networkChat;
+  const checkpoint = !separateJob && narrowing < 0 && savedNetwork?.anchor === input.progress.pendingFrom ? savedNetwork : undefined;
+  if (checkpoint || requestedNetworkChat(combined)) {
+    result.progress.networkChat = checkpoint;
     const scopeIssue = networkChatScopeIssue(combined);
     if (scopeIssue) return stop(scopeIssue);
     steps.push('plan_intent');
     try {
-      let source = localNetworkChat(turns);
-      if (!source) {
+      const accepted = checkpoint ? scopedMessages.findIndex(m => m.role === 'user' && m.id === checkpoint.through) : -1;
+      if (checkpoint && accepted < 0) return stop('Không còn mốc tin nhắn nối với bản nháp topology đã lưu. Hãy mở lại cuộc trò chuyện chứa yêu cầu.');
+      const inputs = scopedMessages.slice(accepted + 1);
+      const userTurns = checkpoint ? inputs.filter(m => m.role === 'user' && (localOnly || !m.localOnly)).map(m => m.content) : turns;
+      let parsed = localNetworkChat(userTurns, checkpoint);
+      if (!parsed) {
         if (input.offline || localOnly) {
-          return stop('Mô tả hostname, model, firmware và từng link trên các câu riêng hoặc dùng mẫu Topology.');
+          return stop(checkpoint ? 'Bản nháp đã giữ các dữ kiện trước. Ghi thêm hostname, VLAN hoặc mã link cho phần cần cập nhật.'
+            : 'Mô tả hostname, model, firmware và từng link trên các câu riêng hoặc dùng mẫu Topology.');
         }
-        const messages = scopedMessages.filter(message => !message.localOnly);
+        const messages = inputs.filter(message => !message.localOnly);
         if (messages.at(-1)?.content !== text || containsConfigurationText(messages.map(message => message.content))) {
           return stop('Hãy dùng mẫu Topology trên máy cho nội dung có CLI hoặc thông tin truy cập.');
         }
-        const publicTurns = requestedTurns.filter(turn => !localTexts.has(turn));
-        const context = buildAssistantContext(workspace, emptySwitchBatch(), 'device', text, {
+        const publicTurns = (checkpoint ? userTurns : requestedTurns).filter(turn => !localTexts.has(turn));
+        const context = { ...buildAssistantContext(workspace, emptySwitchBatch(), 'device', text, {
           priorUserMessages: publicTurns.slice(0, -1), hasDeviceTarget: false,
-        });
+        }), ...(checkpoint && { topologyContext: { nodes: checkpoint.draft.nodes.map(({ hostname }) => hostname), awaiting: checkpoint.slot } }) };
         const plan = await requestPlan(messages, context);
-        if (plan.clarifications.length) return stop(plan.clarifications.join('\n'));
-        if (!plan.topologyPlan || plan.routingPlan || plan.switchBatchPatch || Object.keys(plan.workspacePatch).length) {
+        if (!plan.topologyPlan || plan.topologyPlan.kind || plan.routingPlan || plan.switchBatchPatch || Object.keys(plan.workspacePatch).length) {
+          if (plan.clarifications.length) return stop(plan.clarifications.join('\n'));
           return stop('Chưa đối chiếu được thiết bị và link từ mô tả. Hãy ghi hostname và cổng ở mỗi đầu link.');
         }
-        source = groundedNetworkChat(publicTurns, plan.topologyPlan.evidence);
+        parsed = groundedNetworkChat(publicTurns, plan.topologyPlan.evidence, checkpoint);
+        if ('source' in parsed && plan.clarifications.length) return stop(plan.clarifications.join('\n'));
       }
+      const through = scopedMessages.findLast(message => message.role === 'user' && (localOnly || !message.localOnly));
+      if (through && result.progress.pendingFrom) {
+        result.progress.networkChat = { anchor: result.progress.pendingFrom, through: through.id, draft: parsed.draft,
+          ...(!('source' in parsed) && { slot: parsed.slot }) };
+      }
+      if (!('source' in parsed)) return stop(parsed.message);
       steps.push('validate_design');
-      const delivery = followNetwork(source, '');
+      const delivery = followNetwork(parsed.source, '');
       if (delivery.files.some(({ name }) => name.endsWith('.cli')) || delivery.previewFiles?.length) steps.push('generate_configuration');
       return { ...result, message: delivery.summary,
-        progress: { ...result.progress, delivery, pendingFrom: delivery.topology ? undefined : result.progress.pendingFrom } };
+        progress: { ...result.progress, networkChat: delivery.topology ? undefined : result.progress.networkChat,
+          delivery, pendingFrom: delivery.topology ? undefined : result.progress.pendingFrom } };
     } catch (error) {
       return stop(error instanceof Error ? error.message : 'Chưa biên dịch được topology.');
     }
@@ -242,7 +259,7 @@ export async function runAssistantDesignTurn(input: DesignTurn, requestPlan: Req
     const fresh = localFortiGatePlan([text], workspace, false);
     if (fresh && !fresh.clarifications.length) plan = fresh;
   }
-  const online = !plan;
+  let online = !plan;
   if (!plan) {
     if (localOnly) return stop('Baseline vừa nhập dành cho FortiGate. Cho biết model FortiGate, firmware và hostname để xử lý trên máy.');
     if (input.offline) return stop('Yêu cầu này cần trợ lý trực tuyến hoặc thêm dữ liệu thiết kế. Bản offline hỗ trợ baseline theo catalog, VLAN FortiGate và VLAN, access, trunk, LACP trên switch standalone tương thích.');
@@ -262,6 +279,24 @@ export async function runAssistantDesignTurn(input: DesignTurn, requestPlan: Req
     if (containsConfigurationText(messages.map(message => message.content)) || containsConfigurationText(context.currentDesign) ||
         containsConfigurationText(context.switchBatch)) return stop('Mô tả hoặc bản nháp có thông tin truy cập hoặc CLI. Hãy bỏ dữ liệu nhạy cảm hoặc dùng luồng nhập tệp trên máy.');
     plan = await requestPlan(messages, context);
+    const fortiHa = resolved.entry?.fortios && (requestedTopology?.kind === 'fortigate-ha' || plan.workspacePatch.deployment?.kind === 'fortigate-ha');
+    if (fortiHa && !plan.clarifications.length && plan.topologyPlan?.kind !== 'fortigate-ha' &&
+        /\bvlan\s+(?:tu\s+)?\d{1,4}\s*(?:[-–]|den|toi)\s*\d{1,4}\b|\{(?:id|vid)(?::0[2-4])?\}/i.test(normalizeRequest(combined))) {
+      return stop('Chưa đối chiếu được toàn bộ dải VLAN. Hãy giữ rõ dải ID, mẫu tên và CIDR gateway trong mô tả HA.');
+    }
+    if (plan.topologyPlan?.kind === 'fortigate-ha' && !plan.clarifications.length) {
+      if (!resolved.entry?.fortios || scope === 'switch-batch' || routing || plan.routingPlan || plan.switchBatchPatch || Object.keys(plan.workspacePatch).length) {
+        return stop('Cần chỉ rõ một cặp FortiGate cùng model và release để tạo thiết kế HA.');
+      }
+      try {
+        const compiled = groundedFortiHaPlan(publicTurns, plan.topologyPlan.evidence, workspace, progress.deviceIdentified);
+        if (!compiled || (!compiled.clarifications.length && compiled.workspacePatch.deployment?.kind !== 'fortigate-ha')) {
+          return stop('Chưa ánh xạ được thiết kế HA. Hãy ghi riêng cổng heartbeat, cổng LACP và các VLAN hoặc mẫu gateway.');
+        }
+        plan = compiled;
+        online = false;
+      } catch (error) { return stop(error instanceof Error ? error.message : 'Chưa đối chiếu được thiết kế FortiGate HA.'); }
+    }
   }
   if (plan.clarifications.length) return stop(plan.clarifications.join('\n'));
   if (plan.topologyPlan) return stop('Nêu rõ yêu cầu tạo topology và các thiết bị cần kết nối.');

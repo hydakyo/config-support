@@ -5,7 +5,7 @@ import { parseAssistantBaselineInput } from './assistantBaselineInput';
 import { readAssistantAttachment, type AssistantAttachment } from './assistantAttachments';
 import { runLocalWorkOrder, runLocalConversationTurn, changeExample, type LocalWorkResult } from './assistantWorkOrder';
 import { assistantNetworkExample, assistantNetworkHaExample } from './assistantNetwork';
-import { assistantBranchExample } from './assistantNetworkInput';
+import { assistantBranchExample, readNetworkIntent } from './assistantNetworkInput';
 import { fortiSdwanExample, fortiVpnExample } from './assistantFortiWan';
 import { routingExamples } from './assistantRoutingIntent';
 import { requestedRoutingProtocol } from './assistantRoutingPlanner';
@@ -70,15 +70,26 @@ function deliveryOrder(delivery?: LocalWorkResult) {
   return delivery?.routingReview ?? delivery?.routingOrder ?? delivery?.serviceOrder ?? delivery?.continuation;
 }
 
-function conversationHostname(record: AssistantSessionRecord) {
+function topologyHostnames(progress?: AssistantProgress) {
+  if (progress?.networkChat && progress.networkChat.anchor === progress.pendingFrom) return progress.networkChat.draft.nodes.map(node => node.hostname);
+  const source = progress?.delivery?.topology;
+  if (!source) return [];
+  try { return readNetworkIntent(source).nodes.map(node => node.hostname); }
+  catch { return []; }
+}
+
+function conversationHostnames(record: AssistantSessionRecord) {
   const { progress } = record;
+  const topology = topologyHostnames(progress);
+  if (topology.length) return topology;
   const pending = pendingAssistantMessages(record.messages, progress?.pendingFrom).filter(({ role }) => role === 'user');
   const order = deliveryOrder(progress?.delivery);
   const named = requestedAssistantHostname(pending.map(({ content }) => content)) ?? progress?.delivery?.verification?.device.hostname ??
     (order ? requestedAssistantHostname([order]) : undefined);
-  if (named || record.target !== 'device' || !progress?.deviceIdentified) return named;
-  try { return readWorkspaceDraft(record.workspaceDraft).project.device.hostname; }
-  catch { return; }
+  if (named) return [named];
+  if (record.target !== 'device' || !progress?.deviceIdentified) return [];
+  try { return [readWorkspaceDraft(record.workspaceDraft).project.device.hostname]; }
+  catch { return []; }
 }
 
 function freshRecord(workspace: WorkspaceDraft, batch: SwitchBatchWorkspace, target: Target = 'device'): AssistantSessionRecord {
@@ -147,9 +158,11 @@ export default function AssistantView({ fromEditor, workspace, setWorkspace, bat
     const previous = sessionsRef.current.find((session) => session.id === id);
     const firstUserText = nextMessages.find(({ role }) => role === 'user')?.content.trim();
     const title = firstUserText ? firstUserText.slice(0, 48) : previous?.title ?? 'Cuộc trò chuyện mới';
-    const savedMessages = nextMessages.slice(-40);
-    const root = pendingAssistantMessages(nextMessages, nextProgress.pendingFrom)[0];
-    if (root && !savedMessages.some(message => message.id === root.id)) savedMessages.splice(0, 1, root);
+    const pins = new Set([nextProgress.pendingFrom, nextProgress.networkChat?.through].filter(Boolean));
+    const pinned = nextMessages.filter(message => pins.has(message.id));
+    const recent = nextMessages.filter(message => !pins.has(message.id)).slice(pinned.length - 40);
+    const keep = new Set([...pinned, ...recent].map(message => message.id));
+    const savedMessages = nextMessages.filter(message => keep.has(message.id));
     const record: AssistantSessionRecord = { id, title, createdAt: previous?.createdAt ?? Date.now(), updatedAt: Date.now(),
       messages: savedMessages, workspaceDraft: serializeWorkspaceDraft(nextWorkspace),
       batchDraft: serializeSwitchBatchDraft(nextBatch), target: nextTarget, progress: nextProgress };
@@ -318,7 +331,7 @@ export default function AssistantView({ fromEditor, workspace, setWorkspace, bat
 
   function resetLocalJob() {
     setAttachments([]); setFileProblem(false); setRequestError(''); setSelectedFile('');
-    setProgress(p=>({...p,delivery:undefined,pendingFrom:undefined,localBaselinePending:false}));
+    setProgress(p=>({...p,delivery:undefined,pendingFrom:undefined,networkChat:undefined,localBaselinePending:false}));
   }
 
   async function finishLocal(result:LocalWorkResult, label:string, job: ConversationState = { id: activeId, messages, workspace, batch, target, progress }) {
@@ -415,16 +428,24 @@ export default function AssistantView({ fromEditor, workspace, setWorkspace, bat
 
   function showRequestedPreview(raw: string) {
     const command = normalizeRequest(raw).replace(/[.!?]+$/, '').trim();
+    const awaitingTopology = progress.networkChat && progress.networkChat.anchor === progress.pendingFrom;
+    if (awaitingTopology && /^(?:con thieu gi|thieu gi|(?:mo|xem|show) (?:cli|policy|route|wan|baseline)(?: (?:cua )?[a-z0-9-]+)?)$/.test(command)) {
+      const question = messages.findLast(message => message.role === 'assistant')?.content;
+      setConsoleStatus(question ?? 'Topology đang chờ dữ kiện bổ sung.'); setInput(''); setRequestError('');
+      return true;
+    }
     if (delivery?.files.length && /^(?:xuat|tai) (?:goi )?zip$/.test(command)) {
       exportDelivery(); setInput(''); setRequestError('');
       return true;
     }
-    const topologyHost = delivery?.topology && /^(?:mo|xem|show) cli (?:cua )?([a-z0-9-]+)$/.exec(command)?.[1];
-    if (topologyHost && delivery && !attachments.length) {
+    const topologyPreview = delivery?.topology && /^(?:mo|xem|show) (cli|policy|route|wan|baseline) (?:cua )?([a-z0-9-]+)$/.exec(command);
+    if (topologyPreview && delivery && !attachments.length) {
+      const [, section, hostname] = topologyPreview;
       const files = [...delivery.previewFiles ?? [], ...delivery.files].filter(({ name }) =>
-        name.toLowerCase().startsWith(`devices/${topologyHost}/`) && name.endsWith('.cli'));
-      const file = files.find(({ name }) => name.endsWith('/02-interfaces.cli')) ?? files[0];
-      if (!file) { setRequestError('Chưa có CLI để xem cho ' + topologyHost + '.'); return true; }
+        name.toLowerCase().startsWith(`devices/${hostname}/`) && name.endsWith('.cli'));
+      const suffix = section === 'policy' || section === 'route' ? '-services.cli' : section === 'baseline' ? '/01-baseline.cli' : '/02-interfaces.cli';
+      const file = files.find(({ name }) => name.endsWith(suffix)) ?? (section === 'cli' ? files[0] : undefined);
+      if (!file) { setRequestError('Chưa có CLI tương ứng để xem cho ' + hostname + '.'); return true; }
       setSelectedFile(file.name); setInput(''); setRequestError('');
       return true;
     }
@@ -467,7 +488,7 @@ export default function AssistantView({ fromEditor, workspace, setWorkspace, bat
   async function resumeConversation(raw: string) {
     const request = requestedConversationHost(raw);
     if (!request || attachments.length) return false;
-    const matching = sessions.filter(record => conversationHostname(record)?.toLowerCase() === request.hostname);
+    const matching = sessions.filter(record => conversationHostnames(record).some(hostname => hostname.toLowerCase() === request.hostname));
     if (!matching.length && !request.explicit) return false;
     if (matching.length !== 1) {
       setRequestError(matching.length ? 'Có nhiều cuộc trò chuyện cùng hostname. Chọn bản cần tiếp tục ở mục Cuộc trò chuyện.' :
@@ -486,9 +507,10 @@ export default function AssistantView({ fromEditor, workspace, setWorkspace, bat
     const unresolved = pendingAssistantMessages(messages, progress.pendingFrom).filter(({ role }) => role === 'user').map(({ content }) => content);
     const order = deliveryOrder(progress.delivery);
     if (!unresolved.length && order) unresolved.push(order);
+    if (!unresolved.length && progress.delivery?.topology) unresolved.push('Tạo topology thiết bị mới');
     const bound = progress.deviceIdentified ? workspace.project.device : undefined;
     if (!bound && !unresolved.length && !batch.templates.length) return current;
-    const boundary = assistantJobBoundary([...unresolved, raw], bound, target);
+    const boundary = assistantJobBoundary([...unresolved, raw], bound, target, topologyHostnames(progress));
     if (boundary !== unresolved.length) return current;
 
     setPending(true);
@@ -526,7 +548,9 @@ export default function AssistantView({ fromEditor, workspace, setWorkspace, bat
     closeReview();
     const job = await conversationForOrder(raw);
     if (!job) return;
-    const work = runLocalConversationTurn(raw, attachments, job.workspace, job.target === 'device' && job.progress.deviceIdentified, job.progress.delivery);
+    const pendingTopology = !attachments.length && job.progress.networkChat && job.progress.networkChat.anchor === job.progress.pendingFrom;
+    const work = pendingTopology ? undefined : runLocalConversationTurn(raw, attachments, job.workspace,
+      job.target === 'device' && job.progress.deviceIdentified, job.progress.delivery);
     const interpretRouting = work?.routingNeedsInterpretation && requestedRoutingProtocol(raw) && !attachments.length && location.protocol !== 'file:';
     if (work && !interpretRouting) {
       // Never put uploaded configuration, pasted manifests or unparsed user clauses in history.

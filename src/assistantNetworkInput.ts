@@ -1,4 +1,5 @@
 import { integerInRange, isUnicastIpv4, validHostname } from './validator.ts';
+import { network } from './assistantFortiServices.ts';
 
 export interface NetworkNode {
   hostname: string; model: string; version: string; build?: string; hardwareRevision?: string;
@@ -18,11 +19,20 @@ export interface NetworkService {
   destination: string;
   service: 'HTTPS' | 'HTTP' | 'SSH' | 'DNS' | 'PING';
 }
+export interface NetworkUplink extends NetworkEndpoint { cidr: string }
+export interface NetworkStaticRoute extends NetworkEndpoint { id: number; destination: string; gateway: string }
+export interface NetworkEgressPolicy extends NetworkEndpoint {
+  id: number; sourceVlan: number; destination: string; service: NetworkService['service'];
+  action: 'accept' | 'deny'; nat: boolean;
+}
 export interface NetworkIntent {
   kind: 'network-topology'; version: 1; project?: string; nodes: NetworkNode[]; links: NetworkLink[];
   vlans: { id: number; name: string }[]; addresses: { host: string; vlan: number; cidr: string }[];
   ha: NetworkHaPair[]; paths: { from: string; to: string; vlan: number }[];
   services?: NetworkService[];
+  uplinks?: NetworkUplink[];
+  staticRoutes?: NetworkStaticRoute[];
+  egressPolicies?: NetworkEgressPolicy[];
   accessPorts?: { host: string; ports: string; vlan: number }[];
 }
 
@@ -56,7 +66,7 @@ function fail(message: string): never { throw new Error(message); }
 function parseRows(text: string) {
   let project: string | undefined;
   const nodes: NetworkNode[] = [], vlans: unknown[] = [], links: unknown[] = [], addresses: unknown[] = [], ha: unknown[] = [], paths: unknown[] = [];
-  const services = [], accessPorts = [];
+  const services = [], accessPorts = [], uplinks = [], staticRoutes = [], egressPolicies = [];
   for (const [row, line] of text.trim().split(/\r?\n/).entries()) {
     if (!row || !line.trim()) continue;
     const fields = line.includes('\t') ? line.trimEnd().split('\t').map(cell => cell.trim()) : line.trim().split(/\s+/);
@@ -107,13 +117,23 @@ function parseRows(text: string) {
       case 'permitonly':
         if (parts.length !== 4) break;
         services.push({ firewall: one, sourceVlan: two, service: three, destination: four }); continue;
+      case 'wan':
+        if (parts.length !== 3) break;
+        uplinks.push({ host: one, port: two, cidr: three }); continue;
+      case 'route':
+        if (parts.length !== 5) break;
+        staticRoutes.push({ host: one, id: two, destination: three, gateway: four, port: five }); continue;
+      case 'egress':
+        if (parts.length !== 8 || (eight !== 'on' && eight !== 'off')) break;
+        egressPolicies.push({ host: one, id: two, sourceVlan: three, service: four, destination: five, port: six, action: seven, nat: eight === 'on' }); continue;
       case 'access':
         if (parts.length !== 3) break;
         accessPorts.push({ host: one, ports: two, vlan: three }); continue;
     }
-    fail(`Dòng ${row + 1} trong bảng topology cần đúng cột cho Node, VLAN, Link, IP, Path, HA, Baseline, Access hoặc PermitOnly.`);
+    fail(`Dòng ${row + 1} trong bảng topology cần đúng cột cho Node, VLAN, Link, IP, Path, HA, Baseline, Access, PermitOnly, WAN, Route hoặc Egress.`);
   }
-  return { kind: 'network-topology', version: 1, nodes, vlans, links, addresses, paths, ha, services, accessPorts, ...(project && { project }) };
+  return { kind: 'network-topology', version: 1, nodes, vlans, links, addresses, paths, ha, services, accessPorts,
+    uplinks, staticRoutes, egressPolicies, ...(project && { project }) };
 }
 
 const identifier = /^[A-Za-z0-9][A-Za-z0-9_.-]{0,31}(?![\s\S])/;
@@ -150,6 +170,18 @@ function vlanId(value: unknown) {
   return Number(value);
 }
 
+function sequence(value: unknown, label: string) {
+  if ((typeof value !== 'string' && typeof value !== 'number') || !integerInRange(String(value), 1, 65535)) fail(`${label} phải từ 1 đến 65535.`);
+  return Number(value);
+}
+
+function serviceName(value: unknown) {
+  const service = string(value, 'dịch vụ').toUpperCase();
+  if (service !== 'HTTPS' && service !== 'HTTP' && service !== 'SSH' && service !== 'DNS' && service !== 'PING')
+    fail('Dịch vụ hỗ trợ HTTPS, HTTP, SSH, DNS hoặc PING.');
+  return service;
+}
+
 function endpoint(value: unknown): NetworkEndpoint {
   const e = record(value, 'host port', 'đầu link');
   return { host: host(e.host), port: string(e.port, 'tên cổng', 64) };
@@ -175,7 +207,7 @@ export function readNetworkIntent(text: string): NetworkIntent {
       }
     }
   } else source = parseRows(text);
-  const obj = record(source, 'kind version project nodes links vlans addresses paths ha services accessPorts', 'topology');
+  const obj = record(source, 'kind version project nodes links vlans addresses paths ha services accessPorts uplinks staticRoutes egressPolicies', 'topology');
   if (obj.version !== 1 || obj.kind !== 'network-topology') fail('Chỉ hỗ trợ manifest network-topology phiên bản 1.');
   const nodes = array(obj.nodes, 'nodes', 2, 64).map((node): NetworkNode => {
     const n = record(node, 'hostname model version build hardwareRevision baseline overrides dnsTransport dnsServerHostnames', 'node');
@@ -228,17 +260,38 @@ export function readNetworkIntent(text: string): NetworkIntent {
   if (project && !/^[\p{L}\p{N}][\p{L}\p{N} ._-]*$/u.test(project)) fail('Tên dự án chưa hợp lệ.');
   const services = array(obj.services === undefined ? [] : obj.services, 'services', 0, 64).map((value): NetworkService => {
     const s = record(value, 'firewall sourceVlan service destination', 'PermitOnly');
-    const service = string(s.service, 'dịch vụ').toUpperCase();
-    if (service !== 'HTTPS' && service !== 'HTTP' && service !== 'SSH' && service !== 'DNS' && service !== 'PING')
-      fail('Dịch vụ liên VLAN hỗ trợ HTTPS, HTTP, SSH, DNS hoặc PING.');
     const destination = string(s.destination, 'máy chủ đích');
     if (!isUnicastIpv4(destination)) fail('Mỗi yêu cầu PermitOnly cần địa chỉ IPv4 unicast của máy chủ đích.');
-    return { firewall: host(s.firewall), sourceVlan: vlanId(s.sourceVlan), service, destination };
+    return { firewall: host(s.firewall), sourceVlan: vlanId(s.sourceVlan), service: serviceName(s.service), destination };
+  });
+  const nodeNames = new Map(nodes.map(node => [node.hostname.toLowerCase(), node.hostname]));
+  const wanHost = (value: unknown) => {
+    const name = host(value);
+    return nodeNames.get(name.toLowerCase()) ?? name;
+  };
+  const uplinks = array(obj.uplinks === undefined ? [] : obj.uplinks, 'WAN', 0, 64).map((value): NetworkUplink => {
+    const p = record(value, 'host port cidr', 'WAN');
+    return { host: wanHost(p.host), port: id(p.port, 'cổng WAN'), cidr: string(p.cidr, 'IPv4/CIDR WAN') };
+  });
+  const staticRoutes = array(obj.staticRoutes === undefined ? [] : obj.staticRoutes, 'staticRoutes', 0, 128).map((value): NetworkStaticRoute => {
+    const r = record(value, 'host id destination gateway port', 'static route');
+    const destination = string(r.destination, 'prefix đích'), gateway = string(r.gateway, 'next-hop');
+    if (!network(destination) || !isUnicastIpv4(gateway)) fail('Route cần prefix mạng IPv4 và next-hop unicast.');
+    return { host: wanHost(r.host), id: sequence(r.id, 'ID route'), destination, gateway, port: id(r.port, 'interface route') };
+  });
+  const egressPolicies = array(obj.egressPolicies === undefined ? [] : obj.egressPolicies, 'egressPolicies', 0, 128).map((value): NetworkEgressPolicy => {
+    const p = record(value, 'host id sourceVlan service destination port action nat', 'policy WAN');
+    const destination = string(p.destination, 'đích policy WAN');
+    if (!network(destination) || destination === '0.0.0.0/0') fail('Policy WAN cần IP host /32 hoặc subnet đích cụ thể.');
+    if ((p.action !== 'accept' && p.action !== 'deny') || typeof p.nat !== 'boolean' || (p.action === 'deny' && p.nat)) fail('Nêu action và NAT của policy WAN. Dùng NAT tắt với action chặn.');
+    return { host: wanHost(p.host), id: sequence(p.id, 'ID policy'), sourceVlan: vlanId(p.sourceVlan), service: serviceName(p.service),
+      destination, port: id(p.port, 'cổng ra policy WAN'), action: p.action, nat: p.nat };
   });
   const accessPorts = array(obj.accessPorts === undefined ? [] : obj.accessPorts, 'accessPorts', 0, 256).map(value => {
     const a = record(value, 'host ports vlan', 'cổng access');
     return { host: host(a.host), ports: string(a.ports, 'cổng access', 128), vlan: vlanId(a.vlan) };
   });
   return { kind: 'network-topology', version: 1, nodes, vlans, links, addresses, paths, ha,
-    ...(services.length && {services}), ...(accessPorts.length && {accessPorts}), ...(project && {project}) };
+    ...(services.length && {services}), ...(accessPorts.length && {accessPorts}), ...(project && {project}),
+    ...(uplinks.length && {uplinks}), ...(staticRoutes.length && {staticRoutes}), ...(egressPolicies.length && {egressPolicies}) };
 }

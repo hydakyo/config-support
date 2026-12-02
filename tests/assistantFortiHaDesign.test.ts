@@ -91,7 +91,7 @@ test('unbound HA requests start clean while scoped edits preserve WAN state and 
   assert.equal(edit.workspace.project.vlans.find(v => v.name === 'VLAN20')?.alias, 'Existing label');
   assert.ok(edit.workspace.project.deployment?.kind === 'fortigate-ha');
   assert.equal(edit.workspace.project.deployment.wanPort, 'port1');
-  assert.match(edit.message, /priority A\/B 210\/100, session pickup tắt/);
+  assert.match(edit.message, /priority A\/B 210\/100, heartbeat priority 150\/100, session pickup tắt/);
 });
 
 test('static WAN CIDRs survive clarification; another VLAN IP cannot hide a duplicate WAN assignment', async () => {

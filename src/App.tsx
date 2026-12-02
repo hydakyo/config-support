@@ -1,4 +1,5 @@
 import { useCallback, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState, type ClipboardEventHandler, type Dispatch, type DragEventHandler, type ReactNode, type Ref, type RefObject, type SetStateAction } from 'react';
+import { AssistantObservationContext } from './assistantObservation';
 import { strToU8, zipSync } from 'fflate';
 import { aossStackDefaultPriorities, aossStackTarget, supportsAossStack } from './aossStack';
 import { aossStackCommands, aossStackKey, aossStackObservationMaxLength, readAossStackObservation } from './aossStackObservation';
@@ -1685,7 +1686,10 @@ function TopologyObservation({ issues, commands, label, readLabel, maxLength, ob
 }) {
   const [text, setText] = useState('');
   const [readError, setReadError] = useState('');
+  const captureViaChat = useContext(AssistantObservationContext);
   const output = useRef<HTMLTextAreaElement>(null);
+  const captureHandler = useRef({ read, invalidate: onEdit ?? clear });
+  captureHandler.current = { read, invalidate: onEdit ?? clear };
   const focusReview = useRef(false);
   useLayoutEffect(() => {
     if (focusReview.current && observed) {
@@ -1723,6 +1727,18 @@ function TopologyObservation({ issues, commands, label, readLabel, maxLength, ob
         </Field>
         <div className="discovery-actions">
           <button className="button secondary" type="submit" disabled={!text.trim()}>{readLabel}</button>
+          {captureViaChat && <button className="button secondary" type="button" onClick={() => captureViaChat({
+            label, maxLength,
+            read: (transcript) => {
+              if (!output.current?.isConnected) return 'Mục xác minh đã đổi. Chọn lại mục cần đọc trước khi dán.';
+              const { read, invalidate } = captureHandler.current;
+              const error = read(transcript);
+              if (error) invalidate();
+              setText('');
+              setReadError(error ?? '');
+              return error;
+            },
+          })}>Dán kết quả qua chat</button>}
           {observed && <button className="button secondary" type="button" onClick={() => {
             clear();
             output.current?.focus();
@@ -5840,11 +5856,13 @@ export interface AppProps {
   onWorkspaceChange?: Dispatch<SetStateAction<WorkspaceDraft>>;
   onOpenBatch?: () => void;
   onOpenAssistant?: () => void;
+  startAtIssue?: Issue;
+  embeddedReview?: boolean;
   editor?: WorkspaceEditorOptions;
   headerTools?: ReactNode;
 }
 
-export default function App({ workspace: suppliedWorkspace, onWorkspaceChange, onOpenBatch, onOpenAssistant, editor, headerTools }: AppProps = {}) {
+export default function App({ workspace: suppliedWorkspace, onWorkspaceChange, onOpenBatch, onOpenAssistant, startAtIssue, embeddedReview, editor, headerTools }: AppProps = {}) {
   const [localWorkspace, setLocalWorkspace] = useState<WorkspaceDraft>(() => ({ project: initialProject, values: {} }));
   const workspace = suppliedWorkspace ?? localWorkspace;
   const setWorkspace = onWorkspaceChange ?? setLocalWorkspace;
@@ -5878,8 +5896,10 @@ export default function App({ workspace: suppliedWorkspace, onWorkspaceChange, o
   }, [setWorkspace]);
   const [parkedDeployments, setParkedDeployments] = useState<Partial<Record<DeploymentKind, ParkedDeployment>>>({});
   const [parkedFortiNetwork, setParkedFortiNetwork] = useState<ParkedFortiNetwork>();
-  const [navigation, navigate] = useState<{ step: number; issue?: Issue } | undefined>(() => editor?.initialIssue
-    ? { step: stepForIssue(editor.initialIssue), issue: editor.initialIssue } : templateMode ? { step: 1 } : undefined);
+  const [navigation, navigate] = useState<{ step: number; issue?: Issue } | undefined>(() => {
+    const issue = editor?.initialIssue ?? startAtIssue;
+    return issue ? { step: stepForIssue(issue), issue } : embeddedReview ? { step: 2 } : templateMode ? { step: 1 } : undefined;
+  });
   const [draftRevision, setDraftRevision] = useState(0);
   const stepHeading = useRef<HTMLHeadingElement>(null);
   const lastFormControl = useRef<HTMLElement | null>(null);
@@ -6285,6 +6305,155 @@ export default function App({ workspace: suppliedWorkspace, onWorkspaceChange, o
     goTo(0);
   }
 
+  const stepContent = (
+    <div className="step-content" key={draftRevision} onFocusCapture={({ target }) => {
+      if (target instanceof HTMLElement && target.matches('input, select, textarea, button, summary, a[href]') &&
+        !target.closest('dialog')) lastFormControl.current = target;
+    }}>
+      <h2 id="step-heading" tabIndex={-1} ref={stepHeading}>{step === 2 && result.device?.fortios && !topology ? 'Cổng và kết nối' : steps[step].title}</h2>
+      {step === 0 && (
+        <DeviceStep project={resolved} deviceEntry={result.device} issues={result.issues} revealHostnameIssue={issue?.path === 'device.hostname'}
+          targetLocked={Boolean(editor)} templateMode={templateMode}
+          hasDirectRows={Object.values(interfaceEntries).some((value) =>
+            Array.isArray(value) ? value.length > 0 : typeof value === 'string' && Boolean(value.trim()))}
+          saveCurrentDraft={() => downloadDraft(workspace)}
+          parkedKinds={[...new Set([...Object.values(parkedDeployments).map(({ kind }) => kind),
+            ...(parkedFortiNetwork ? [parkedFortiNetwork.mode] : [])])]}
+          setDevice={updateDevice}
+          setDeployment={chooseDeployment}
+          setPlatform={updatePlatform}
+          setProfile={(profile) => setProject((current) => ({ ...current, profile }))} />
+      )}
+      {step === 1 && !adapter && (
+        <BaselineStep project={project} result={result}
+          update={(patch) => setProject((current) => ({ ...current, baseline: { ...current.baseline, ...patch } }))} />
+      )}
+      {step === 2 && !topology && !adapter && <NetworkStep project={project} design={resolved} liveIssues={fortiRowIssues} tableIssues={fortiTableIssues}
+        result={result} initialSection={interfaceSection ?? 'physical'} setProject={setProject} />}
+      {step === 2 && svl && topology?.kind === 'cisco-stackwise-virtual' && result.device &&
+        <StackwiseVirtualSetup device={result.device} settings={topology} issues={result.issues} files={result.files} save={saveStackwiseVirtual} />}
+      {step === 2 && c1000 && topology?.kind === 'c1000-single-ip' && result.device &&
+        <Catalyst1000Setup device={result.device} settings={topology} issues={result.issues} files={result.files}
+          save={saveCatalyst1000} />}
+      {step === 2 && c1300 && topology?.kind === 'c1300-stack' && result.device &&
+        <Catalyst1300Setup device={result.device} settings={topology} issues={result.issues} files={result.files}
+          save={(deployment) => setProject((current) => ({ ...current, deployment }))} />}
+      {step === 2 && virtualChassis && topology?.kind === 'juniper-virtual-chassis' && result.device &&
+        <VirtualChassisSetup device={result.device} settings={topology} issues={result.issues} files={result.files}
+          save={(deployment) => setProject((current) => ({ ...current, deployment }))} />}
+      {step === 2 && vsf && topology?.kind === 'aruba-vsf' && result.device &&
+        <VsfSetup device={result.device} settings={topology} issues={result.issues} files={result.files}
+          save={(deployment) => setProject((current) => ({ ...current, deployment }))} />}
+      {step === 2 && wcVsf && topology?.kind === 'aoss-vsf' && result.device &&
+        <AossVsfSetup device={result.device} settings={topology} issues={result.issues} files={result.files}
+          save={(deployment) => setProject((current) => ({ ...current, deployment }))} />}
+      {step === 2 && wcStack && topology?.kind === 'aoss-stack' && result.device &&
+        <AossStackSetup device={result.device} settings={topology} issues={result.issues}
+          save={(deployment) => setProject((current) => ({ ...current, deployment }))} />}
+      {step === 2 && huaweiStack && topology.kind === 'huawei-stack' && result.device &&
+        <HuaweiStackSetup device={result.device} settings={topology} issues={result.issues}
+          save={(deployment) => setProject((current) => ({ ...current, deployment }))} />}
+      {step === 2 && vsx && topology?.kind === 'aruba-vsx' && result.device && <>
+        <VsxSetup device={result.device} settings={topology} issues={result.issues} files={result.files}
+          save={(deployment) => setProject((current) => ({ ...current, deployment }))} />
+        <VsxNetwork device={result.device} settings={topology}
+          issues={result.issues} feedback={switchFeedback}
+          save={(deployment) => setProject((current) => ({ ...current, deployment }))} />
+      </>}
+      {step === 2 && vpc && topology?.kind === 'nexus-vpc' && result.device && <>
+        <NexusVpcSetup device={result.device} settings={topology} issues={result.issues} files={result.files}
+          save={(deployment) => setProject((current) => ({ ...current, deployment }))} />
+        <NexusVpcNetwork device={result.device} settings={topology}
+          issues={result.issues} feedback={switchFeedback}
+          save={(deployment) => setProject((current) => ({ ...current, deployment }))} />
+        <NexusVpcEvidence device={result.device} hostname={project.device.hostname} settings={topology} issues={result.issues}
+          save={(deployment) => setProject((current) => ({ ...current, deployment }))} />
+      </>}
+      {step === 2 && irf && topology?.kind === 'comware-irf' && result.device &&
+        <ComwareIrfSetup device={result.device} settings={topology} issues={result.issues} files={result.files}
+          save={(deployment) => setProject((current) => ({ ...current, deployment }))} />}
+      {step === 2 && panHa && topology?.kind === 'panos-ha' && result.device &&
+        <PanosHaSetup key={JSON.stringify(project.device)} device={result.device} hostname={project.device.hostname} settings={topology}
+          platform={resolved.platform} pendingRows={interfaceEntries['panos-rows'] as PanosEntryRow[] | undefined}
+          setupPlanned={result.previewBlocks.some(({ file }) => file === panosHaSetupFiles[0])}
+          issues={result.issues} files={result.files} save={savePanosHa} />}
+      {live.kind === 'san' && result.device && (step === 1 || step === 2) && <SanStep device={result.device} fields={platformFields} result={result}
+        project={project} live={live.san} section={step === 1 ? 'baseline' : 'interfaces'} update={updatePlatform}
+        saveZoning={saveSanZoning} savePortLicense={saveSanPortLicense} />}
+      {step === 2 && asaHa && topology?.kind === 'asa-ha' && result.device &&
+        <AsaHaStep key={JSON.stringify(project.device)} device={result.device} settings={topology} issues={result.issues} save={saveAsaHa} />}
+      {step === 2 && gaiaCluster && topology?.kind === 'gaia-clusterxl' && resolved.deployment?.kind === topology.kind && result.device &&
+        <GaiaClusterStep key={JSON.stringify(project.device)} device={result.device} project={project} settings={topology}
+          design={resolved.deployment} rowIssues={rowIssues}
+          issues={result.issues} save={(deployment) => setProject((current) => ({ ...current, deployment }))} />}
+      {step === 2 && srxCluster && topology?.kind === 'srx-chassis-cluster' && resolved.deployment?.kind === topology.kind && result.device &&
+        <SrxClusterStep key={JSON.stringify(project.device)} device={result.device} project={project} settings={topology}
+          design={resolved.deployment} rowIssues={rowIssues} issues={result.issues} rethLinks={result.srxRethLinks}
+          factoryReview={result.srxClusterFactoryReview} save={(deployment) => setProject((current) => ({ ...current, deployment }))} />}
+      {!san && (!topology || logicalSwitch || panHa || asaHa || (step === 1 && (vsx || vpc || mlag || gaiaCluster || srxCluster))) && adapter && (step === 1 || step === 2) && <PlatformStep
+        fields={templateMode ? platformFields.filter(({ key }) => !batchReviewFields.has(key)) : platformFields}
+        designOnly={templateMode}
+        result={result} baseResult={baseResult} feedback={switchFeedback} rowIssues={rowIssues}
+        project={project} resolved={resolved}
+        section={step === 1 ? 'baseline' : 'interfaces'}
+        update={logicalSwitch && step === 2 ? updateSwitchTopology : updatePlatform}
+        saveUplinkObservation={(catalystUplinkObservation) => setProject((current) => ({ ...current, catalystUplinkObservation }))}
+        saveSrxObservation={(srxFactoryObservation, srxFactoryRejected) => setProject((current) => {
+          const platform = { ...current.platform };
+          delete platform.factoryReviewed;
+          return { ...current, platform, srxFactoryObservation, srxFactoryRejected };
+        })}
+        openDevice={() => goTo(0)}
+      />}
+      {step === 2 && panHa && topology?.kind === 'panos-ha' && result.device &&
+        (vmPanHa ? <PanosVmCapture key={`joined-${JSON.stringify(project.device)}`} device={result.device} hostname={project.device.hostname} settings={topology} issues={result.issues} save={savePanosHa} />
+          : <PanosHaEvidence device={result.device} hostname={project.device.hostname} settings={topology} issues={result.issues} save={savePanosHa} />)}
+      {step === 2 && topology && !panHa && !vpc && !asaHa && !gaiaCluster && !srxCluster && <DeploymentStep device={result.device} hostname={project.device.hostname} settings={topology}
+        resolved={resolved.deployment} feedback={switchFeedback} issues={result.issues} files={result.files}
+        stackUplinks={topology.kind === 'cisco-stackwise' && result.device
+          ? requiredCatalystUplinks(result.device, resolved.platform, true, result.switching?.usedPorts) : []}
+        consoleImport={sharedFortiNetwork && !fortiVmHa ? {
+          hasDesign: hasStandaloneNetwork(resolved), evidence: project.fortiEvidence, apply: applyFgcpConsole,
+        } : undefined}
+        save={(deployment) => deployment.kind === 'c1000-single-ip' ? saveCatalyst1000(deployment)
+          : deployment.kind === 'fortigate-ha' ? saveFortiHa(deployment)
+            : deployment.kind === 'cisco-stackwise-virtual' ? saveStackwiseVirtual(deployment)
+              : setProject((current) => ({ ...current, deployment }))} openDevice={() => goTo(0)} />}
+      {step === 2 && sharedFortiNetwork && result.device && topology?.kind === 'fortigate-ha' && <>
+        <NetworkStep project={project} design={resolved} liveIssues={fortiRowIssues} tableIssues={fortiTableIssues} result={{ ...result, device: fortiVmHa
+          ? fgcpVmDataDevice(result.device, fgcpVmSelectedPort(topology.vmHeartbeatPort)) : fgcpDataDevice(result.device, topology) }}
+          initialSection={interfaceSection ?? 'physical'}
+          setProject={setProject} clustered primary={haPrimary || undefined} />
+        {!fortiVmHa && resolved.aggregates.length > 0 && <Field name="deployment.lacpSecondary" label="LACP trên Secondary" issues={result.issues}
+          hint="Dùng một LAG riêng cho mỗi FortiGate ở switch đối tác. Chỉ bật trên Secondary khi switch hỗ trợ hai LAG cùng MAC ảo FGCP.">
+          {(field) => <select {...field} value={topology.lacpSecondary ?? ''} onChange={(event) => {
+            const value = event.target.value;
+            saveFortiHa({ ...topology, lacpSecondary: value === 'enable' || value === 'disable' ? value : undefined });
+          }}>
+            <option value="">Chọn theo switch đối tác</option>
+            <option value="disable">Tắt · Secondary đàm phán khi lên Primary</option>
+            <option value="enable">Bật · Switch hỗ trợ MAC ảo trên hai LAG</option>
+          </select>}
+        </Field>}
+      </>}
+      {step === 1 && topology && !logicalSwitch && !vsx && !panHa && !asaHa && !vpc && !mlag && !gaiaCluster && adapter && <p className="field-hint">Chọn đúng kiểu triển khai và thiết bị tại bước Thiết bị.</p>}
+      {step === 3 && !templateMode && <ReviewStep result={result} project={resolved} platformFields={platformFields}
+        openInterfaces={() => goTo(2)} openIssue={openReviewIssue} />}
+    </div>
+  );
+
+  if (embeddedReview) return (
+    <InterfaceEntryContext.Provider value={{ values: interfaceEntries, update: updateInterfaceEntry }}>
+      <section className="assistant-embedded-editor" aria-label="Biểu mẫu rà soát">
+        <div className="assistant-embedded-nav" role="group" aria-label="Mục rà soát">
+          {steps.slice(0, 3).map(({ title }, index) => <button type="button" key={title}
+            aria-pressed={index === step} onClick={() => goTo(index)}>{title}</button>)}
+        </div>
+        {stepContent}
+      </section>
+    </InterfaceEntryContext.Provider>
+  );
+
   return (
     <InterfaceEntryContext.Provider value={{ values: interfaceEntries, update: updateInterfaceEntry }}>
       <header className="topbar">
@@ -6326,140 +6495,7 @@ export default function App({ workspace: suppliedWorkspace, onWorkspaceChange, o
         </nav>
         <ResizableWorkspace>
           <section id="workspace-form" className="step-panel" aria-labelledby="step-heading">
-            <div className="step-content" key={draftRevision} onFocusCapture={({ target }) => {
-              if (target instanceof HTMLElement && target.matches('input, select, textarea, button, summary, a[href]') &&
-                !target.closest('dialog')) lastFormControl.current = target;
-            }}>
-              <h2 id="step-heading" tabIndex={-1} ref={stepHeading}>{step === 2 && result.device?.fortios && !topology ? 'Cổng và kết nối' : steps[step].title}</h2>
-              {step === 0 && (
-                <DeviceStep project={resolved} deviceEntry={result.device} issues={result.issues} revealHostnameIssue={issue?.path === 'device.hostname'}
-                  targetLocked={Boolean(editor)} templateMode={templateMode}
-                  hasDirectRows={Object.values(interfaceEntries).some((value) =>
-                    Array.isArray(value) ? value.length > 0 : typeof value === 'string' && Boolean(value.trim()))}
-                  saveCurrentDraft={() => downloadDraft(workspace)}
-                  parkedKinds={[...new Set([...Object.values(parkedDeployments).map(({ kind }) => kind),
-                    ...(parkedFortiNetwork ? [parkedFortiNetwork.mode] : [])])]}
-                  setDevice={updateDevice}
-                  setDeployment={chooseDeployment}
-                  setPlatform={updatePlatform}
-                  setProfile={(profile) => setProject((current) => ({ ...current, profile }))} />
-              )}
-              {step === 1 && !adapter && (
-                <BaselineStep project={project} result={result}
-                  update={(patch) => setProject((current) => ({ ...current, baseline: { ...current.baseline, ...patch } }))} />
-              )}
-              {step === 2 && !topology && !adapter && <NetworkStep project={project} design={resolved} liveIssues={fortiRowIssues} tableIssues={fortiTableIssues}
-                result={result} initialSection={interfaceSection ?? 'physical'} setProject={setProject} />}
-              {step === 2 && svl && topology?.kind === 'cisco-stackwise-virtual' && result.device &&
-                <StackwiseVirtualSetup device={result.device} settings={topology} issues={result.issues} files={result.files} save={saveStackwiseVirtual} />}
-              {step === 2 && c1000 && topology?.kind === 'c1000-single-ip' && result.device &&
-                <Catalyst1000Setup device={result.device} settings={topology} issues={result.issues} files={result.files}
-                  save={saveCatalyst1000} />}
-              {step === 2 && c1300 && topology?.kind === 'c1300-stack' && result.device &&
-                <Catalyst1300Setup device={result.device} settings={topology} issues={result.issues} files={result.files}
-                  save={(deployment) => setProject((current) => ({ ...current, deployment }))} />}
-              {step === 2 && virtualChassis && topology?.kind === 'juniper-virtual-chassis' && result.device &&
-                <VirtualChassisSetup device={result.device} settings={topology} issues={result.issues} files={result.files}
-                  save={(deployment) => setProject((current) => ({ ...current, deployment }))} />}
-              {step === 2 && vsf && topology?.kind === 'aruba-vsf' && result.device &&
-                <VsfSetup device={result.device} settings={topology} issues={result.issues} files={result.files}
-                  save={(deployment) => setProject((current) => ({ ...current, deployment }))} />}
-              {step === 2 && wcVsf && topology?.kind === 'aoss-vsf' && result.device &&
-                <AossVsfSetup device={result.device} settings={topology} issues={result.issues} files={result.files}
-                  save={(deployment) => setProject((current) => ({ ...current, deployment }))} />}
-              {step === 2 && wcStack && topology?.kind === 'aoss-stack' && result.device &&
-                <AossStackSetup device={result.device} settings={topology} issues={result.issues}
-                  save={(deployment) => setProject((current) => ({ ...current, deployment }))} />}
-              {step === 2 && huaweiStack && topology.kind === 'huawei-stack' && result.device &&
-                <HuaweiStackSetup device={result.device} settings={topology} issues={result.issues}
-                  save={(deployment) => setProject((current) => ({ ...current, deployment }))} />}
-              {step === 2 && vsx && topology?.kind === 'aruba-vsx' && result.device && <>
-                <VsxSetup device={result.device} settings={topology} issues={result.issues} files={result.files}
-                  save={(deployment) => setProject((current) => ({ ...current, deployment }))} />
-                <VsxNetwork device={result.device} settings={topology}
-                  issues={result.issues} feedback={switchFeedback}
-                  save={(deployment) => setProject((current) => ({ ...current, deployment }))} />
-              </>}
-              {step === 2 && vpc && topology?.kind === 'nexus-vpc' && result.device && <>
-                <NexusVpcSetup device={result.device} settings={topology} issues={result.issues} files={result.files}
-                  save={(deployment) => setProject((current) => ({ ...current, deployment }))} />
-                <NexusVpcNetwork device={result.device} settings={topology}
-                  issues={result.issues} feedback={switchFeedback}
-                  save={(deployment) => setProject((current) => ({ ...current, deployment }))} />
-                <NexusVpcEvidence device={result.device} hostname={project.device.hostname} settings={topology} issues={result.issues}
-                  save={(deployment) => setProject((current) => ({ ...current, deployment }))} />
-              </>}
-              {step === 2 && irf && topology?.kind === 'comware-irf' && result.device &&
-                <ComwareIrfSetup device={result.device} settings={topology} issues={result.issues} files={result.files}
-                  save={(deployment) => setProject((current) => ({ ...current, deployment }))} />}
-              {step === 2 && panHa && topology?.kind === 'panos-ha' && result.device &&
-                <PanosHaSetup key={JSON.stringify(project.device)} device={result.device} hostname={project.device.hostname} settings={topology}
-                  platform={resolved.platform} pendingRows={interfaceEntries['panos-rows'] as PanosEntryRow[] | undefined}
-                  setupPlanned={result.previewBlocks.some(({ file }) => file === panosHaSetupFiles[0])}
-                  issues={result.issues} files={result.files} save={savePanosHa} />}
-              {live.kind === 'san' && result.device && (step === 1 || step === 2) && <SanStep device={result.device} fields={platformFields} result={result}
-                project={project} live={live.san} section={step === 1 ? 'baseline' : 'interfaces'} update={updatePlatform}
-                saveZoning={saveSanZoning} savePortLicense={saveSanPortLicense} />}
-              {step === 2 && asaHa && topology?.kind === 'asa-ha' && result.device &&
-                <AsaHaStep key={JSON.stringify(project.device)} device={result.device} settings={topology} issues={result.issues} save={saveAsaHa} />}
-              {step === 2 && gaiaCluster && topology?.kind === 'gaia-clusterxl' && resolved.deployment?.kind === topology.kind && result.device &&
-                <GaiaClusterStep key={JSON.stringify(project.device)} device={result.device} project={project} settings={topology}
-                  design={resolved.deployment} rowIssues={rowIssues}
-                  issues={result.issues} save={(deployment) => setProject((current) => ({ ...current, deployment }))} />}
-              {step === 2 && srxCluster && topology?.kind === 'srx-chassis-cluster' && resolved.deployment?.kind === topology.kind && result.device &&
-                <SrxClusterStep key={JSON.stringify(project.device)} device={result.device} project={project} settings={topology}
-                  design={resolved.deployment} rowIssues={rowIssues} issues={result.issues} rethLinks={result.srxRethLinks}
-                  factoryReview={result.srxClusterFactoryReview} save={(deployment) => setProject((current) => ({ ...current, deployment }))} />}
-              {!san && (!topology || logicalSwitch || panHa || asaHa || (step === 1 && (vsx || vpc || mlag || gaiaCluster || srxCluster))) && adapter && (step === 1 || step === 2) && <PlatformStep
-                fields={templateMode ? platformFields.filter(({ key }) => !batchReviewFields.has(key)) : platformFields}
-                designOnly={templateMode}
-                result={result} baseResult={baseResult} feedback={switchFeedback} rowIssues={rowIssues}
-                project={project} resolved={resolved}
-                section={step === 1 ? 'baseline' : 'interfaces'}
-                update={logicalSwitch && step === 2 ? updateSwitchTopology : updatePlatform}
-                saveUplinkObservation={(catalystUplinkObservation) => setProject((current) => ({ ...current, catalystUplinkObservation }))}
-                saveSrxObservation={(srxFactoryObservation, srxFactoryRejected) => setProject((current) => {
-                  const platform = { ...current.platform };
-                  delete platform.factoryReviewed;
-                  return { ...current, platform, srxFactoryObservation, srxFactoryRejected };
-                })}
-                openDevice={() => goTo(0)}
-              />}
-              {step === 2 && panHa && topology?.kind === 'panos-ha' && result.device &&
-                (vmPanHa ? <PanosVmCapture key={`joined-${JSON.stringify(project.device)}`} device={result.device} hostname={project.device.hostname} settings={topology} issues={result.issues} save={savePanosHa} />
-                  : <PanosHaEvidence device={result.device} hostname={project.device.hostname} settings={topology} issues={result.issues} save={savePanosHa} />)}
-              {step === 2 && topology && !panHa && !vpc && !asaHa && !gaiaCluster && !srxCluster && <DeploymentStep device={result.device} hostname={project.device.hostname} settings={topology}
-                resolved={resolved.deployment} feedback={switchFeedback} issues={result.issues} files={result.files}
-                stackUplinks={topology.kind === 'cisco-stackwise' && result.device
-                  ? requiredCatalystUplinks(result.device, resolved.platform, true, result.switching?.usedPorts) : []}
-                consoleImport={sharedFortiNetwork && !fortiVmHa ? {
-                  hasDesign: hasStandaloneNetwork(resolved), evidence: project.fortiEvidence, apply: applyFgcpConsole,
-                } : undefined}
-                save={(deployment) => deployment.kind === 'c1000-single-ip' ? saveCatalyst1000(deployment)
-                  : deployment.kind === 'fortigate-ha' ? saveFortiHa(deployment)
-                    : deployment.kind === 'cisco-stackwise-virtual' ? saveStackwiseVirtual(deployment)
-                      : setProject((current) => ({ ...current, deployment }))} openDevice={() => goTo(0)} />}
-              {step === 2 && sharedFortiNetwork && result.device && topology?.kind === 'fortigate-ha' && <>
-                <NetworkStep project={project} design={resolved} liveIssues={fortiRowIssues} tableIssues={fortiTableIssues} result={{ ...result, device: fortiVmHa
-                  ? fgcpVmDataDevice(result.device, fgcpVmSelectedPort(topology.vmHeartbeatPort)) : fgcpDataDevice(result.device, topology) }}
-                  initialSection={interfaceSection ?? 'physical'}
-                  setProject={setProject} clustered primary={haPrimary || undefined} />
-                {!fortiVmHa && resolved.aggregates.length > 0 && <Field name="deployment.lacpSecondary" label="LACP trên Secondary" issues={result.issues}
-                  hint="Dùng một LAG riêng cho mỗi FortiGate ở switch đối tác. Chỉ bật trên Secondary khi switch hỗ trợ hai LAG cùng MAC ảo FGCP.">
-                  {(field) => <select {...field} value={topology.lacpSecondary ?? ''} onChange={(event) => {
-                    const value = event.target.value;
-                    saveFortiHa({ ...topology, lacpSecondary: value === 'enable' || value === 'disable' ? value : undefined });
-                  }}>
-                    <option value="">Chọn theo switch đối tác</option>
-                    <option value="disable">Tắt · Secondary đàm phán khi lên Primary</option>
-                    <option value="enable">Bật · Switch hỗ trợ MAC ảo trên hai LAG</option>
-                  </select>}
-                </Field>}
-              </>}
-              {step === 1 && topology && !logicalSwitch && !vsx && !panHa && !asaHa && !vpc && !mlag && !gaiaCluster && adapter && <p className="field-hint">Chọn đúng kiểu triển khai và thiết bị tại bước Thiết bị.</p>}
-              {step === 3 && !templateMode && <ReviewStep result={result} project={resolved} platformFields={platformFields}
-                openInterfaces={() => goTo(2)} openIssue={openReviewIssue} />}
-            </div>
+            {stepContent}
             <div className="step-footer">
               {templateMode ? <>
                 <button type="button" className="button secondary" onClick={editor!.onBack}>Về bảng thiết bị</button>

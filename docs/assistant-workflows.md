@@ -2,6 +2,10 @@
 
 Mở chat, mô tả việc cần làm rồi chọn **Tạo / cập nhật CLI**. Có thể dùng nút mẫu để thử trực tiếp với địa chỉ tài liệu. Mọi gói ZIP là hồ sơ để kỹ sư rà soát và áp dụng theo quy trình vận hành. Ứng dụng tạo tệp trong trình duyệt.
 
+Trong thiết kế đang mở, nhắn **“xem CLI node B”**, **“xem baseline”** hoặc **“mở rà soát”** để chuyển phần xem trước. Mục **Rà soát** mở các biểu mẫu thiết bị ngay cạnh chat. Với đợt switch, chọn thiết bị trong phần **CLI** rồi mở **Rà soát** để ghi nhận riêng từng switch.
+
+Với FortiGate HA, nhắn **“xác minh Primary”** để mở mục đọc trạng thái cụm. Sao chép nhóm lệnh chỉ đọc, chạy từ đúng console rồi chọn **Dán kết quả qua chat**. Trình duyệt kiểm tra transcript và cập nhật điều kiện xuất tệp. Dữ liệu console thô chỉ dùng cho lượt xác minh tại chỗ. Nhắn **“xuất gói ZIP”** để tải những tệp đủ điều kiện của thiết kế đang mở.
+
 ## Thay đổi trên thiết bị đang chạy
 
 Đính kèm `running-config.cfg` và nhắn **“Đổi timeout 10 phút cho FortiGate 201G chạy FortiOS 7.6.7 theo running-config đính kèm”**. Assistant có thể đọc hostname từ cấu hình nguồn. Bản trích tối thiểu cho ví dụ này là

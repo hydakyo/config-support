@@ -10,7 +10,9 @@ import { fortiSdwanExample, fortiVpnExample } from './assistantFortiWan';
 import { routingExamples } from './assistantRoutingIntent';
 import { fortiServiceExample } from './assistantFortiServices';
 import { runAssistantDesignTurn } from './assistantEngineer';
-import { initialProject } from './App';
+import App, { initialProject } from './App';
+import { AssistantObservationContext, type AssistantObservation } from './assistantObservation';
+import { normalizeRequest } from './assistantIntent';
 import CliPreview, { type CliPreviewFile } from './CliPreview';
 import ResizableWorkspace from './ResizableWorkspace';
 import type { AssistantMessage } from './assistantContract';
@@ -21,7 +23,8 @@ import type { Issue } from './model';
 import type { Generation } from './generate';
 import { readAssistantStore, removeAssistantSession, saveAssistantSession, setActiveAssistantSession,
   type AssistantSessionRecord, type AssistantProgress } from './assistantStore';
-import { batchSelectionResults, emptySwitchBatch, evaluateBatchDevice, type BatchDeviceResult, type SwitchBatchWorkspace } from './switchFleet';
+import { batchSelectionResults, effectiveBatchWorkspace, emptySwitchBatch, evaluateBatchDevice, recordDeviceEdit,
+  type BatchDeviceResult, type SwitchBatchWorkspace } from './switchFleet';
 import { readSwitchBatchDraft, serializeSwitchBatchDraft } from './switchFleetDraft';
 import { exportSwitchBatch } from './switchFleetExport';
 import './assistant.css';
@@ -105,6 +108,10 @@ export default function AssistantView({ fromEditor, workspace, setWorkspace, bat
   const [requestError, setRequestError] = useState('');
   const [selectedFile, setSelectedFile] = useState('');
   const [selectedBatchId, setSelectedBatchId] = useState('');
+  const [review, setReview] = useState<{ revision: number; issue?: Issue }>();
+  const [observation, setObservation] = useState<AssistantObservation>();
+  const [consoleInput, setConsoleInput] = useState('');
+  const [consoleStatus, setConsoleStatus] = useState('');
   const [exportState, setExportState] = useState('');
   const [savingDraft, setSavingDraft] = useState(false);
   const messageList = useRef<HTMLDivElement>(null);
@@ -193,14 +200,19 @@ export default function AssistantView({ fromEditor, workspace, setWorkspace, bat
   const batchPreviewFiles = useMemo(() => batchConfigs(batchResult), [batchResult]);
   const batchBlocked = Boolean(batchResult && assistantHasBlockingErrors(batchResult.result.issues));
   const batchPending = Boolean(batchResult && batchResult.status === 'pending');
+  const batchWorkspace = review && batchActive && batchTemplate && effectiveBatchWorkspace(batchTemplate, batchActive);
   const hasDesign = target === 'device' ? progress.deviceIdentified : batch.templates.length > 0;
   const delivery = progress.delivery;
   const showDesign = hasDesign && !delivery && !progress.pendingFrom && !pending;
+  const canReview = showDesign && (target === 'device' || Boolean(batchResult));
+  const showReview = canReview && Boolean(review);
+  const activeIssues = target === 'device' ? evaluation.result.issues : batchResult?.result.issues ?? [];
   const selectedTargetName = target === 'device' ? `${evaluation.result.device?.product ?? workspace.project.device.model} · ${workspace.project.device.version}`
     : `${batch.devices.length} switch · ${batch.templates.length} mẫu`;
 
   async function changeSession(action: () => Promise<void>) {
     setChangingSession(true); setAttachments([]); setFileProblem(false);
+    closeReview();
     try { await action(); }
     finally { setChangingSession(false); }
   }
@@ -297,10 +309,99 @@ export default function AssistantView({ fromEditor, workspace, setWorkspace, bat
     downloadZip(zipSync(entries), 'network-configuration-review.zip');
   }
 
+  function cancelObservation() {
+    setObservation(undefined);
+    setConsoleInput('');
+    setConsoleStatus('');
+  }
+
+  function closeReview() {
+    setReview(undefined);
+    cancelObservation();
+  }
+
+  function openReview(issue?: Issue) {
+    cancelObservation();
+    setReview(current => ({ issue, revision: (current?.revision ?? 0) + 1 }));
+  }
+
+  function startObservation(source: AssistantObservation) {
+    if (busy) return;
+    setObservation(source);
+    setConsoleInput('');
+    setConsoleStatus('');
+    requestAnimationFrame(() => inputRef.current?.focus());
+  }
+
+  const updateReviewWorkspace: Dispatch<SetStateAction<WorkspaceDraft>> = useCallback(update => {
+    setWorkspace(update);
+    setProgress(current => current.trace ? { ...current, trace: undefined } : current);
+  }, [setWorkspace]);
+
+  const updateBatchWorkspace: Dispatch<SetStateAction<WorkspaceDraft>> = useCallback(update => {
+    const id = batchActive?.id;
+    if (!id) return;
+    setBatch(current => {
+      const row = current.devices.find(item => item.id === id);
+      const template = row && current.templates.find(item => item.id === row.templateId);
+      if (!row || !template) return current;
+      const before = effectiveBatchWorkspace(template, row);
+      const next = typeof update === 'function' ? update(before) : update;
+      if (next === before) return current;
+      const edited = recordDeviceEdit(template, row, next);
+      return { ...current, devices: current.devices.map(item => item.id === id ? edited : item) };
+    });
+    setProgress(current => current.trace ? { ...current, trace: undefined } : current);
+  }, [batchActive?.id, setBatch]);
+
+  function showRequestedPreview(raw: string) {
+    if (!canReview || attachments.length) return false;
+    const command = normalizeRequest(raw).replace(/[.!?]+$/, '').trim();
+    if (/^(?:(?:mo|xem) )?(?:ra soat|checklist|dieu kien xuat)$/.test(command) ||
+        /^(?:vi sao|tai sao) chua xuat (?:duoc )?(?:cli|zip|cau hinh)$/.test(command)) {
+      openReview();
+    } else if (/^(?:xac minh|kiem tra) primary(?: fortigate| fgcp)?$/.test(command) && target === 'device') {
+      openReview(activeIssues.find(({ path }) => path === 'deployment.haObservation'));
+    } else if (/^(?:xuat|tai) (?:goi )?(?:zip|cau hinh)$/.test(command)) {
+      closeReview();
+      if (target === 'switch-batch') void exportBatch();
+      else if (!singleBlocked && evaluation.result.files.length) exportSingle();
+      else openReview();
+    } else if (/^(?:mo|xem|show) (?:cli|(?:cli )?(?:baseline|node [ab]))$/.test(command)) {
+      const files = target === 'device' ? singleConfigs : batchPreviewFiles;
+      const node = /node ([ab])$/.exec(command)?.[1];
+      const requestedFile = node ? files.find(({ file }) => file.includes(`node-${node}`))
+        : command.endsWith('baseline') ? files.find(({ file }) => file.includes('baseline')) : undefined;
+      if ((node || command.endsWith('baseline')) && !requestedFile) {
+        setRequestError('Thiết kế đang mở chưa có khối CLI tương ứng.');
+        return true;
+      }
+      closeReview();
+      setSelectedFile(requestedFile?.file ?? '');
+    } else return false;
+    setInput('');
+    setRequestError('');
+    return true;
+  }
+
   async function send(event?: FormEvent) {
     event?.preventDefault();
+    if (observation) {
+      if (busy || !showReview || !storageReady || !consoleInput.trim()) return;
+      if (consoleInput.length > observation.maxLength) {
+        setConsoleStatus('Kết quả vượt giới hạn. Dán đúng nhóm lệnh của mục đang xác minh.');
+        return;
+      }
+      const error = observation.read(consoleInput);
+      if (error) { setConsoleStatus(error); return; }
+      cancelObservation();
+      setConsoleStatus('Đã đối chiếu kết quả console trên máy.');
+      return;
+    }
     const raw = input.trim();
     if ((!raw && !attachments.length) || busy || fileProblem || !storageReady) return;
+    if (showRequestedPreview(raw)) return;
+    closeReview();
     const work = runLocalConversationTurn(raw, attachments, workspace, target === 'device' && progress.deviceIdentified, delivery);
     if (work) {
       // Never put uploaded configuration, pasted manifests or unparsed user clauses in history.
@@ -379,6 +480,8 @@ export default function AssistantView({ fromEditor, workspace, setWorkspace, bat
   const issueCount = evaluation.result.issues.filter((issue) => assistantHasBlockingErrors([issue])).length;
   const pendingCount = evaluation.result.issues.filter((issue) => assistantHasReviewGates([issue])).length;
   const batchIssues = batchResult?.result.issues ?? [];
+  const reviewIssues = activeIssues.filter(issue => issue.severity === 'warning' ||
+    assistantHasBlockingErrors([issue]) || assistantHasReviewGates([issue]));
   const previewFiles = delivery && !pending ? delivery.files.map(file=>({file:file.name,title:file.name,cli:file.text,exportable:true})) : !showDesign ? [] : target === 'device' ? singleConfigs : batchPreviewFiles;
   const previewBlocked = showDesign && (target === 'device' ? singleBlocked : batchBlocked);
 
@@ -442,7 +545,7 @@ export default function AssistantView({ fromEditor, workspace, setWorkspace, bat
             {pending && <div className="assistant-thinking" role="status"><span /> Đang phân tích thiết kế và kiểm tra danh mục…</div>}
           </div>
           <form className="assistant-composer" onSubmit={(event) => void send(event)}>
-            <div className="assistant-evidence">
+            {!observation && <div className="assistant-evidence">
               <input type="file" hidden ref={attachmentPicker} multiple aria-label="Tệp cấu hình và planning" accept=".txt,.conf,.cfg,.log,.cli,.json,.md,.tsv,.xlsx,.docx" onChange={event=>{
                 const files=Array.from(event.currentTarget.files??[]);event.currentTarget.value='';void attachFiles(files);
               }}/>
@@ -453,15 +556,25 @@ export default function AssistantView({ fromEditor, workspace, setWorkspace, bat
                   setProgress(p => ({ ...p, delivery: { ...p.delivery, title: 'Tệp vừa thay đổi', summary: 'Gửi yêu cầu để đối chiếu lại nguồn.', files: [] } }));
                 }}>{file.name} ×</button>)}
               {(attachments.length>0 || fileProblem || delivery) && <button type="button" disabled={busy} onClick={resetLocalJob}>Kết thúc tác vụ cục bộ</button>}
-            </div>
-            {requestError && <p className="assistant-error" role="alert">{requestError}</p>}
-            <textarea ref={inputRef} value={input} onChange={(event) => setInput(event.target.value)}
-              onKeyDown={(event) => { if (event.key === 'Enter' && !event.shiftKey && !event.nativeEvent.isComposing) { event.preventDefault(); void send(); } }}
-              placeholder={hasDesign ? "Mô tả thay đổi tiếp theo…" : "Ví dụ: Tạo baseline FortiGate 201G, FortiOS 7.6.7, hostname FW-LAB, timeout 10 phút."}
-              rows={3} maxLength={8_000} aria-label="Mô tả thiết kế mạng" disabled={!storageReady || busy} />
+            </div>}
+            {requestError && !observation && <p className="assistant-error" role="alert">{requestError}</p>}
+            {observation && <div className="assistant-capture-heading">
+              <label htmlFor="assistant-message">{observation.label}</label>
+              <button type="button" className="text-button" onClick={cancelObservation}>Hủy dán console</button>
+            </div>}
+            {consoleStatus && <p className={observation ? 'assistant-error' : 'assistant-console-status'} role={observation ? 'alert' : 'status'}>{consoleStatus}</p>}
+            <textarea id="assistant-message" ref={inputRef} value={observation ? consoleInput : input}
+              onChange={(event) => observation ? setConsoleInput(event.target.value) : setInput(event.target.value)}
+              onKeyDown={(event) => { if (!observation && event.key === 'Enter' && !event.shiftKey && !event.nativeEvent.isComposing) { event.preventDefault(); void send(); } }}
+              placeholder={observation ? 'Dán đầy đủ kết quả từ console…' : hasDesign ? 'Mô tả thay đổi tiếp theo…' : 'Ví dụ: Tạo baseline FortiGate 201G, FortiOS 7.6.7, hostname FW-LAB, timeout 10 phút.'}
+              rows={3} maxLength={observation ? observation.maxLength + 1 : 8_000}
+              autoComplete="off" spellCheck={!observation}
+              aria-label={observation ? 'Dán kết quả console' : 'Mô tả thiết kế mạng'} disabled={!storageReady || busy} />
             <div className="assistant-composer-footer">
-              <span>{location.protocol === 'file:' ? 'Xử lý trên trình duyệt. Dùng bản trực tuyến cho thiết kế tự do, HA và switch hàng loạt.' : 'Baseline cơ bản xử lý trên máy. Chat trực tuyến gửi mô tả và thông số thiết kế, gồm hostname và IP, đến DeepSeek. Chỉ nhập dữ liệu được phép chia sẻ.'}</span>
-              <button type="submit" className="button primary" disabled={busy || fileProblem || !storageReady || (!input.trim() && !attachments.length)}>{pending ? 'Đang xử lý…' : 'Tạo / cập nhật CLI'}</button>
+              <span>{observation ? 'Kết quả console được đọc trên trình duyệt.' : location.protocol === 'file:' ? 'Xử lý trên trình duyệt. Dùng bản trực tuyến cho thiết kế tự do, HA và switch hàng loạt.' : 'Baseline cơ bản xử lý trên máy. Chat trực tuyến gửi mô tả và thông số thiết kế, gồm hostname và IP, đến DeepSeek. Chỉ nhập dữ liệu được phép chia sẻ.'}</span>
+              <button type="submit" className="button primary" disabled={busy || !storageReady || (observation ? !consoleInput.trim() : fileProblem || (!input.trim() && !attachments.length))}>
+                {pending ? 'Đang xử lý…' : observation ? 'Đọc kết quả' : 'Tạo / cập nhật CLI'}
+              </button>
             </div>
           </form>
           {storageError && <p className="assistant-storage-error" role="status">{storageError}</p>}
@@ -475,7 +588,30 @@ export default function AssistantView({ fromEditor, workspace, setWorkspace, bat
                 : `${batchTemplate?.name ?? 'Chưa có mẫu'} · ${batch.devices.length} thiết bị trong đợt`}</p></div>
             <span className="preview-count">{previewFiles.length} {delivery?'tệp':'khối CLI'}</span>
           </div>
+          {canReview && <div className="assistant-review-tabs" role="group" aria-label="Chế độ xem cấu hình">
+            <button type="button" aria-pressed={!showReview} onClick={closeReview}>CLI</button>
+            <button type="button" aria-pressed={showReview} onClick={() => { if (!review) openReview(); }}>Rà soát</button>
+          </div>}
           <div className="preview-body assistant-preview-body">
+            {showReview && review ? <div className="assistant-review-panel">
+              {reviewIssues.length > 0 && <details className="assistant-review-list">
+                <summary>Kết quả kiểm tra ({reviewIssues.length})</summary>
+                <ul>{reviewIssues.map((issue, index) => <li key={`${issue.path}-${index}`}>
+                  <button type="button" className="text-button" onClick={() => {
+                    if (issue.path.startsWith('batch.')) void openBatch();
+                    else openReview(issue);
+                  }}>{issue.message}</button>
+                </li>)}</ul>
+              </details>}
+              <AssistantObservationContext.Provider value={startObservation}>
+                {target === 'device' && <App key={review.revision} embeddedReview startAtIssue={review.issue}
+                  workspace={workspace} onWorkspaceChange={updateReviewWorkspace} />}
+                {target === 'switch-batch' && batchWorkspace && batchActive && batchResult && <App key={`${batchActive.id}-${review.revision}`}
+                  embeddedReview workspace={batchWorkspace} onWorkspaceChange={updateBatchWorkspace}
+                  editor={{ kind: 'device', title: batchActive.hostname, onBack: closeReview, initialIssue: review.issue,
+                    preview: { project: batchResult.resolved, result: batchResult.result }, openBatchIssue: () => void openBatch() }} />}
+              </AssistantObservationContext.Provider>
+            </div> : <>
             {delivery && <div className="assistant-delivery">
               <p>{delivery.summary}</p>
               {Boolean(delivery.files.length) && <button type="button" className="button secondary" disabled={busy} onClick={exportDelivery}>Tải gói kỹ thuật ZIP</button>}
@@ -500,8 +636,8 @@ export default function AssistantView({ fromEditor, workspace, setWorkspace, bat
             {previewBlocked && <div className="assistant-preview-alert" role="status">
               <strong>{target === 'device' ? `${issueCount} mục cần sửa` : 'Switch chưa sẵn sàng xuất'}</strong>
               <ul>{issueText(target === 'device' ? evaluation.result.issues : batchIssues).map((item, index) => <li key={`${index}-${item}`}>{item}</li>)}</ul>
-              <button type="button" onClick={() => target === 'device' ? void openWizard() : void openBatch()}>
-                Mở phần cấu hình chi tiết →
+              <button type="button" onClick={() => openReview(activeIssues.find(issue => assistantHasBlockingErrors([issue])))}>
+                Mở mục cần sửa →
               </button>
             </div>}
             {delivery && !previewFiles.length ? null : !previewFiles.length ? <div className="preview-empty assistant-preview-empty">
@@ -512,6 +648,7 @@ export default function AssistantView({ fromEditor, workspace, setWorkspace, bat
               <p className="assistant-preview-footnote">Preview CLI vẫn sao chép được. Hoàn tất các mục rà soát trong checklist trước khi xuất tệp dùng chung.</p>}
             {showDesign && target === 'switch-batch' && !previewBlocked && (batchPending || assistantHasReviewGates(batchIssues)) &&
               <p className="assistant-preview-footnote">Preview CLI vẫn sao chép được. Xác nhận trạng thái từng switch trước khi xuất ZIP.</p>}
+            </>}
           </div>
         </aside>
       </ResizableWorkspace>

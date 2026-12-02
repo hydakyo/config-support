@@ -18,6 +18,20 @@ for (const path of candidates) if (await access(path).then(() => true, () => fal
 if (!executablePath) throw new Error('Set BROWSER_PATH to a local Chrome, Edge or Chromium executable.');
 
 const indexHtml = await readFile(resolve('dist/index.html'));
+const serialA = 'FG2KFTLAB0000001';
+const serialB = 'FG2KFTLAB0000002';
+const fgcpCapture = [
+  'FW-A (Primary) # get system status', 'Version: FortiGate-200F v7.6.7,build3704,260101 (GA.M)',
+  `Serial-Number: ${serialA}`, 'Hostname: FW-A', 'Operation Mode: NAT', 'Current virtual domain: root',
+  'Virtual domains status: 1 in NAT mode, 0 in TP mode', 'Virtual domain configuration: disable', 'Current HA mode: a-p, primary',
+  'FW-A (Primary) # get system ha status', 'HA Health Status: OK', 'Model: FortiGate-200F', 'Mode: HA A-P',
+  'Group Name: DC-HA', 'Group ID: 10', 'ses_pickup: enable', 'override: disable', 'Configuration Status:',
+  `  ${serialA}(updated 1 second ago): in-sync`, `  ${serialB}(updated 1 second ago): in-sync`, 'HBDEV stats:',
+  ...[serialA, serialB].flatMap(serial => [`  ${serial}(updated 1 second ago):`, '    ha: physical/1000full, up', '    port16: physical/1000full, up']),
+  'number of member: 2', `FW-A, ${serialA}, HA cluster index = 0`, `FW-B, ${serialB}, HA cluster index = 1`,
+  'number of vcluster: 1', 'vcluster 1: work 169.254.0.1', `Primary: ${serialA}, HA operating index = 0`,
+  `Secondary: ${serialB}, HA operating index = 1`, 'FW-A (Primary) #',
+].join('\n');
 let submitted;
 let accountScope = 'a'.repeat(64);
 let expiredSession = false;
@@ -92,7 +106,7 @@ try {
   page.on('request', (item) => { if (/^https?:/.test(item.url())) requests.push(item.url()); });
   await page.goto(url);
   assert.equal(await page.getByRole('link', { name: 'Đăng xuất', exact: true }).getAttribute('href'), '/cdn-cgi/access/logout');
-  await page.getByRole('heading', { name: 'Thiết kế mạng, nhận CLI ngay', exact: true }).waitFor();
+  await page.getByRole('heading', { name: /^Thiết kế mạng, nhận CLI ngay/ }).waitFor();
   async function send(text) {
     await page.getByLabel('Mô tả thiết kế mạng').fill(text);
     await page.getByRole('button', { name: 'Tạo / cập nhật CLI', exact: true }).click();
@@ -137,9 +151,42 @@ try {
   await page.getByRole('button', { name: 'Tải gói review ZIP' }).click();
   const archive = unzipSync(await readFile(await (await haDownload).path()));
   assert.ok(!Object.hasOwn(archive, '02-interfaces.cli'), 'HA shared output remains review-gated');
+  const callsBeforeReview = requests.filter(item => item.endsWith('/api/assistant/turn')).length;
+  await send('xem CLI node B');
+  await page.locator('[data-cli-file="02-ha-node-b.md"]').waitFor();
+  await send('xác minh Primary');
+  const embedded = page.getByRole('region', { name: 'Biểu mẫu rà soát' });
+  await embedded.getByLabel('Kết quả trạng thái FGCP', { exact: true }).waitFor();
+  await embedded.locator('form').filter({ has: page.getByLabel('Kết quả trạng thái FGCP', { exact: true }) })
+    .getByRole('button', { name: 'Dán kết quả qua chat', exact: true }).click();
+  const composer = page.getByLabel('Dán kết quả console', { exact: true });
+  await composer.fill(fgcpCapture.replace('Group ID: 10', 'Group ID: 99'));
+  await page.getByRole('button', { name: 'Đọc kết quả', exact: true }).click();
+  await page.locator('.assistant-composer [role=alert]').waitFor();
+  await composer.fill(fgcpCapture);
+  await page.getByRole('button', { name: 'Đọc kết quả', exact: true }).click();
+  await page.getByText('Đã đối chiếu kết quả console trên máy.', { exact: true }).waitFor();
+  await embedded.getByText('Primary FW-A', { exact: true }).waitFor();
+  assert.equal(requests.filter(item => item.endsWith('/api/assistant/turn')).length, callsBeforeReview, 'review sample and view commands stay local');
+  assert.equal(await page.locator('.assistant-message').filter({ hasText: serialA }).count(), 0, 'serial is absent from chat history');
+  const reviewedDownload = page.waitForEvent('download');
+  await send('xuất gói ZIP');
+  const reviewed = unzipSync(await readFile(await (await reviewedDownload).path()));
+  assert.ok(Object.hasOwn(reviewed, '03-ha-cluster-baseline.cli'), 'verified Primary unlocks the shared HA baseline');
   await send('Tạo hai switch C1000-24T-4G-L 15.2(7)E14, VLAN 20 USERS, cổng 1-12 access VLAN 20. SW-01 192.0.2.11/24, SW-02 192.0.2.12/24.');
   await page.getByLabel('Thiết bị xem trước').selectOption({ label: 'SW-02 · 192.0.2.12/24' });
   assert.match(await page.locator('.assistant-preview pre').allTextContents().then(parts => parts.join('\n')), /192\.0\.2\.12/);
+  await page.getByRole('button', { name: 'Rà soát', exact: true }).click();
+  const factory = embedded.getByLabel('Xác nhận cổng Catalyst 1000', { exact: true });
+  await factory.selectOption('yes');
+  await page.getByRole('button', { name: 'CLI', exact: true }).click();
+  await page.getByLabel('Thiết bị xem trước').selectOption({ label: 'SW-01 · 192.0.2.11/24' });
+  await page.getByRole('button', { name: 'Rà soát', exact: true }).click();
+  assert.notEqual(await factory.inputValue(), 'yes', 'confirming SW-02 does not also confirm SW-01');
+  await page.getByRole('button', { name: 'CLI', exact: true }).click();
+  await page.getByLabel('Thiết bị xem trước').selectOption({ label: 'SW-02 · 192.0.2.12/24' });
+  await page.getByRole('button', { name: 'Rà soát', exact: true }).click();
+  assert.equal(await factory.inputValue(), 'yes', 'SW-02 keeps its own confirmation');
   const lastOnline = submitted;
   await send('Tạo baseline FortiGate 201G, FortiOS 7.6.7, hostname FW-BACK.');
   assert.equal(await page.getByLabel('Thiết bị xem trước').count(), 0);

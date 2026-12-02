@@ -96,6 +96,47 @@
 
 .assistant-review-download { display: flex; justify-content: flex-end; margin-bottom: 8px; }
 .assistant-review-download .button { min-height: 32px; font-size: .75rem; }
+.assistant-review-tabs {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  padding-inline: 10px;
+  border-bottom: 1px solid #30425c;
+}
+.assistant-review-tabs button {
+  padding: 8px 12px;
+  color: #ccd9ea;
+  background: transparent;
+  border: 0;
+  border-bottom: 2px solid transparent;
+  font-size: .78rem;
+  font-weight: 650;
+}
+.assistant-review-tabs button[aria-pressed="true"] { color: #fff; border-bottom-color: #93b6ff; }
+.assistant-review-panel {
+  min-width: 0;
+  color: #16253b;
+  background: white;
+  border-radius: 8px;
+}
+.assistant-review-list { padding: 10px 14px; border-bottom: 1px solid var(--border); font-size: .82rem; }
+.assistant-review-list summary { cursor: pointer; font-weight: 650; }
+.assistant-review-list ul { margin-block: 8px 0; padding-inline-start: 18px; }
+.assistant-review-list button { margin-block: 3px; text-align: left; }
+.assistant-embedded-nav { display: flex; flex-wrap: wrap; gap: 5px; padding: 9px 10px; border-bottom: 1px solid var(--border); }
+.assistant-embedded-nav button {
+  padding: 5px 9px;
+  color: #263d5b;
+  background: #f3f6fa;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  font-size: .78rem;
+  font-weight: 650;
+}
+.assistant-embedded-nav button[aria-pressed="true"] { color: #184593; background: #e8efff; border-color: #9cb8f0; }
+.assistant-embedded-editor > .step-content { padding: 14px; overflow: visible; }
+.assistant-capture-heading { display: flex; align-items: baseline; justify-content: space-between; gap: 8px; margin-bottom: 6px; font-size: .78rem; font-weight: 650; }
+.assistant-console-status { margin-bottom: 6px; color: #165e41; font-size: .77rem; }
 .assistant-evidence {display:flex;align-items:center;gap:6px;flex-wrap:wrap;margin-bottom:6px}
 .assistant-evidence button {background:transparent;color:inherit;border:1px solid #9caec0;border-radius:5px;padding:4px 8px;font:inherit;font-size:.78rem;cursor:pointer}
 .assistant-evidence span {font-size:.77rem;overflow-wrap:anywhere}

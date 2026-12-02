@@ -6,7 +6,7 @@ import { readBranchCli, requireBranchFields } from './assistantServiceReadback.t
 
 // Work only with gateway addresses in the validated topology. A switch SVI or a
 // second router in the same subnet does not prove the actual gateway of an endpoint.
-export function compileNetworkServices(intent: NetworkIntent, device: DeviceCatalogEntry, project: ProjectInput, interfaceCli: string) {
+export function compileNetworkServices(intent: NetworkIntent, device: DeviceCatalogEntry, project: ProjectInput, interfaceCli: string, primaryHost?: string) {
   const host = project.device.hostname;
   const requests = intent.services?.filter(item => item.firewall === host) ?? [];
   const routes = intent.staticRoutes?.filter(item => item.host === host) ?? [];
@@ -97,12 +97,18 @@ export function compileNetworkServices(intent: NetworkIntent, device: DeviceCata
     const natCheck = flow.action === 'deny' ? 'chặn' : flow.nat ? 'SNAT dùng IP ' + uplink.cidr.split('/')[0] : 'NAT tắt, đối chiếu route trả về ở upstream';
     checks.push(`- ${host} · policy ${flow.id} · VLAN ${source.vlan} (${source.name}) → ${uplink.port} → ${flow.destination} · ${flow.service} · ${natCheck}.`);
   }
-  const result = compileFortiServices(device, host, lines.join('\n'), interfaces);
-  const exported = readBranchCli(result.files.find(f => f.name === host + '-services.cli')?.text ?? '');
+  const cluster = intent.ha.find(pair => pair.a === host);
+  const target = primaryHost ?? host;
+  const result = compileFortiServices(device, target, lines.join('\n'), interfaces,
+    cluster && { a: cluster.a, b: cluster.b, primary: primaryHost });
+  const exported = readBranchCli(result.files.find(f => f.name === target + '-services.cli')?.text ?? '');
   if ((exported.get('firewall policy')?.size ?? 0) !== requests.length + egress.length || (exported.get('router static')?.size ?? 0) !== routes.length)
     throw Error('Danh sách route hoặc policy trong CLI xuất khác thiết kế.');
   for (const fact of expected) requireBranchFields(exported, fact.table, fact.object, fact.fields);
-  const directory = 'devices/' + host + '/service/';
-  const files: ExportFile[] = result.files.map(f => ({ name: directory + f.name, text: f.text }));
+  const directory = cluster ? `clusters/${cluster.a}--${cluster.b}/${primaryHost ? 'primary-' + primaryHost + '/' : ''}service/`
+    : 'devices/' + host + '/service/';
+  const files: ExportFile[] = result.files.map(f => ({ ...f, name: directory + f.name,
+    ...(cluster && f.name.endsWith('.cli') && { detail: primaryHost ? `Dùng một lần trên Primary ${primaryHost} sau khi nạp interfaces và hoàn tất precheck.`
+      : `Route và policy dùng chung của ${cluster.a}/${cluster.b}. Nạp trên Primary sau khi xác minh và áp dụng interfaces.` }) }));
   return { files, checks };
 }

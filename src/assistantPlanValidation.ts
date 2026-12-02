@@ -6,9 +6,9 @@ const namedCredential = /(?:\b(?:psk(?:secret)?|pre[- ]shared[- ]key|api[-_ ]key
 const credentialKey = /^(?:password|passwd|secret|token|api[_-]?key|client[_-]?secret|private[_-]?key|psk(?:secret)?|community)$/i;
 const credentialText = /-----BEGIN [A-Z ]*PRIVATE KEY-----|\b(?:set\s+(?:admin-)?(?:password|passwd|secret|token|community|psksecret)|(?:password|passwd|secret|token|api[_ -]?key|private[_ -]?key|community)\s*[:=]|snmp-server\s+community|enable\s+secret|username\s+\S+\s+(?:privilege\s+\d+\s+)?(?:password|secret))\s*["']?[^\s"']+/i;
 
-export function looksLikeConfiguration(text: string) {
+export function looksLikeConfiguration(text: string, minimumCommandLines = 3) {
   if (credentialText.test(text) || namedCredential.test(text)) return true;
-  return text.split(/\r?\n/).filter((line) => commandLine.test(line)).length >= 3;
+  return text.split(/\r?\n/).filter((line) => commandLine.test(line)).length >= minimumCommandLines;
 }
 
 // Check free-text fields in drafts as well as the chat, including multiline adapter values.

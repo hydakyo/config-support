@@ -157,10 +157,11 @@ test('authorized assistant turn validates Cloudflare Access JWT and uses statele
     ACCESS_AUD: 'app-aud', ACCESS_ALLOWED_EMAILS: 'network@example.com', DEEPSEEK_API_KEY: 'test-secret',
     ASSISTANT_LIMIT_DB: { prepare: () => ({ bind: () => ({ first: async () => ({ allowed: 1 }) }) }) },
   };
-  const send = (content: string, context: Record<string, unknown> = { target: 'device' }) => assistantWorker.fetch(new Request('https://config.test/api/assistant/turn', {
+  const send = (content: string, context: Record<string, unknown> = { target: 'device' },
+    history: { role: 'user' | 'assistant'; content: string }[] = []) => assistantWorker.fetch(new Request('https://config.test/api/assistant/turn', {
     method: 'POST', headers: { origin: 'https://config.test', 'content-type': 'application/json',
       'cf-access-jwt-assertion': token },
-    body: encodeAssistantTurn([{ role: 'user', content }], context),
+    body: encodeAssistantTurn([...history, { role: 'user', content }], context),
   }), env);
   try {
     const response = await send('FortiGate 200F');
@@ -179,6 +180,20 @@ test('authorized assistant turn validates Cloudflare Access JWT and uses statele
     assert.ok(!String(providerBody?.instructions).includes('"target":"device"'));
     assert.deepEqual((providerBody?.tools as { type: string; name: string }[]).map(({ type, name }) => ({ type, name })),
       [{ type: 'function', name: 'lookup_device_catalog' }]);
+
+    const beforeAmendment = providerCalls;
+    const privateContext = { topologyContext: { amendment: true }, currentDesign: { hostname: 'LOCAL-DRAFT-ONLY' } };
+    const amendment = 'Đổi next-hop của route mặc định trên FW-A sang 203.0.113.3';
+    assert.equal((await send(amendment + '\nconfig firewall policy', privateContext)).status, 400);
+    assert.equal(providerCalls, beforeAmendment);
+    providerSequence = [{ status: 'completed', output: [message(JSON.stringify({
+      message: 'Đối chiếu lại next-hop.', clarifications: [], assumptions: [], workspacePatch: {}, topologyPlan: { evidence: [amendment] },
+    }))] }];
+    assert.equal((await send(amendment, privateContext, [{ role: 'user', content: 'LOCAL-HISTORY-ONLY' }])).status, 200);
+    const amendmentInput = providerBody?.input as { role: string; content: string }[];
+    assert.match(amendmentInput[0].content, /"amendment":true/);
+    assert.doesNotMatch(JSON.stringify(amendmentInput), /LOCAL-DRAFT-ONLY|LOCAL-HISTORY-ONLY/);
+    assert.deepEqual(amendmentInput.slice(1), [{ role: 'user', content: amendment }]);
 
     const catalogCall = (call_id: string, name = 'lookup_device_catalog') => ({ type: 'function_call', status: 'completed', call_id, name,
       arguments: { model: 'N9K-C93180YC-FX3', version: '10.4(8)M', topology: 'nexus-vpc', port: 'Ethernet1/49' } });

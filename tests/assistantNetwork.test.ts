@@ -3,6 +3,7 @@ import { test } from 'node:test';
 import { assistantNetworkExample as example, assistantNetworkHaExample as haExample, isAssistantNetworkInput, runAssistantNetwork as run, updateAssistantNetwork as update } from '../src/assistantNetwork.ts';
 import { createChangeBaseline } from '../src/assistantChangeRegistry.ts';
 import { readNetworkIntent } from '../src/assistantNetworkInput.ts';
+import { readBranchCli } from '../src/assistantServiceReadback.ts';
 
 const core = 'devices/CORE-A/02-interfaces.cli';
 const fw = 'devices/FW-A/02-interfaces.cli';
@@ -130,7 +131,7 @@ test('host-to-host change follows a unique trunk path and refuses ambiguous, acc
   assert.throws(() => update(withAccess,'Thêm VLAN 200 tên SERVER từ FW-A đến XX'), /hostname/);
 });
 
-test('a coupled FGCP and core plan stages only independently exported files until the Primary is proven', () => {
+test('a coupled FGCP and core plan previews nodes and shared CLI while withholding those files from the preparation ZIP', () => {
   const result = run(haExample);
   assert.equal(result.ready, false); assert.deepEqual(result.files, []);
   assert.equal(result.stage, 'ha-preparation');
@@ -139,6 +140,16 @@ test('a coupled FGCP and core plan stages only independently exported files unti
   assert.match(files.get(core)!, /interface Gi1\/0\/2/);
   assert.match(files.get('devices/FW-B/00-preflight-readonly.txt')!, /get system ha status/);
   assert.ok(![...files.keys()].some(k => k.includes('ha-node') || k.includes('cluster-baseline') || k === fw));
+  const previews = new Map(result.previewFiles?.map(file => [file.name, file]));
+  for (const [node, path] of [['FW-A', '01-ha-node-a.cli'], ['FW-B', '02-ha-node-b.cli']]) {
+    const preview = previews.get(`devices/${node}/${path}`)!;
+    assert.match(preview.steps?.[0]?.cli ?? '', new RegExp(`set hostname "${node}"`));
+    assert.match(preview.steps?.[1]?.cli ?? '', /set hbdev "ha" 150 "port16" 100/);
+    assert.doesNotMatch(preview.text, /set password/);
+  }
+  assert.match(previews.get('clusters/FW-A--FW-B/02-interfaces.cli')!.text, /set vlanid 20/);
+  assert.match(previews.get('clusters/FW-A--FW-B/03-ha-cluster-baseline.cli')!.text, /set admintimeout 5/);
+  assert.doesNotMatch(previews.get('clusters/FW-A--FW-B/03-ha-cluster-baseline.cli')!.text, /set hostname/);
   const reviewed = run(haExample, { input: haExample, hosts: result.factoryReviewHosts });
   assert.equal(reviewed.ready, false);
   assert.match(reviewed.stageFiles!.find(f => f.name === 'devices/FW-B/02-ha-node-b.md')!.text, /set hostname "FW-B"/);
@@ -151,19 +162,21 @@ test('a coupled FGCP and core plan stages only independently exported files unti
   }
 });
 
-function primaryCapture() {
-  const primary = 'FW-B(Primary) #';
+function primaryCapture(wanPorts: string[] = [], active: 'FW-A' | 'FW-B' = 'FW-B') {
+  const primary = active + '(Primary) #';
   const a = 'FG201GTST0000001', b = 'FG201GTST0000002';
+  const first = active === 'FW-A' ? a : b, second = active === 'FW-A' ? b : a;
   return [
     primary + ' get system status', 'Version: FortiGate-201G v7.6.7,build3704,260710 (GA.M)',
-    'Serial-Number: ' + b, 'Hostname: FW-B', 'Operation Mode: NAT', 'Current virtual domain: root',
+    'Serial-Number: ' + first, 'Hostname: ' + active, 'Operation Mode: NAT', 'Current virtual domain: root',
     'Virtual domains status: 1 in NAT mode, 0 in TP mode', 'Virtual domain configuration: disable', 'Current HA mode: a-p, primary',
     primary + ' get system ha status', 'HA Health Status: OK', 'Model: FortiGate-201G', 'Mode: HA A-P', 'Group Name: EDGE',
     'Group ID: 42', 'ses_pickup: enable', 'override: disable', 'Configuration Status:', a + ': in-sync', b + ': in-sync', 'HBDEV stats:',
     ...[a,b].flatMap(serial => [serial + ':', 'ha: physical/1000full, up', 'port16: physical/1000full, up']),
-    'number of member: 2', 'FW-A, ' + a + ', HA cluster index = 1', 'FW-B, ' + b + ', HA cluster index = 0',
-    'number of vcluster: 1', 'vcluster 1: work 169.254.0.2', 'Primary: ' + b + ', HA operating index = 0', 'Secondary: ' + a + ', HA operating index = 1',
-    primary + ' show system interface', 'config system interface', 'edit "port9"', 'set type physical', 'next', 'end',
+    'number of member: 2', 'FW-A, ' + a + ', HA cluster index = ' + (a === first ? 0 : 1), 'FW-B, ' + b + ', HA cluster index = ' + (b === first ? 0 : 1),
+    'number of vcluster: 1', 'vcluster 1: work 169.254.0.2', 'Primary: ' + first + ', HA operating index = 0', 'Secondary: ' + second + ', HA operating index = 1',
+    primary + ' show system interface', 'config system interface',
+    ...['port9', ...wanPorts].flatMap(port => [`edit "${port}"`, 'set type physical', 'next']), 'end',
     primary + ' show system virtual-switch', 'config system virtual-switch', 'end',
     primary + ' show system switch-interface', 'config system switch-interface', 'end',
     primary + ' show system dhcp server', 'config system dhcp server', 'end',
@@ -176,6 +189,7 @@ test('only matching current Primary evidence plus a separate port review release
   const pending = run(haExample, undefined, captures);
   assert.equal(pending.stage, 'ha-preparation', pending.summary);
   assert.deepEqual(pending.factoryReviewHosts, ['HA-PORTS:FW-B']);
+  assert.ok(!pending.previewFiles?.some(file => /ha-node|primary-FW-B/.test(file.name)));
   const reviewed = { input: haExample, hosts: pending.factoryReviewHosts, captures };
   const ready = run(haExample, reviewed, captures);
   assert.equal(ready.ready, true, ready.summary);
@@ -191,6 +205,72 @@ test('only matching current Primary evidence plus a separate port review release
     const result = run(haExample, reviewed, [{ ...captures[0], text: malformed }]);
     assert.equal(result.ready, false); assert.deepEqual(result.files, []); assert.ok(!result.stageFiles, 'Malformed capture: '+malformed.split('\n').filter(line=>!text.split('\n').includes(line)).join(','));
   }
+});
+
+const haWan = haExample + '\nWAN FW-A port19 203.0.113.2/29\nRoute FW-A 1 0.0.0.0/0 203.0.113.1 port19' +
+  '\nEgress FW-A 77 20 HTTPS 198.18.1.20/32 port19 accept on\nPermitOnly FW-A 90 HTTPS 192.0.2.55';
+const clusterDir = 'clusters/FW-A--FW-B/';
+
+test('FGCP WAN is one shared IPv4 design with both cables and services exported only for the reviewed Primary', () => {
+  const proposed = run(haWan);
+  assert.equal(proposed.stage, 'ha-preparation', proposed.summary);
+  const draft = new Map(proposed.previewFiles?.map(file => [file.name, file.text]));
+  assert.match(draft.get(clusterDir + '02-interfaces.cli')!, /edit "port19"[\s\S]*set ip 203\.0\.113\.2 255\.255\.255\.248/);
+  const proposedPolicy = readBranchCli(draft.get(clusterDir + 'service/FW-A-services.cli')!);
+  assert.equal(proposedPolicy.get('router static')?.get('1')?.get('gateway'), '203.0.113.1');
+  assert.equal(proposedPolicy.get('firewall policy')?.get('77')?.get('nat'), 'enable');
+  assert.equal(proposedPolicy.get('firewall policy')?.get('90')?.get('nat'), 'disable');
+  assert.ok(proposed.stageFiles?.every(file => !file.name.includes('/service/')));
+  const cabling = proposed.stageFiles?.find(file => file.name === '02-Cabling.md')?.text ?? '';
+  for (const host of ['FW-A', 'FW-B']) assert.ok(cabling.includes(`| ${host} | port19 | 203.0.113.2/29 | TBD | TBD | IP dùng chung FW-A/FW-B |`));
+
+  const captures = [{ host: 'FW-B', phase: 'primary' as const, text: primaryCapture(['port19']) }];
+  const pending = run(haWan, undefined, captures);
+  assert.deepEqual(pending.factoryReviewHosts, ['HA-PORTS:FW-B']);
+  assert.ok(pending.stageFiles?.every(file => !file.name.includes('/primary-') && !file.name.includes('/service/')));
+  const review = { input: haWan, hosts: pending.factoryReviewHosts, captures };
+  const final = run(haWan, review, captures);
+  assert.equal(final.ready, true, final.summary);
+  const files = new Map(final.files.map(file => [file.name, file.text]));
+  const active = clusterDir + 'primary-FW-B/';
+  assert.deepEqual([...files.keys()].filter(name => name.endsWith('-services.cli')), [active + 'service/FW-B-services.cli']);
+  assert.equal(files.get(active + 'service/FW-B-services.cli'), draft.get(clusterDir + 'service/FW-A-services.cli'));
+  assert.match(files.get(active + 'service/00-Precheck.md')!, /Primary phải còn là FW-B/);
+  assert.match(files.get(active + 'service/06-Rollback.md')!, /delete 77[\s\S]*config router static[\s\S]*delete 1/);
+  assert.ok(files.get('03-Implementation.md')?.includes(active + 'service/FW-B-services.cli'));
+  assert.ok(files.get('06-Rollback.md')?.includes(active + 'service/06-Rollback.md'));
+  const manifest = JSON.parse(files.get('manifest.json')!);
+  assert.equal(manifest.uplinks.length, 1);
+  assert.equal(manifest.clusters[0].primary, 'FW-B');
+  assert.ok(manifest.devices.filter((node: { hostname: string }) => node.hostname.startsWith('FW-'))
+    .every((node: { ports: string[] }) => node.ports.includes('port19')));
+
+  const switched = [{ host: 'FW-A', phase: 'primary' as const, text: primaryCapture(['port19'], 'FW-A') }];
+  const switchedDraft = run(haWan, review, switched);
+  assert.deepEqual(switchedDraft.factoryReviewHosts, ['HA-PORTS:FW-A']);
+  assert.ok(switchedDraft.stageFiles?.every(file => !file.name.includes('/service/')));
+  const switchedFinal = run(haWan, { input: haWan, hosts: switchedDraft.factoryReviewHosts, captures: switched }, switched);
+  assert.deepEqual(switchedFinal.files.filter(file => file.name.endsWith('-services.cli')).map(file => file.name),
+    [clusterDir + 'primary-FW-A/service/FW-A-services.cli']);
+});
+
+test('FGCP WAN rejects node-specific edits, reserved links, missing WAN evidence and policy/route conflicts', () => {
+  for (const [input, expected] of [
+    [haWan.replace('WAN FW-A', 'WAN FW-B'), /node đại diện FW-A/],
+    [haWan.replaceAll('port19', 'port16'), /đang là heartbeat/],
+    [haWan.replaceAll('port19', 'port9'), /Cổng WAN.*đã dùng/],
+    [haWan.replace('203.0.113.1 port19', '203.0.114.1 port19'), /Gateway phải là host khác trên subnet/],
+    [haWan + '\nWAN FW-A port20 203.0.113.10/29\nRoute FW-A 5 198.18.1.20/32 203.0.113.9 port20', /chọn route 5 qua port20/],
+  ] as const) {
+    const result = run(input);
+    assert.match(result.summary, expected);
+    assert.deepEqual(result.files, []);
+    assert.equal(result.previewFiles, undefined);
+  }
+  const noWan = [{ host: 'FW-B', phase: 'primary' as const, text: primaryCapture() }];
+  const missing = run(haWan, { input: haWan, hosts: ['HA-PORTS:FW-B'], captures: noWan }, noWan);
+  assert.match(missing.summary, /đầy đủ interface vật lý/);
+  assert.deepEqual(missing.files, []);
 });
 
 test('versioned project baselines reach the real shared HA renderer and keep the project and locked-field boundaries', () => {

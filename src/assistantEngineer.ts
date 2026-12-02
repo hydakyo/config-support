@@ -6,16 +6,18 @@ import { evaluateWorkspace } from './evaluateWorkspace.ts';
 import { groundedFortiHaPlan, localFortiGatePlan } from './assistantLocal.ts';
 import { assistantJobBoundary, assistantMessagesForTurns, assistantNarrowPrefix, requestedAssistantHostname } from './assistantConversation.ts';
 import { findAssistantModelHints } from './assistantCatalog.ts';
+import { matchAssistantEvidence } from './assistantEvidence.ts';
 import { localStackIntent, localSwitchIntent } from './assistantSwitchIntent.ts';
 import { applyBatchRangeToPlan, declaredSwitchBatchCount, localBatchRangePlan, readAssistantBatchRange } from './assistantBatchIntent.ts';
 import { checkPlanTarget, normalizeRequest, requestedScope, resolveAssistantDevice } from './assistantIntent.ts';
 import { groundedNetworkChat, localNetworkChat, networkChatScopeIssue, requestedNetworkChat } from './assistantNetworkChat.ts';
+import { updateAssistantNetwork } from './assistantNetwork.ts';
 import { checkAssistantTopologyPlan, resolveAssistantTopology } from './assistantTopologyIntent.ts';
 import { checkAssistantVniPlan, localNexusVniPlan, readAssistantVniRequest, requestsVni, unsupportedVniScope } from './assistantVxlanIntent.ts';
 import { compileRoutingPlan, requestedRoutingProtocol, routingFeatureLabels, routingLanguageHold } from './assistantRoutingPlanner.ts';
 import { routingAdapterIssue } from './assistantRoutingIntent.ts';
 import { sameDeviceTarget } from './deviceIdentity.ts';
-import { readAssistantPlan, containsConfigurationText } from './assistantPlanValidation.ts';
+import { readAssistantPlan, containsConfigurationText, looksLikeConfiguration } from './assistantPlanValidation.ts';
 import { checkAssistantDesignFacts, checkAssistantNetworkIntent, checkCompiledVlanCoverage, checkFortiRowAssignments } from './assistantDesignFacts.ts';
 import { buildAssistantContext, applyAssistantWorkspacePatch, applyAssistantSwitchBatchPatch, assistantHasBlockingErrors } from './assistantPatch.ts';
 import { encodeAssistantTurn } from './assistantTurn.ts';
@@ -40,8 +42,9 @@ export type AssistantTurnResult = {
   message: string; steps: AssistantToolStep[];
 };
 type RequestPlan = (messages: AssistantMessage[], context: ReturnType<typeof buildAssistantContext>) => Promise<AssistantPlan>;
+type RequestAmendment = (messages: AssistantMessage[], context: { topologyContext: { amendment: true } }) => Promise<AssistantPlan>;
 
-async function hostedPlan(messages: AssistantMessage[], context: ReturnType<typeof buildAssistantContext>) {
+async function hostedPlan(messages: AssistantMessage[], context: unknown) {
   const response = await fetchAssistantApi('/api/assistant/turn', {
     method: 'POST', headers: { 'content-type': 'application/json', accept: 'application/json' },
     body: encodeAssistantTurn(messages, context),
@@ -51,6 +54,31 @@ async function hostedPlan(messages: AssistantMessage[], context: ReturnType<type
   const plan = readAssistantPlan(payload?.plan);
   if (!plan) throw new Error('Dịch vụ trả về thiết kế không hợp lệ. Bản nháp trước vẫn được giữ.');
   return plan;
+}
+
+export function requestedTopologyAmendment(text: string) {
+  const words = normalizeRequest(text);
+  return /\b(?:doi|sua|cap nhat|chinh|thay|chuyen|them|bo sung|gan|dat|bat|tat)\b/.test(words) &&
+    /\b(?:route|tuyen|policy|vlan|wan|nat|cong|gateway|next[- ]hop)\b/.test(words) && !looksLikeConfiguration(text, 1);
+}
+
+export async function interpretTopologyAmendment(source: string, message: AssistantMessage, requestPlan: RequestAmendment = hostedPlan) {
+  const text = message.content;
+  if (message.role !== 'user' || message.localOnly || !requestedTopologyAmendment(text))
+    throw Error('Ghi tên đối tượng và giá trị cần sửa trong topology.');
+  // The provider interprets just the new request. The manifest, prior chat,
+  // drafts, and attached console evidence stay inside the local compiler.
+  const plan = await requestPlan([message], { topologyContext: { amendment: true } });
+  if (!plan.topologyPlan?.evidence.length || plan.topologyPlan.kind || plan.routingPlan || plan.switchBatchPatch || Object.keys(plan.workspacePatch).length) {
+    throw Error(plan.clarifications.join('\n') || 'Chưa trích được các thao tác sửa topology. Ghi đối tượng, thuộc tính và giá trị mới.');
+  }
+  const { excerpts, remaining } = matchAssistantEvidence([text], plan.topologyPlan.evidence);
+  const residue = normalizeRequest(remaining[0]).replace(
+    /\b(?:cap nhat ban nhap nay theo cac muc sau|sua thiet ke hien tai nhu sau|giu nguyen (?:cac |toan bo )?(?:phan|cau hinh) con lai|nho ban|giup (?:toi|minh)|lam on|hay|xin|nhe|dong thoi|sau do|tiep theo|va|roi)\b/g, '');
+  if (/[^\s,.!?:;–—-]/u.test(residue)) throw Error('Còn phần yêu cầu sửa chưa được đối chiếu. Hãy nêu riêng từng thao tác để giữ đủ phạm vi đã giao.');
+  const edited = updateAssistantNetwork(source, excerpts.map(({ literal }) => literal));
+  if (plan.clarifications.length) throw Error(plan.clarifications.join('\n'));
+  return edited;
 }
 
 function summary(plan: AssistantPlan) {

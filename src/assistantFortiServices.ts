@@ -65,9 +65,12 @@ export function supportsFortiServiceDesign(entry: DeviceCatalogEntry) {
   return entry.fortios && entry.version === '7.6.7' && entry.build === '3704' && !entry.cloudProvider && !entry.hypervisor;
 }
 
-/** Standalone greenfield, IPv4 unicast, root VDOM. Parse every source line before emitting any file. */
-export function compileFortiServices(entry: DeviceCatalogEntry, hostname: string, input: string, topologyInterfaces?: ReadonlyMap<string, string>) {
-  if (!validHostname(hostname) || !supportsFortiServiceDesign(entry)) throw new Error('Bộ sinh route và policy này hỗ trợ FortiGate vật lý standalone chạy FortiOS 7.6.7.');
+type FortiServiceCluster = { a: string; b: string; primary?: string };
+
+/** Greenfield IPv4 unicast in root VDOM, VRF 0. Parse every source line before emitting any file. */
+export function compileFortiServices(entry: DeviceCatalogEntry, hostname: string, input: string, topologyInterfaces?: ReadonlyMap<string, string>,
+  cluster?: FortiServiceCluster) {
+  if (!validHostname(hostname) || !supportsFortiServiceDesign(entry)) throw new Error('Bộ sinh route và policy này hỗ trợ FortiGate vật lý chạy FortiOS 7.6.7 build 3704.');
   const links = new Map<string, { ip: NonNullable<ReturnType<typeof parseCidr>>, source: Evidence }>();
   const addresses = new Map<string, Address>(), policies: Policy[] = [], routes: Route[] = [];
   const fail = (line: number, reason: string): never => { throw new Error('Dòng ' + line + ' · ' + reason); };
@@ -139,14 +142,23 @@ export function compileFortiServices(entry: DeviceCatalogEntry, hostname: string
     section('router static', routes.toReversed().map(r => ['delete ' + r.id])),
     section('firewall address', [...addresses.keys()].reverse().map(name => ['delete ' + quoted(name)])),
   ].join('\n').trim();
+  const deployment = cluster ? `Cụm FGCP A/P mới ${cluster.a}/${cluster.b}. Thực hiện trên Primary đã xác minh.` : 'Thiết bị mới, standalone.';
+  const primaryCheck = cluster?.primary ? [`Đọc lại trạng thái HA trước khi nạp. Primary phải còn là ${cluster.primary} và hai node in-sync. Nếu đổi vai trò, đọc lại console trong Assistant và xuất gói theo Primary mới.`] : [];
+  const clusterCheck = cluster ? ['Kiểm tra hai node in-sync và đối chiếu route, policy, địa chỉ SNAT sau khi chuyển vai trò có kiểm soát.'] : [];
   return {
     title: 'Route và firewall policy · ' + hostname,
     summary: 'Đã kiểm tra ' + routes.length + ' static route, ' + addresses.size + ' address và ' + policies.length + ' policy. Các dòng Interface là điều kiện hiện trạng cần đối chiếu trước khi áp dụng.',
     files: [
-      { name: '00-Precheck.md', text: ['# ' + hostname + ' · FortiOS ' + entry.version + ' build ' + entry.build, 'Thiết bị mới, standalone, root VDOM, VRF 0, NAT/route và central NAT tắt. Các cổng hoạt động và bảng định tuyến thực khớp toàn bộ connected/static route đã khai báo. Dừng nếu có PBR, SD-WAN hay route khác tác động tới luồng. Sao lưu cấu hình. Dừng nếu tên, ID đã tồn tại, interface thuộc zone/SD-WAN, hoặc policy cũ che rule. So sánh trực tiếp từng IP/cổng với thiết kế.', ...[...links.values()].map(l => '- ' + l.source.body), 'Xác nhận chính sách chạy mọi thời điểm và ghi log toàn bộ traffic. Thay đổi route có thể chuyển hướng lưu lượng ngay.'].join('\n') },
+      { name: '00-Precheck.md', text: ['# ' + hostname + ' · FortiOS ' + entry.version + ' build ' + entry.build, deployment, ...primaryCheck,
+        'Xác nhận VDOM root, VRF 0, chế độ NAT/route và central NAT tắt. Đối chiếu connected route sau khi nạp interfaces và xác nhận các route hiện hữu. Dừng nếu có PBR, SD-WAN hay route khác tác động tới luồng. Sao lưu cấu hình.',
+        'Dùng show firewall address, show router static và show firewall policy để xác nhận tên object và ID còn trống. Dừng nếu interface thuộc zone/SD-WAN hoặc policy cũ che rule. So sánh trực tiếp từng IP/cổng với thiết kế.',
+        ...[...links.values()].map(l => '- ' + l.source.body), 'Xác nhận chính sách chạy mọi thời điểm và ghi log toàn bộ traffic. Thay đổi route có thể chuyển hướng lưu lượng ngay.'].join('\n') },
       { name: hostname + '-services.cli', text: sections.join('\n') },
-      { name: '05-Verification.md', text: ['Kiểm tra trạng thái trên đúng VDOM. Đối chiếu prefix/next-hop và thứ tự policy, kiểm tra log bằng traffic nghiệp vụ được duyệt.', 'show firewall address', 'show router static', 'get router info routing-table all', 'show firewall policy'].join('\n') },
-      { name: '06-Rollback.md', text: 'Chỉ khi pre-check xác nhận các đối tượng mới hoàn toàn, chưa có tham chiếu phát sinh. Gỡ policy trước route và address, sau đó đối chiếu bảng định tuyến với backup.\n\n```\n' + rollback + '\n```' },
+      { name: '05-Verification.md', text: ['Kiểm tra trạng thái trên đúng VDOM. Đối chiếu prefix/next-hop và thứ tự policy, kiểm tra log bằng traffic nghiệp vụ được duyệt.', ...clusterCheck,
+        'show firewall address', 'show router static', 'get router info routing-table all', 'show firewall policy'].join('\n') },
+      { name: '06-Rollback.md', text: [deployment, ...primaryCheck,
+        'Chỉ khi pre-check xác nhận các đối tượng mới hoàn toàn, chưa có tham chiếu phát sinh. Gỡ policy trước route và address, sau đó đối chiếu bảng định tuyến với backup.',
+        '', '```', rollback, '```'].join('\n') },
       { name: '07-Validation.md', text: ['# Ánh xạ yêu cầu', ...rows.map(r => r.line + ' · ' + r.body), ...paths, 'Đã kiểm tra catalog, ID, subnet, gateway, liên kết đối tượng, policy bị che và đường đi/về theo prefix cụ thể nhất trong mô hình. Trạng thái thiết bị thật cần xác minh theo pre-check.', ...sources].join('\n') },
     ],
   };

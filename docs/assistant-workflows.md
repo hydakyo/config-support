@@ -97,7 +97,15 @@ Assistant đối chiếu hai đầu link, port theo SKU, access/native/tagged VL
 
 Excel nhận bảng nhiều sheet theo các cột `hostname/model/firmware`, `vlan id/name`, `link id/host a/port a/host b/port b/mode/allowed vlans/native vlan` và `hostname/vlan id/cidr`. Có thể đổi thứ tự cột. Word nhận đoạn văn hoặc bảng chứa các bản ghi có cấu trúc trên. Khi tài liệu có sơ đồ nhúng, công thức, cột lạ hoặc dữ liệu chưa ánh xạ, dùng bảng giá trị thể hiện rõ các liên kết và kiểm tra thông báo trong chat.
 
-Để mở rộng ví dụ thành FortiGate HA, dùng mẫu **Cụm HA và Cisco Core**. Tên hai node, heartbeat, hai port đấu xuống core và IP dùng chung phải được khai báo rõ. Gói chuẩn bị HA trả các tệp đã đủ điều kiện ở từng giai đoạn. Nếu cần xác minh console, đính kèm `FW-A.prep.txt`, `FW-B.prep.txt` hoặc `FW-B.primary.txt` theo hostname và vai trò đang quan sát. Chỉ xác nhận sau khi thực sự kiểm tra các điều kiện được liệt kê. CLI dùng chung được đặt theo Primary đã xác minh.
+### Cụm FortiGate HA nối switch
+
+Dùng mẫu **Cụm HA và Cisco Core** hoặc mô tả cả hai firewall và từng link data đến switch. Khai báo IP và baseline dùng chung theo node đại diện. Ví dụ **“Ghép FW-A và FW-B thành HA A/P, group EDGE ID 42, heartbeat ha + port16, session pickup bật, priority 220/120”**.
+
+- **“Xem CLI FW-A”** và **“Xem CLI FW-B”** mở các khối chuẩn bị riêng cho từng node. **“Xem baseline FW-B”** và **“Xem interfaces FW-B”** mở các khối dùng chung của cụm để xem và sao chép.
+- Khi xuất gói, nhắn **“Xem điều kiện topology”**. Sau khi đối chiếu các mục đang chờ xác nhận, nhắn **“Tôi đã đối chiếu điều kiện topology”**. Nếu cần đọc cổng heartbeat trước khi ghép cụm, nhắn **“Đọc chuẩn bị FW-A”** để mở nhóm lệnh và ô dán kết quả của đúng node.
+- Khi cụm đã đồng bộ, nhắn **“Xác minh Primary FW-B”** nếu FW-B đang giữ vai trò Primary. Chạy nhóm lệnh chỉ đọc bên phải và dán kết quả vào ô chat. Assistant đối chiếu hostname, thành viên, heartbeat và các bảng cổng. Kết quả console thô được đọc trên trình duyệt. Sau khi xác nhận lại cổng, nhắn **“Xuất ZIP”** để tải cấu hình dùng chung trong thư mục của Primary đã xác minh. [Fortinet · FGCP](https://docs.fortinet.com/document/fortigate/7.6.7/administration-guide/62403/fgcp)
+
+Nếu đã có kết quả console trong tệp, dùng tên `FW-A.prep.txt`, `FW-B.prep.txt` hoặc `FW-B.primary.txt` theo hostname và vai trò quan sát rồi nhắn **“Kiểm tra cấu hình này”**.
 
 ## Route, policy và WAN
 
@@ -110,6 +118,22 @@ Có thể đưa WAN, route và policy vào cùng yêu cầu tạo topology cho c
 Assistant xuất cấu hình switch, baseline và interfaces của FortiGate kèm route, address object và policy WAN. Có thể khai nhiều policy cho một VLAN. Đích policy là IPv4 host hoặc prefix cụ thể. ID route và policy được cấp trong manifest thiết bị mới khi bỏ trống. Trình duyệt kiểm tra next-hop nằm cùng subnet, cổng WAN chưa dùng cho LAN và route cụ thể nhất khớp cổng ra ở từng policy. ZIP có precheck, kiểm chứng, rollback và bảng đấu nối. Các cổng upstream chưa khai báo hiện `TBD`.
 
 Nhắn **“Xem policy FW-A”** để mở CLI route và policy. Có thể dùng **“Đổi gateway route 1 trên FW-A thành 203.0.113.3”** hoặc **“Đổi đích policy 1 trên FW-A thành 198.18.1.23”** để sửa riêng đối tượng theo ID trong manifest. Khi gặp xung đột, Assistant giữ lại thiết kế đã chấp nhận để bạn sửa. Trong bảng topology, các dòng bổ sung tương ứng là `WAN FW-A port19 203.0.113.2/29`, `Route FW-A 1 0.0.0.0/0 203.0.113.1 port19` và `Egress FW-A 1 20 HTTPS 198.18.1.20/32 port19 accept on`.
+
+Với cụm FortiGate FGCP A/P vật lý chạy FortiOS 7.6.7 build 3704, dùng cùng câu WAN, route và policy trên node đại diện `FW-A`. IP WAN là địa chỉ dùng chung. Assistant kiểm tra cổng tương ứng trên cả hai node, loại xung đột với heartbeat hoặc cổng LAN và ghi riêng hai đầu cáp vào `02-Cabling.md`. Hai cổng WAN của cụm cần nối tới cùng segment Layer 2 của gateway upstream. [Fortinet · FGCP](https://docs.fortinet.com/document/fortigate/7.6.7/administration-guide/62403/fgcp)
+
+Nhắn **“Xem WAN FW-B”** hoặc **“Xem policy FW-B”** để kiểm tra CLI dùng chung trước khi xuất. Ví dụ khi `FW-B` được xác minh là Primary, tệp route/policy nằm trong `clusters/FW-A--FW-B/primary-FW-B/service/` cùng precheck, kiểm chứng và rollback. Đọc lại trạng thái Primary trước khi nạp theo thứ tự trong `03-Implementation.md`. Sau khi kiểm thử failover, đối chiếu lại next-hop, luồng được phép và địa chỉ nguồn sau SNAT.
+
+### Sửa nhiều mục của topology trong một lượt
+
+Khi thiết kế đang có policy 77 trên FW-A, có thể nhắn các thao tác trong cùng một tin nhắn.
+
+> Đổi next-hop của route mặc định trên FW-A sang 203.0.113.3. Policy 77 của FW-A đổi máy chủ đích sang 198.18.1.21. Bổ sung trên FW-A cho phép DNS từ VLAN 20 tới 198.18.1.53 qua port19 NAT bật policy 81.
+
+Assistant kiểm tra cổng ra, next-hop và policy trên kết quả cuối của lượt sửa. Có thể đổi cổng của route và policy cùng lúc nếu thiết kế cần chuyển WAN. Nếu có nhiều đối tượng khớp, ghi hostname và ID trong manifest. Khi một thao tác còn thiếu hoặc mâu thuẫn, Assistant giữ thiết kế đã chấp nhận. Nhắn **“Kiểm tra cấu hình này”** để xem lại gói theo thiết kế đó.
+
+Ví dụ với hai firewall cùng có default route, bạn nhắn **“Đổi next-hop của route mặc định”**, rồi trả lời **“FW-B”** và **“203.0.113.11”** khi được hỏi. Nếu cùng một hostname có nhiều route khớp, trả lời kèm ID, chẳng hạn **“FW-B / 1”**. Câu hỏi đang chờ và các câu trả lời đã chấp nhận được lưu trong cuộc trò chuyện. Nhắn **“Quay lại FW-B”** để tiếp tục thiết kế sau khi chuyển việc. Khi giá trị bị kiểm tra từ chối, bạn có thể gửi giá trị khác cho đúng đối tượng đã chọn.
+
+Trên bản trực tuyến, khi cần DeepSeek diễn giải câu sửa, Worker chỉ chuyển tin nhắn đang sửa và một cờ báo loại tác vụ. Topology, tệp planning và dữ liệu console được dùng tại chỗ để đối chiếu các trích dẫn và sinh CLI. [DeepSeek · Responses API](https://api-docs.deepseek.com/api/create-response/)
 
 Mẫu **SD-WAN** nhận zone, thành viên, gateway, address và rule chọn thứ tự đường truyền. Mẫu **VPN IKEv2** tạo hồ sơ Phase 1/2 với peer, proposal, nhóm DH/PFS và traffic selector. PSK được nhập trên console theo quy trình quản lý bí mật. Gói VPN xuất bản review Markdown.
 

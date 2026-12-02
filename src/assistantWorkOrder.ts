@@ -3,7 +3,10 @@ import { resolveNetworkWorkOrder } from './assistantNetworkRequest.ts';
 import { triageAssistantWorkOrder } from './assistantTriage.ts';
 import type { AssistantAttachment } from './assistantAttachments.ts';
 import { normalizeRequest, requestedScope, resolveAssistantDevice } from './assistantIntent.ts';
-import { runAssistantNetwork, isAssistantNetworkInput, updateAssistantNetwork } from './assistantNetwork.ts';
+import { runAssistantNetwork, isAssistantNetworkInput, TopologyAmendmentNeedsAnswer, TopologyAmendmentTextError, updateAssistantNetwork,
+  type PendingTopologyAmendment } from './assistantNetwork.ts';
+import { readEgressEditAnswer } from './assistantNetworkEgress.ts';
+import { looksLikeConfiguration } from './assistantPlanValidation.ts';
 import { requestedNetworkChat } from './assistantNetworkChat.ts';
 import { runAssistantChange, verifyChangeSnapshot, type ChangeVerification } from './assistantChange.ts';
 import { changePlatform, parseChangeAsIs, parseChangeTarget, type ChangeFacts, type ChangeValues, type ChangeKey } from './assistantChangeParser.ts';
@@ -15,7 +18,7 @@ import { compileFortiWan, isFortiWanIntent } from './assistantFortiWan.ts';
 import { amendPolicyEgress, compileFortiServices, isFortiServiceIntent } from './assistantFortiServices.ts';
 import { applyAssistantWorkspacePatch, assistantHasBlockingErrors } from './assistantPatch.ts';
 import { evaluateWorkspace } from './evaluateWorkspace.ts';
-import type { NetworkFactoryReview, NetworkHaCapture } from './assistantNetwork.ts';
+import type { NetworkFactoryReview, NetworkHaCapture, NetworkResult } from './assistantNetwork.ts';
 import type { WorkspaceDraft } from './draft.ts';
 import type { DeviceInput, ExportFile } from './model.ts';
 import { validHostname } from './validator.ts';
@@ -24,7 +27,7 @@ export interface LocalWorkResult {
   title: string;
   summary: string;
   files: ExportFile[];
-  previewFiles?: ExportFile[];
+  previewFiles?: NetworkResult['previewFiles'];
   topology?: string;
   continuation?: string;
   previousTarget?: ChangeValues;
@@ -34,6 +37,9 @@ export interface LocalWorkResult {
   routingNeedsInterpretation?: boolean;
   serviceOrder?: string;
   factoryReviewHosts?: string[];
+  topologyReviewed?: string[];
+  topologyNeedsInterpretation?: boolean;
+  topologyAmendment?: PendingTopologyAmendment;
 }
 const describe = (message: string): LocalWorkResult => ({ title: 'Dữ liệu cho yêu cầu', summary: message, files: [] });
 const sourceName = /(?:as[-_ ]?is|running|startup|backup|current|hien[-_ ]?trang)/;
@@ -50,9 +56,30 @@ const observationName = (phase: 'after' | 'rollback', name: string) => (phase ==
 export function followNetwork(source: string, instructions: string, review?: NetworkFactoryReview, captures: NetworkHaCapture[] = []): LocalWorkResult {
   const active = instructions ? resolveNetworkWorkOrder(source, instructions) ?? updateAssistantNetwork(source, instructions) : source;
   const result = runAssistantNetwork(active, review, captures);
-  return { title: result.stage ? 'Topology · gói chuẩn bị HA' : 'Topology · gói theo thiết bị', summary: result.summary,
-    files: result.ready ? result.files : result.stageFiles ?? [], previewFiles: result.previewFiles,
+  const files = result.ready ? result.files : result.stageFiles ?? [];
+  const exported = new Set(files.map(file => file.name));
+  const topologyReviewed = review?.input === active ? review.hosts.filter(host => !host.startsWith('HA-PORTS:')) : undefined;
+  const next = result.factoryReviewHosts.length ? '\nSau khi hoàn tất các mục đang chờ xác nhận, nhắn “Tôi đã đối chiếu điều kiện topology”.'
+    : result.stage ? '\nKhi cụm đã đồng bộ, nhắn “Xác minh Primary <hostname>” để xem lệnh đọc và dán kết quả từ Primary.' : '';
+  return { title: result.stage ? 'Topology · gói chuẩn bị HA' : 'Topology · gói theo thiết bị', summary: result.summary + next,
+    files, previewFiles: result.previewFiles?.filter(file => !exported.has(file.name)), topologyReviewed,
     topology: result.ready || result.stage || result.factoryReviewHosts.length ? active : undefined, factoryReviewHosts: result.factoryReviewHosts };
+}
+
+export function holdTopologyAmendment(previous: LocalWorkResult, error: unknown): LocalWorkResult | undefined {
+  if (!previous.topology || !(error instanceof TopologyAmendmentNeedsAnswer) ||
+      error.amendment.orders.some(order => looksLikeConfiguration(order, 1))) return;
+  return { ...previous, title: 'Topology · chờ bổ sung', summary: error.message, files: [], previewFiles: undefined,
+    factoryReviewHosts: undefined, topologyNeedsInterpretation: false, topologyAmendment: error.amendment };
+}
+
+export function deliverTopologyAmendment(source: string, previous: LocalWorkResult, attachments: readonly AssistantAttachment[], draft: WorkspaceDraft) {
+  const review = source === previous.topology && previous.topologyReviewed?.length
+    ? { input: source, hosts: previous.topologyReviewed } : undefined;
+  const result = runLocalWorkOrder('Kiểm tra cấu hình này', attachments, draft, false, source, review);
+  if (!result || (!result.files.length && !result.previewFiles?.length))
+    throw Error(result?.summary ?? 'Chưa biên dịch được topology vừa sửa.');
+  return result;
 }
 function keyParts(spec: string) {
   const match = /^([\p{L}\p{N}][\p{L}\p{N} ._-]{0,63})@([\w.-]{1,32})$/u.exec(spec.trim());
@@ -194,6 +221,21 @@ export function runLocalConversationTurn(raw: string, attachments: readonly Assi
     /^(?:brownfield|compliance|doi chieu|greenfield|thiet bi moi|luu baseline|danh sach baseline|topology|migration|di tru)\b/.test(folded) ||
     Boolean(triageAssistantWorkOrder(raw, attachments)));
   const prior = fresh ? undefined : previous;
+  const amendment = prior?.topologyAmendment;
+  if (prior?.topology && amendment && !readCurrent && !verify) {
+    const answer = readEgressEditAnswer(amendment.question, raw);
+    if (answer === null) return { ...prior, summary: 'Câu trả lời chưa khớp. ' + amendment.prompt, topologyNeedsInterpretation: false };
+    if (answer) {
+      const answers = [...amendment.answers.filter(existing => existing.kind !== answer.kind || existing.key !== answer.key), answer];
+      try {
+        const source = updateAssistantNetwork(prior.topology, amendment.orders, undefined, answers);
+        return deliverTopologyAmendment(source, prior, attachments, draft);
+      } catch (error) {
+        return holdTopologyAmendment(prior, error) ?? { ...prior, topologyNeedsInterpretation: false,
+          summary: [error instanceof Error ? error.message : 'Chưa kiểm tra được câu trả lời.', amendment.prompt].join('\n') };
+      }
+    }
+  }
   try {
     if (verify) {
       const result = runLocalWorkOrder(raw, attachments, draft, bound, undefined, undefined, undefined, prior?.verification)!;
@@ -201,11 +243,16 @@ export function runLocalConversationTurn(raw: string, attachments: readonly Assi
     }
     const scoped = prior?.continuation ? prior.continuation + (readCurrent ? '' : '\n' + raw)
       : (readCurrent ? prior?.serviceOrder ?? prior?.routingOrder ?? prior?.routingReview ?? raw : raw);
+    const topologyReview = prior?.topology && prior.topologyReviewed?.length
+      ? { input: prior.topology, hosts: prior.topologyReviewed } : undefined;
     return runLocalWorkOrder(continueLocalOrder(scoped, prior), attachments, draft, bound, prior?.topology,
-      undefined, prior?.previousTarget, prior?.verification);
+      topologyReview, prior?.previousTarget, prior?.verification);
   } catch (error) {
+    const held = prior && holdTopologyAmendment(prior, error);
+    if (held) return held;
     return { ...prior, title: 'Cần bổ sung dữ liệu', summary: error instanceof Error ? error.message : 'Chưa thể hoàn tất yêu cầu cục bộ.', files: [],
-      previewFiles: undefined, routingNeedsInterpretation: error instanceof RoutingTextError };
+      previewFiles: undefined, factoryReviewHosts: undefined, routingNeedsInterpretation: error instanceof RoutingTextError,
+      topologyNeedsInterpretation: Boolean(prior?.topology && error instanceof TopologyAmendmentTextError) };
   }
 }
 
@@ -241,7 +288,7 @@ export function runLocalWorkOrder(input: string, attachments: readonly Assistant
   if (inlineTopology || topologyFiles.length || captures.length || previousTopology || reload) {
     if (topologyFiles.length + captures.length !== attachments.length) throw Error('Tệp đi kèm topology chưa được ánh xạ. Dùng bảng IP/Link hoặc HOST.prep.txt/HOST.primary.txt.');
     if (topologyFiles.length > 1 && topologyFiles.some(f => f.text.startsWith('{'))) throw Error('Mỗi lần chỉ đọc một topology JSON. Nhiều bảng văn bản có thể được ghép theo hostname và mã link.');
-    if (inlineTopology && topologyFiles.length && !review) throw Error('Có hai nguồn topology. Giữ manifest trong chat hoặc trong tệp đính kèm.');
+    if (inlineTopology && topologyFiles.length && review?.input !== text) throw Error('Có hai nguồn topology. Giữ manifest trong chat hoặc trong tệp đính kèm.');
     const supplied = topologyFiles.map((f, i) => i ? f.text.trim().split(/\r?\n/).slice(1).join('\n') : f.text.trim()).join('\n');
     if (reload && !supplied) throw Error('Đính kèm planning muốn dùng để thay thế thiết kế hiện tại.');
     const source = inlineTopology ? text : (reload ? supplied : previousTopology || supplied);

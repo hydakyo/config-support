@@ -1,14 +1,19 @@
 import { supportsFortiGateHa, type FortiGateHaInput } from './deployment.ts';
-import { fgcpConsoleCommands, readFgcpConsoleImport } from './fgcpConsoleImport.ts';
+import { factoryFilename } from './factory.ts';
+import { fgcpConsoleCommands, fgcpConsoleMaxLength, readFgcpConsoleImport } from './fgcpConsoleImport.ts';
 import { stageFgcpConsoleProject } from './fgcpConsoleProject.ts';
 import { fgcpSelectedHardware, usesLegacyFgcpGuide } from './fgcpHardware.ts';
-import { fgcpHeartbeatPrepCommands, readFgcpHeartbeatPrep } from './fgcpHeartbeatPrep.ts';
+import { fgcpHeartbeatPrepCommands, fgcpHeartbeatPrepMaxLength, readFgcpHeartbeatPrep } from './fgcpHeartbeatPrep.ts';
+import { fgcpFortiLinkBaselineFile } from './fgcpFortiLink.ts';
+import { fgcpNodeFiles } from './fortigateHa.ts';
 import { generate } from './generate.ts';
-import type { DeviceCatalogEntry, ExportFile, ProjectInput } from './model.ts';
+import type { DeviceCatalogEntry, ExportFile, PreviewBlock, ProjectInput } from './model.ts';
+import { cleanupFilename } from './preflight.ts';
 import type { NetworkHaPair, NetworkIntent } from './assistantNetworkInput.ts';
 
 export interface NetworkHaCapture { host: string; phase: 'prep' | 'primary'; text: string }
 export interface NetworkFactoryReview { input: string; hosts: readonly string[]; captures?: readonly NetworkHaCapture[] }
+export type NetworkPreviewFile = ExportFile & Pick<PreviewBlock, 'steps'>;
 
 type Member = { device: DeviceCatalogEntry; ports: Set<string> };
 function refuse(message: string): never { throw new Error(message); }
@@ -45,9 +50,16 @@ function sameEvidence(saved: readonly NetworkHaCapture[] | undefined, actual: re
     value.host === capture.host && value.phase === capture.phase && value.text === capture.text));
 }
 
+export function networkHaCapturePlan(device: DeviceCatalogEntry, pair: NetworkHaPair, phase: NetworkHaCapture['phase']) {
+  return phase === 'prep'
+    ? { commands: fgcpHeartbeatPrepCommands(device, [pair.heartbeat1, pair.heartbeat2]), maxLength: fgcpHeartbeatPrepMaxLength }
+    : { commands: fgcpConsoleCommands(device.hardwareRevision), maxLength: fgcpConsoleMaxLength };
+}
+
 export function prepareNetworkHa(project: ProjectInput, device: DeviceCatalogEntry, pair: NetworkHaPair, includeBaseline: boolean,
   review: NetworkFactoryReview | undefined, captures: readonly NetworkHaCapture[]) {
   const guides: ExportFile[] = [], pending: string[] = [], reviews: string[] = [];
+  const previewFiles: NetworkPreviewFile[] = [];
   const prepKey = 'HA-PREP:' + pair.a + '+' + pair.b;
   const deployment: FortiGateHaInput = { kind: 'fortigate-ha', peerHostname: pair.b, groupName: pair.groupName, groupId: pair.groupId,
     sessionPickup: pair.sessionPickup, heartbeat1: pair.heartbeat1, heartbeat2: pair.heartbeat2,
@@ -96,13 +108,20 @@ export function prepareNetworkHa(project: ProjectInput, device: DeviceCatalogEnt
   if (blocking.some(issue => issue.path === 'deployment.haPrepReviewed')) reviews.push(prepKey);
   pending.push(...blocking.map(issue => `${pair.a}/${pair.b} · ${issue.message}`));
   const shared = result.files.find(f => f.name === '02-interfaces.cli');
-  const complete = Boolean(!blocking.length && primaryHost && result.verifiedFortiPrimary?.name === primaryHost && shared);
-  if (!complete && !pending.length) pending.push(`${pair.a}/${pair.b} · Chờ đối chiếu cổng và Primary trước khi xuất phần dùng chung.`);
+  const deliveryPrimary = !blocking.length && primaryHost && result.verifiedFortiPrimary?.name === primaryHost && shared ? primaryHost : undefined;
+  if (!deliveryPrimary && !pending.length) pending.push(`${pair.a}/${pair.b} · Chờ đối chiếu cổng và Primary trước khi xuất phần dùng chung.`);
   const readOnly = result.files.find(f => f.name === '00-preflight-readonly.txt');
-  for (const [host, filename] of [[pair.a, '01-ha-node-a.md'], [pair.b, '02-ha-node-b.md']]) {
+  const members = [pair.a, pair.b];
+  for (const [index, filename] of fgcpNodeFiles.entries()) {
+    const host = members[index];
     const file = result.files.find(f => f.name === filename);
     if (file) guides.push({ ...file, name: 'devices/' + host + '/' + filename });
     if (readOnly) guides.push({ ...readOnly, name: 'devices/' + host + '/' + readOnly.name });
+    const preview = result.previewBlocks.find(block => block.file === filename);
+    if (preview && !primaryHost) {
+      const { title, cli, detail, steps } = preview;
+      previewFiles.push({ name: 'devices/' + host + '/' + filename.replace(/\.md$/, '.cli'), text: cli, title, detail, steps });
+    }
   }
   const folder = 'clusters/' + pair.a + '--' + pair.b + '/';
   const checklist = result.files.find(f => f.name === 'review-checklist.md');
@@ -110,13 +129,22 @@ export function prepareNetworkHa(project: ProjectInput, device: DeviceCatalogEnt
   guides.push({ name: folder + 'evidence.md', text: [
     '# Bằng chứng FGCP', '', `Hai node ${pair.a} và ${pair.b}, group ${pair.groupName} (${pair.groupId}), heartbeat ${ports.join(', ')}.`,
     'Trước khi ghép, đối chiếu riêng hai thiết bị, chuẩn bị console, backup và giữ cáp rời. Khi bộ sinh yêu cầu transcript theo node, đính kèm HOST.prep.txt với các lệnh sau.', '',
-    ...fgcpHeartbeatPrepCommands(device, ports), '', 'Sau khi cụm in-sync, đính kèm HOST.primary.txt lấy từ đúng một console Primary theo thứ tự sau.', '',
-    ...fgcpConsoleCommands(device.hardwareRevision), '', ...(primaryHost ? [`Primary đọc được từ console: ${primaryHost}.`] : []), ...pending, '',
+    ...networkHaCapturePlan(device, pair, 'prep').commands, '', 'Sau khi cụm in-sync, đính kèm HOST.primary.txt lấy từ đúng một console Primary theo thứ tự sau.', '',
+    ...networkHaCapturePlan(device, pair, 'primary').commands, '', ...(primaryHost ? [`Primary đọc được từ console: ${primaryHost}.`] : []), ...pending, '',
   ].join('\n') });
-  if (complete) {
-    for (const file of result.files.filter(f => f.name === '02-interfaces.cli' || (includeBaseline && f.name === '03-ha-cluster-baseline.cli'))) {
-      guides.push({ ...file, name: folder + 'primary-' + primaryHost + '/' + file.name });
+  const isShared = (file: string) => [factoryFilename, cleanupFilename, '02-interfaces.cli'].includes(file) ||
+    (includeBaseline && file === fgcpFortiLinkBaselineFile);
+  if (deliveryPrimary) {
+    for (const file of result.files.filter(f => isShared(f.name))) {
+      const sharedFile = { ...file, name: folder + 'primary-' + deliveryPrimary + '/' + file.name };
+      guides.push(sharedFile);
+      previewFiles.push(sharedFile);
+    }
+  } else {
+    for (const { file, title, cli, detail } of result.previewBlocks.filter(block => isShared(block.file))) {
+      previewFiles.push({ name: folder + file, title, text: cli, detail });
     }
   }
-  return { files: guides, pending, reviews, primaryHost };
+  const interfaces = previewFiles.find(file => file.name.endsWith('/02-interfaces.cli'))?.text;
+  return { files: guides, previewFiles, pending, reviews, deliveryPrimary, interfaces };
 }

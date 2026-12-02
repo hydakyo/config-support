@@ -3,14 +3,16 @@ import { notifyAssistantLogout } from './assistantSession.ts';
 import { strToU8, zipSync, unzipSync } from 'fflate';
 import { parseAssistantBaselineInput } from './assistantBaselineInput';
 import { readAssistantAttachment, type AssistantAttachment } from './assistantAttachments';
-import { runLocalWorkOrder, runLocalConversationTurn, changeExample, type LocalWorkResult } from './assistantWorkOrder';
-import { assistantNetworkExample, assistantNetworkHaExample } from './assistantNetwork';
+import { runLocalWorkOrder, runLocalConversationTurn, deliverTopologyAmendment, holdTopologyAmendment, changeExample,
+  type LocalWorkResult } from './assistantWorkOrder';
+import { assistantNetworkExample, assistantNetworkHaExample, networkHaConsoleRead } from './assistantNetwork';
+import { readEgressEditAnswer } from './assistantNetworkEgress';
 import { assistantBranchExample, readNetworkIntent } from './assistantNetworkInput';
 import { fortiSdwanExample, fortiVpnExample } from './assistantFortiWan';
 import { routingExamples } from './assistantRoutingIntent';
 import { requestedRoutingProtocol } from './assistantRoutingPlanner';
 import { fortiServiceExample } from './assistantFortiServices';
-import { runAssistantDesignTurn } from './assistantEngineer';
+import { interpretTopologyAmendment, requestedTopologyAmendment, runAssistantDesignTurn } from './assistantEngineer';
 import App, { initialProject } from './App';
 import { AssistantObservationContext, type AssistantObservation } from './assistantObservation';
 import { normalizeRequest, requestedScope } from './assistantIntent';
@@ -32,6 +34,7 @@ import { exportSwitchBatch } from './switchFleetExport';
 import './assistant.css';
 
 type Target = 'device' | 'switch-batch';
+type TopologyObservation = NonNullable<ReturnType<typeof networkHaConsoleRead>>;
 type ConversationState = {
   id: string; messages: AssistantMessage[]; workspace: WorkspaceDraft;
   batch: SwitchBatchWorkspace; target: Target; progress: AssistantProgress;
@@ -145,7 +148,8 @@ export default function AssistantView({ fromEditor, workspace, setWorkspace, bat
   const [selectedFile, setSelectedFile] = useState('');
   const [selectedBatchId, setSelectedBatchId] = useState('');
   const [review, setReview] = useState<{ revision: number; issue?: Issue }>();
-  const [observation, setObservation] = useState<AssistantObservation>();
+  const [observation, setObservation] = useState<AssistantObservation | TopologyObservation>();
+  const topologyObservation = observation && 'host' in observation ? observation : undefined;
   const [consoleInput, setConsoleInput] = useState('');
   const [consoleStatus, setConsoleStatus] = useState('');
   const [exportState, setExportState] = useState('');
@@ -319,12 +323,14 @@ export default function AssistantView({ fromEditor, workspace, setWorkspace, bat
       const loaded = await Promise.all(files.map(readAssistantAttachment));
       setAttachments([...remaining,...loaded]);
       setProgress(p => ({ ...p, delivery: { ...p.delivery, title: 'Tệp vừa thay đổi', files: [],
+        previewFiles: undefined, factoryReviewHosts: undefined,
         summary: p.delivery?.topology
           ? 'Đang giữ thiết kế đã sửa. Để thay bằng planning đính kèm, nhắn “Nạp lại topology từ tệp đính kèm”.'
           : 'Gửi yêu cầu để đối chiếu với tệp vừa chọn.' } }));
     } catch (error) {
       setFileProblem(true);
-      setProgress(p=>({...p,delivery:{...p.delivery,title:'Chờ tệp hợp lệ',summary:'Kiểm tra thông báo ở ô nhập.',files:[]}}));
+      setProgress(p => ({ ...p, delivery: { ...p.delivery, title: 'Chờ tệp hợp lệ', summary: 'Kiểm tra thông báo ở ô nhập.',
+        files: [], previewFiles: undefined, factoryReviewHosts: undefined } }));
       setRequestError(error instanceof Error ? error.message : 'Không đọc được tệp.');
     } finally {setReadingFiles(false);}
   }
@@ -339,7 +345,7 @@ export default function AssistantView({ fromEditor, workspace, setWorkspace, bat
       {id:localId(),role:'user',content:label,localOnly:true,createdAt:Date.now()},
       {id:localId(),role:'assistant',content:result.summary,localOnly:true,createdAt:Date.now()}];
     const nextProgress = {deviceIdentified:job.progress.deviceIdentified,localDesign:job.progress.localDesign,trace:job.progress.trace,delivery:result};
-    setMessages(nextMessages); setProgress(nextProgress); setInput(''); setRequestError(''); setSelectedFile(''); setPending(true);
+    setMessages(nextMessages); setProgress(nextProgress); setInput(''); setRequestError(''); setConsoleStatus(''); setSelectedFile(''); setPending(true);
     try {if (job.id) await persist(job.id,nextMessages,job.workspace,job.batch,job.target,nextProgress);}
     finally {setPending(false);requestAnimationFrame(()=>inputRef.current?.focus());}
   }
@@ -366,12 +372,39 @@ export default function AssistantView({ fromEditor, workspace, setWorkspace, bat
     setReview(current => ({ issue, revision: (current?.revision ?? 0) + 1 }));
   }
 
-  function startObservation(source: AssistantObservation) {
+  function startObservation(source: AssistantObservation | TopologyObservation) {
     if (busy) return;
     setObservation(source);
     setConsoleInput('');
     setConsoleStatus('');
     requestAnimationFrame(() => inputRef.current?.focus());
+  }
+
+  function confirmTopologyReview() {
+    const source = delivery?.topology, pendingHosts = delivery?.factoryReviewHosts;
+    if (!source || !pendingHosts?.length || busy || fileProblem) return;
+    const hosts = [...new Set([...(delivery.topologyReviewed ?? []), ...pendingHosts])];
+    try {
+      const result = runLocalWorkOrder(source, attachments, workspace, false, undefined, { input: source, hosts });
+      if (result) void finishLocal(result, 'Tôi đã đối chiếu điều kiện topology.');
+    } catch (error) {
+      setRequestError(error instanceof Error ? error.message : 'Chưa thể xác nhận điều kiện topology.');
+    }
+  }
+
+  async function readTopologyObservation(plan: TopologyObservation, text: string) {
+    const hosts = plan.phase === 'primary' ? plan.members : [plan.host];
+    const replaced = new Set(hosts.flatMap(host => ['txt', 'log'].map(ext => `${host.toLowerCase()}.${plan.phase}.${ext}`)));
+    const name = `${plan.host}.${plan.phase}.txt`;
+    const updated = [...attachments.filter(file => !replaced.has(file.name.toLowerCase())), { name, text }];
+    const result = runLocalConversationTurn('Kiểm tra cấu hình này', updated, workspace, false, delivery);
+    if (!result) {
+      setConsoleStatus('Mở lại topology cần đối chiếu rồi thử lại.');
+      return;
+    }
+    setAttachments(updated);
+    cancelObservation();
+    await finishLocal(result, plan.phase === 'primary' ? `Đọc kết quả Primary của ${plan.host} trên máy.` : `Đọc kết quả chuẩn bị của ${plan.host} trên máy.`);
   }
 
   const updateReviewWorkspace: Dispatch<SetStateAction<WorkspaceDraft>> = useCallback(update => {
@@ -429,22 +462,50 @@ export default function AssistantView({ fromEditor, workspace, setWorkspace, bat
   function showRequestedPreview(raw: string) {
     const command = normalizeRequest(raw).replace(/[.!?]+$/, '').trim();
     const awaitingTopology = progress.networkChat && progress.networkChat.anchor === progress.pendingFrom;
-    if (awaitingTopology && /^(?:con thieu gi|thieu gi|(?:mo|xem|show) (?:cli|policy|route|wan|baseline)(?: (?:cua )?[a-z0-9-]+)?)$/.test(command)) {
-      const question = messages.findLast(message => message.role === 'assistant')?.content;
+    const amendment = delivery?.topologyAmendment;
+    if ((awaitingTopology || amendment) && /^(?:con thieu gi|thieu gi|(?:mo|xem|show) (?:cli|interfaces?|cong|policy|route|wan|baseline)(?: (?:cua )?[a-z0-9-]+)?)$/.test(command)) {
+      const question = amendment?.prompt ?? messages.findLast(message => message.role === 'assistant')?.content;
       setConsoleStatus(question ?? 'Topology đang chờ dữ kiện bổ sung.'); setInput(''); setRequestError('');
       return true;
     }
-    if (delivery?.files.length && /^(?:xuat|tai) (?:goi )?zip$/.test(command)) {
-      exportDelivery(); setInput(''); setRequestError('');
+    if (delivery && (delivery.files.length || delivery.topology) && /^(?:xuat|tai) (?:goi )?zip$/.test(command)) {
+      if (delivery.files.length) exportDelivery();
+      else setConsoleStatus(delivery.summary);
+      setInput(''); setRequestError('');
       return true;
     }
-    const topologyPreview = delivery?.topology && /^(?:mo|xem|show) (cli|policy|route|wan|baseline) (?:cua )?([a-z0-9-]+)$/.exec(command);
-    if (topologyPreview && delivery && !attachments.length) {
+    const capture = /^(?:xac minh|kiem tra|doc|dan ket qua) (primary|chuan bi) (?:cua )?([a-z0-9-]+)$/.exec(command);
+    if (capture && delivery?.topology) {
+      try {
+        const plan = networkHaConsoleRead(delivery.topology, capture[2], capture[1] === 'primary' ? 'primary' : 'prep');
+        if (!plan) throw Error('Không tìm thấy node FGCP ' + capture[2] + ' trong topology này.');
+        setInput(''); setRequestError('');
+        startObservation(plan);
+      } catch (error) { setRequestError(error instanceof Error ? error.message : 'Chưa có lệnh đọc cho node này.'); }
+      return true;
+    }
+    if (delivery?.topology && /^(?:con thieu gi|(?:xem|kiem tra) dieu kien (?:topology|xuat))$/.test(command)) {
+      setConsoleStatus(delivery.summary); setInput(''); setRequestError('');
+      return true;
+    }
+    if (delivery?.topology && /^(?:toi )?(?:da doi chieu|xac nhan da doi chieu) dieu kien (?:cua )?topology$/.test(command)) {
+      if (delivery.factoryReviewHosts?.length) confirmTopologyReview();
+      else { setConsoleStatus(delivery.summary); setInput(''); setRequestError(''); }
+      return true;
+    }
+    const topologyPreview = delivery?.topology && /^(?:mo|xem|show) (cli|interfaces?|cong|policy|route|wan|baseline) (?:cua )?([a-z0-9-]+)$/.exec(command);
+    if (topologyPreview && delivery?.topology) {
       const [, section, hostname] = topologyPreview;
-      const files = [...delivery.previewFiles ?? [], ...delivery.files].filter(({ name }) =>
+      const available = [...delivery.previewFiles ?? [], ...delivery.files];
+      const files = available.filter(({ name }) =>
         name.toLowerCase().startsWith(`devices/${hostname}/`) && name.endsWith('.cli'));
       const suffix = section === 'policy' || section === 'route' ? '-services.cli' : section === 'baseline' ? '/01-baseline.cli' : '/02-interfaces.cli';
-      const file = files.find(({ name }) => name.endsWith(suffix)) ?? (section === 'cli' ? files[0] : undefined);
+      let file = files.find(({ name }) => name.endsWith(suffix)) ?? (section === 'cli' ? files[0] : undefined);
+      if (!file && section !== 'cli') {
+        const cluster = readNetworkIntent(delivery.topology).ha.find(({ a, b }) => [a, b].some(host => host.toLowerCase() === hostname));
+        const shared = section === 'baseline' ? '/03-ha-cluster-baseline.cli' : suffix;
+        if (cluster) file = available.find(({ name }) => name.startsWith(`clusters/${cluster.a}--${cluster.b}/`) && name.endsWith(shared));
+      }
       if (!file) { setRequestError('Chưa có CLI tương ứng để xem cho ' + hostname + '.'); return true; }
       setSelectedFile(file.name); setInput(''); setRequestError('');
       return true;
@@ -530,9 +591,13 @@ export default function AssistantView({ fromEditor, workspace, setWorkspace, bat
   async function send(event?: FormEvent) {
     event?.preventDefault();
     if (observation) {
-      if (busy || !showReview || !storageReady || !consoleInput.trim()) return;
+      if (busy || (!showReview && !topologyObservation) || !storageReady || !consoleInput.trim()) return;
       if (consoleInput.length > observation.maxLength) {
         setConsoleStatus('Kết quả vượt giới hạn. Dán đúng nhóm lệnh của mục đang xác minh.');
+        return;
+      }
+      if ('host' in observation) {
+        await readTopologyObservation(observation, consoleInput);
         return;
       }
       const error = observation.read(consoleInput);
@@ -551,10 +616,26 @@ export default function AssistantView({ fromEditor, workspace, setWorkspace, bat
     const pendingTopology = !attachments.length && job.progress.networkChat && job.progress.networkChat.anchor === job.progress.pendingFrom;
     const work = pendingTopology ? undefined : runLocalConversationTurn(raw, attachments, job.workspace,
       job.target === 'device' && job.progress.deviceIdentified, job.progress.delivery);
+    if (work?.topology && work.topologyNeedsInterpretation && location.protocol !== 'file:' && requestedTopologyAmendment(raw)) {
+      setPending(true); setRequestError('');
+      let result = work;
+      try {
+        const source = await interpretTopologyAmendment(work.topology,
+          { id: localId(), role: 'user', content: raw, createdAt: Date.now() });
+        result = deliverTopologyAmendment(source, work, attachments, job.workspace);
+      } catch (error) {
+        result = holdTopologyAmendment(work, error) ?? { ...work, summary: error instanceof Error ? error.message : 'Chưa xử lý được yêu cầu sửa topology.' };
+      }
+      await finishLocal(result, raw, job);
+      return;
+    }
     const interpretRouting = work?.routingNeedsInterpretation && requestedRoutingProtocol(raw) && !attachments.length && location.protocol !== 'file:';
     if (work && !interpretRouting) {
       // Never put uploaded configuration, pasted manifests or unparsed user clauses in history.
-      await finishLocal(work,attachments.length ? 'Xử lý '+attachments.length+' tệp trên máy.' : 'Xử lý yêu cầu cục bộ · '+work.title, job);
+      const question = job.progress.delivery?.topologyAmendment?.question;
+      const answered = question && readEgressEditAnswer(question, raw);
+      const label = answered ? raw : attachments.length ? 'Xử lý ' + attachments.length + ' tệp trên máy.' : 'Xử lý yêu cầu cục bộ · ' + work.title;
+      await finishLocal(work, label, job);
       return;
     }
     const parsed = parseAssistantBaselineInput(raw);
@@ -631,8 +712,8 @@ export default function AssistantView({ fromEditor, workspace, setWorkspace, bat
   const reviewIssues = activeIssues.filter(issue => issue.severity === 'warning' ||
     assistantHasBlockingErrors([issue]) || assistantHasReviewGates([issue]));
   const previewFiles = delivery && !pending ? [
-    ...(delivery.previewFiles ?? []).map(({ name, text }) => ({ file: name, title: name, cli: text, exportable: false })),
-    ...delivery.files.map(({ name, text }) => ({ file: name, title: name, cli: text, exportable: true })),
+    ...(delivery.previewFiles ?? []).map(({ name, title, text, detail, steps }) => ({ file: name, title: title ?? name, cli: text, detail, steps, exportable: false })),
+    ...delivery.files.map(({ name, title, text, detail }) => ({ file: name, title: title ?? name, cli: text, detail, exportable: true })),
   ] : !showDesign ? [] : target === 'device' ? singleConfigs : batchPreviewFiles;
   const previewBlocked = showDesign && (target === 'device' ? singleBlocked : batchBlocked);
 
@@ -704,13 +785,16 @@ export default function AssistantView({ fromEditor, workspace, setWorkspace, bat
               {attachments.map(file => <button type="button" key={file.name} disabled={busy}
                 aria-label={'Gỡ tệp ' + file.name} title={'Gỡ ' + file.name} onClick={() => {
                   setAttachments(items => items.filter(item => item.name !== file.name));
-                  setProgress(p => ({ ...p, delivery: { ...p.delivery, title: 'Tệp vừa thay đổi', summary: 'Gửi yêu cầu để đối chiếu lại nguồn.', files: [] } }));
+                  setProgress(p => ({ ...p, delivery: { ...p.delivery, title: 'Tệp vừa thay đổi', summary: 'Nhắn “Kiểm tra cấu hình này” để đối chiếu lại nguồn.',
+                    files: [], previewFiles: undefined, factoryReviewHosts: undefined } }));
                 }}>{file.name} ×</button>)}
               {(attachments.length>0 || fileProblem || delivery) && <button type="button" disabled={busy} onClick={resetLocalJob}>Kết thúc tác vụ cục bộ</button>}
             </div>}
             {requestError && !observation && <p className="assistant-error" role="alert">{requestError}</p>}
             {observation && <div className="assistant-capture-heading">
-              <label htmlFor="assistant-message">{observation.label}</label>
+              <label htmlFor="assistant-message">{'host' in observation
+                ? (observation.phase === 'primary' ? 'Kết quả Primary · ' : 'Kết quả chuẩn bị · ') + observation.host
+                : observation.label}</label>
               <button type="button" className="text-button" onClick={cancelObservation}>Hủy dán console</button>
             </div>}
             {consoleStatus && <p className={observation ? 'assistant-error' : 'assistant-console-status'} role={observation ? 'alert' : 'status'}>{consoleStatus}</p>}
@@ -737,14 +821,18 @@ export default function AssistantView({ fromEditor, workspace, setWorkspace, bat
             <div><h2>{delivery?.title ?? (!showDesign ? 'Xem trước CLI' : target === 'device' ? workspace.project.device.hostname || evaluation.result.device?.product || 'Xem trước CLI' : batchActive?.hostname || 'Chọn switch')}</h2>
               <p>{delivery ? 'Xử lý cục bộ · '+delivery.files.length+' tệp đầu ra' : !showDesign ? 'Bản cấu hình theo yêu cầu của bạn' : target === 'device' ? `${evaluation.result.device?.os ?? workspace.project.device.vendor} ${workspace.project.device.version} · ${issueCount} lỗi · ${pendingCount} mục rà soát`
                 : `${batchTemplate?.name ?? 'Chưa có mẫu'} · ${batch.devices.length} thiết bị trong đợt`}</p></div>
-            <span className="preview-count">{previewFiles.length} {delivery?'tệp':'khối CLI'}</span>
+            <span className="preview-count">{topologyObservation ? 'Lệnh chỉ đọc' : `${previewFiles.length} ${delivery ? 'tệp' : 'khối CLI'}`}</span>
           </div>
           {canReview && <div className="assistant-review-tabs" role="group" aria-label="Chế độ xem cấu hình">
             <button type="button" aria-pressed={!showReview} onClick={closeReview}>CLI</button>
             <button type="button" aria-pressed={showReview} onClick={() => { if (!review) openReview(); }}>Rà soát</button>
           </div>}
           <div className="preview-body assistant-preview-body">
-            {showReview && review ? <div className="assistant-review-panel">
+            {topologyObservation ? <CliPreview configs={[{ file: 'console-readonly.txt', title: `Lệnh đọc FGCP · ${topologyObservation.host}`,
+              cli: topologyObservation.commands.join('\n') + '\n', exportable: false,
+              detail: topologyObservation.phase === 'primary' ? 'Chạy cả nhóm lệnh từ console Primary khi cụm đã in-sync.'
+                : 'Chạy cả nhóm lệnh trên console riêng của node trước khi ghép cụm.' }]}
+              file="" selectFile={setSelectedFile} showExportStatus={false} /> : showReview && review ? <div className="assistant-review-panel">
               {reviewIssues.length > 0 && <details className="assistant-review-list">
                 <summary>Kết quả kiểm tra ({reviewIssues.length})</summary>
                 <ul>{reviewIssues.map((issue, index) => <li key={`${issue.path}-${index}`}>
@@ -766,11 +854,8 @@ export default function AssistantView({ fromEditor, workspace, setWorkspace, bat
             {delivery && <div className="assistant-delivery">
               <p>{delivery.summary}</p>
               {Boolean(delivery.files.length) && <button type="button" className="button secondary" disabled={busy} onClick={exportDelivery}>Tải gói kỹ thuật ZIP</button>}
-              {delivery.topology && Boolean(delivery.factoryReviewHosts?.length) && <button type="button" className="button secondary" disabled={busy} onClick={()=>{
-                const source=delivery.topology!;
-                const result=runLocalWorkOrder(source,attachments,workspace,false,undefined,{input:source,hosts:delivery.factoryReviewHosts!});
-                if(result) void finishLocal(result,'Đã đối chiếu trạng thái cổng trên '+delivery.factoryReviewHosts!.join(', ')+'.');
-              }}>Xác nhận đã hoàn tất kiểm tra nêu trên</button>}
+              {delivery.topology && Boolean(delivery.factoryReviewHosts?.length) && <button type="button" className="button secondary" disabled={busy || fileProblem}
+                onClick={confirmTopologyReview}>Xác nhận đã hoàn tất kiểm tra nêu trên</button>}
             </div>}
             {showDesign && target === 'device' && !previewBlocked && evaluation.result.files.length > 0 &&
               <div className="assistant-review-download"><button className="button secondary" type="button" onClick={exportSingle}>Tải gói review ZIP</button></div>}

@@ -9,6 +9,14 @@ import type { DeviceCatalogEntry } from './model.ts';
 import { parseCidr } from './validator.ts';
 
 const preamble = /^(?:(?:hãy|giúp tôi|nhờ bạn)\s+)?(?:tạo|soạn|sinh|lập|cấu hình|thiết kế)\s+(?:topology|sơ đồ đấu nối|mạng chi nhánh)(?:\s+(?:cho )?(?:các )?thiết bị mới)?\s*[:,-]?\s*/iu;
+const haPairClause = new RegExp([
+  String.raw`^(?:ghep|tao cum)\s+([a-z0-9-]+)\s+(?:va|\+)\s+([a-z0-9-]+)`,
+  String.raw`\s+(?:thanh|lam)\s+(?:cum\s+)?(?:ha|fgcp)\s+(?:a[/-]p|active[ /-]passive)`,
+  String.raw`\s*,?\s+(?:group(?: name)?|nhom)\s+([\w.-]+)\s+(?:group\s+)?id\s+(\d+)`,
+  String.raw`\s*,?\s+heartbeat\s+([\w.-]+)\s*(?:\sva\s|\+)\s*([\w.-]+)`,
+  String.raw`\s*,?\s+session[- ]pickup\s+(bat|tat|on|off|enable|disable)`,
+  String.raw`(?:\s*,?\s+priority\s+(\d+)\s*\/\s*(\d+))?$`,
+].join(''), 'd');
 
 type TopologyDraft = Omit<NetworkIntent, 'nodes'> & { nodes: TopologyNodeDraft[] };
 type TopologyQuestion = { kind: 'identity'; hostname: string; field: TopologyIdentityField } | { kind: 'vlan'; id: number }
@@ -31,7 +39,7 @@ export function networkChatScopeIssue(text: string) {
   if (/\b(?:brownfield|running[- ]config|dang van hanh|existing (?:device|system)|production)\b/.test(words)) {
     return 'Với topology đang vận hành, cần port mapping và bản chụp hiện trạng để lập thay đổi theo từng thiết bị.';
   }
-  const scope = words.replace(/\bnat\s+(?:tat|off|disable)\b/g, 'nat');
+  const scope = words.replace(/\b(nat|session[- ]pickup)\s+(?:tat|off|disable)\b/g, '$1');
   if (/(?<![\w.-])(?:khong|bo qua|tru khi|ngoai tru|xoa|huy|tat|remove|delete|disable|unless|except)(?![\w.-])/.test(scope) || /(?:^|\s)(?:đừng|dừng)\s/iu.test(text)) {
     return 'Có điều kiện loại trừ hoặc thao tác gỡ trong yêu cầu. Hãy nêu rõ topology cần tạo hoặc thiết kế hiện tại cần sửa.';
   }
@@ -137,6 +145,13 @@ function appendClause(intent: TopologyDraft, excerpt: string, seen: Map<string, 
     nodeDraft(intent, literal(baseline, 2)).baseline = 'standard';
     return true;
   }
+  const pair = haPairClause.exec(words);
+  if (pair) {
+    intent.ha.push({ a: nodeDraft(intent, literal(pair, 1)).hostname, b: nodeDraft(intent, literal(pair, 2)).hostname,
+      groupName: literal(pair, 3), groupId: pair[4], heartbeat1: literal(pair, 5), heartbeat2: literal(pair, 6),
+      sessionPickup: ['bat', 'on', 'enable'].includes(pair[7]), ...(pair[8] && { priorityA: pair[8], priorityB: pair[9] }) });
+    return true;
+  }
   const node = readTopologyNode(source, new Set(intent.nodes.map(item => item.hostname.toLowerCase())));
   if (node) {
     applyIdentity(nodeDraft(intent, node.hostname), node.update, seen);
@@ -212,8 +227,9 @@ function complete(intent: TopologyDraft): TopologyChatResult {
     }
     const untagged = link.mode === 'access' ? link.vlans[0] : link.nativeVlan;
     if (untagged !== undefined) for (const end of [link.a, link.b]) {
-      if (catalog.get(end.host)?.fortios && !intent.addresses.some(item => item.host === end.host && item.vlan === untagged)) {
-        return ask(`Gateway IPv4/CIDR của VLAN ${untagged} trên ${end.host} là gì?`, { kind: 'gateway', hostname: end.host, vlan: untagged });
+      const host = intent.ha.find(pair => pair.b === end.host)?.a ?? end.host;
+      if (catalog.get(host)?.fortios && !intent.addresses.some(item => item.host === host && item.vlan === untagged)) {
+        return ask(`Gateway IPv4/CIDR của VLAN ${untagged} trên ${host} là gì?`, { kind: 'gateway', hostname: host, vlan: untagged });
       }
     }
   }
@@ -255,7 +271,7 @@ export function localNetworkChat(turns: readonly string[], pending?: PendingTopo
 export function groundedNetworkChat(turns: readonly string[], evidence: readonly string[], pending?: PendingTopology) {
   const grounded = matchAssistantEvidence(turns, evidence);
   const remaining = normalizeRequest(grounded.remaining.map(text => text.replace(preamble, '')).join(' '));
-  if (/\d|\b(?:vlan|trunk|native|tagged|gateway|ip|hostname|wan|uplink|cong|firmware|baseline|policy|nat|route|tuyen|dns|https|http|ssh|lacp|access|bgp|ospf|sdwan|vsx|vpc|ha|dhcp|ntp|syslog)\b/.test(remaining)) {
+  if (/\d|\b(?:vlan|trunk|native|tagged|gateway|ip|hostname|wan|uplink|cong|firmware|baseline|policy|nat|route|tuyen|dns|https|http|ssh|lacp|access|bgp|ospf|sdwan|vsx|vpc|ha|fgcp|heartbeat|session[- ]pickup|priority|dhcp|ntp|syslog)\b/.test(remaining)) {
     throw Error('Còn dữ kiện topology chưa được ánh xạ. Hãy đối chiếu các cổng, VLAN và địa chỉ trong yêu cầu.');
   }
   const parsed = parseClauses(grounded.excerpts, pending);

@@ -31,17 +31,7 @@ export function localStackIntent(kind: CatalogTopology | 'standalone' | undefine
     workspacePatch: { ...plan.workspacePatch, ...(bound ? { profile: workspace.project.profile } : {}), deployment: { kind } } };
 }
 
-// Consume only complete operations. The unconsumed identity / baseline must pass its
-// own parser as a whole, so an unrecognized second request cannot silently disappear.
-export function localSwitchIntent(turns: readonly string[], workspace: WorkspaceDraft, bound: boolean, lastQuestion?: string): AssistantPlan | undefined {
-  const entry = resolveAssistantDevice(turns, bound ? workspace.project.device : undefined).entry;
-  if (entry && !switchInputFormat(entry.os)) return;
-  if (entry) {
-    const adapter = findAdapter(entry);
-    const fields = adapter?.fieldsForDevice?.(entry) ?? adapter?.fields ?? [];
-    if (!['vlans', 'ports'].every(key => fields.some(field => field.key === key))) return;
-  }
-  if (bound && workspace.project.deployment && entry?.model === workspace.project.device.model) return;
+export function readSwitchIntentClauses(turns: readonly string[]) {
   const rows: Row[] = [];
   const selections = [
     { expression: new RegExp('^lacp\\s+(\\S+)\\s+(active|passive)\\s+(?:cong|ports?)\\s+' + port + '\\s+' + trunk, 'i'), lag: true, trunk: true },
@@ -86,6 +76,21 @@ export function localSwitchIntent(turns: readonly string[], workspace: Workspace
     }
     return chunks.join('').replace(/(?:^|[\s,;.])thêm(?=[\s,;.]|$)/giu, ' ').trim();
   });
+  return { rows, remainder };
+}
+
+// Consume only complete operations. The unconsumed identity / baseline must pass its
+// own parser as a whole, so an unrecognized second request cannot silently disappear.
+export function localSwitchIntent(turns: readonly string[], workspace: WorkspaceDraft, bound: boolean, lastQuestion?: string): AssistantPlan | undefined {
+  const entry = resolveAssistantDevice(turns, bound ? workspace.project.device : undefined).entry;
+  if (entry && !switchInputFormat(entry.os)) return;
+  if (entry) {
+    const adapter = findAdapter(entry);
+    const fields = adapter?.fieldsForDevice?.(entry) ?? adapter?.fields ?? [];
+    if (!['vlans', 'ports'].every(key => fields.some(field => field.key === key))) return;
+  }
+  if (bound && workspace.project.deployment && entry?.model === workspace.project.device.model) return;
+  const { rows, remainder } = readSwitchIntentClauses(turns);
   if (!rows.length) return;
   const base = localCatalogBaselinePlan(['baseline', ...remainder], workspace, bound, lastQuestion);
   if (!base || base.clarifications.length) return base;

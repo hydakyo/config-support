@@ -71,12 +71,15 @@ async function session(t, planner) {
 
   async function send(input) {
     const messages = page.locator('.assistant-message--assistant');
-    const count = await messages.count();
+    const previous = { count: await messages.count(), session: await page.locator('#assistant-session').inputValue() };
     await page.getByLabel('Mô tả thiết kế mạng').fill(input);
     await page.getByRole('button', { name: 'Tạo / cập nhật CLI', exact: true }).click();
-    await messages.nth(count).waitFor();
-    await page.waitForFunction(() => !document.querySelector('.assistant-composer textarea').disabled);
-    return messages.nth(count).innerText();
+    await page.waitForFunction(({ count, session }) => {
+      const sameSession = document.querySelector('#assistant-session').value === session;
+      return document.querySelectorAll('.assistant-message--assistant').length > (sameSession ? count : 0) &&
+        !document.querySelector('.assistant-composer textarea').disabled;
+    }, previous, { timeout: 8000 });
+    return messages.last().innerText();
   }
 
   async function currentZip() {
@@ -100,6 +103,79 @@ async function session(t, planner) {
 
 const cliFiles = files => Object.entries(files).filter(([name]) => name.endsWith('.cli'));
 const changeCli = files => cliFiles(files).map(([, content]) => content).join('\n');
+
+test('Switch fleet | One chat order, named preview, group review and a 100-device ZIP', async t => {
+  const app = await session(t);
+  const answer = await app.send('Thiết bị mới, tạo 100 switch C1000-24T-4G-L 15.2(7)E14, hostname ACC-001 đến ACC-100, IP quản trị 192.0.2.11/24 đến 192.0.2.110/24, VLAN quản trị 99 tên MGMT, VLAN 20 USERS, cổng 1-24 access VLAN 20.');
+  assert.match(answer, /100 switch.*ACC-001.*ACC-100/);
+  const choices = app.page.getByLabel('Thiết bị xem trước');
+  assert.equal(await choices.locator('option').count(), 100);
+  const preview = app.page.getByRole('complementary', { name: 'Xem trước CLI' });
+  const interfaces = preview.locator('[data-cli-file="02-interfaces.cli"] pre');
+  assert.match(await interfaces.textContent(), /ip address 192\.0\.2\.11 255\.255\.255\.0/);
+
+  await app.page.getByLabel('Mô tả thiết kế mạng').fill('Xem CLI ACC-100');
+  await app.page.getByRole('button', { name: 'Tạo / cập nhật CLI', exact: true }).click();
+  await preview.getByRole('heading', { name: 'ACC-100', exact: true }).waitFor();
+  assert.match(await interfaces.textContent(), /ip address 192\.0\.2\.110 255\.255\.255\.0/);
+  assert.match(await app.send('Xem điều kiện xuất xưởng'), /100 switch[\s\S]*Tôi đã đối chiếu xuất xưởng/);
+  assert.match(await app.send('Tôi đã đối chiếu xuất xưởng cho 99 switch đã chọn'), /Nhóm đang chọn có 100 switch/);
+  assert.match(await app.send('Tôi đã đối chiếu xuất xưởng cho 100 switch đã chọn'), /Đã ghi nhận.*100 switch/);
+
+  const downloaded = app.page.waitForEvent('download', { timeout: 20000 });
+  await app.page.getByLabel('Mô tả thiết kế mạng').fill('Xuất ZIP');
+  await app.page.getByRole('button', { name: 'Tạo / cập nhật CLI', exact: true }).click();
+  const archive = unzipSync(new Uint8Array(await readFile(await (await downloaded).path())));
+  const manifest = JSON.parse(strFromU8(archive['manifest.json']));
+  assert.equal(manifest.devices.length, 100);
+  assert.equal(manifest.devices.at(-1).managementCidr, '192.0.2.110/24');
+  assert.match(strFromU8(archive['devices/ACC-100/02-interfaces.cli']), /ip address 192\.0\.2\.110 255\.255\.255\.0/);
+  assert.equal(app.calls(), 0);
+});
+
+test('eBGP | Free-form role names reach the planner, preview the verified CLI and export after scope is confirmed', async t => {
+  const evidence = ['AS phía mình là 64512', 'AS bên đối tác là 64513', 'IP bên đối tác là 192.0.2.2', 'định danh router là 192.0.2.1',
+    'dùng cổng port9', 'IP nội bộ là 192.0.2.1/24', 'VRF 0'];
+  const app = await session(t, { message: 'Đã trích yêu cầu routing.', assumptions: [], clarifications: [], workspacePatch: {}, routingPlan: { protocol: 'bgp', evidence } });
+  const answer = await app.send('FG-200F FortiOS 7.6.7 hostname EDGE-02, cấu hình eBGP ' + evidence.join(', ') + '.');
+  const preview = app.page.getByRole('complementary', { name: 'Xem trước CLI' });
+  const cli = preview.locator('[data-cli-file$="01-routing.cli"] pre');
+  const expected = /set as 64512[\s\S]*edit "192\.0\.2\.2"\s+set remote-as 64513\s+set interface "port9"/;
+  assert.match(await cli.textContent(), expected, answer);
+  assert.equal(cliFiles(await app.currentZip()).length, 0);
+
+  await app.send('Xác nhận đây là thiết bị mới.');
+  const downloaded = app.page.waitForEvent('download');
+  await app.page.getByLabel('Mô tả thiết kế mạng').fill('Xuất ZIP');
+  await app.page.getByRole('button', { name: 'Tạo / cập nhật CLI', exact: true }).click();
+  const archive = unzipSync(new Uint8Array(await readFile(await (await downloaded).path())));
+  assert.match(strFromU8(archive['devices/EDGE-02/01-routing.cli']), expected);
+  assert.equal(app.calls(), 1);
+});
+
+test('Conversations | A new device parks an unresolved job and can resume it by hostname after reload', async t => {
+  const app = await session(t);
+  const release = await app.send('Tạo baseline N9K-C93180YC-FX3 hostname LEAF-PENDING.');
+  assert.match(release, /10\.4\(8\)M/);
+  const selector = app.page.getByLabel('Cuộc trò chuyện', { exact: true });
+  const pendingId = await selector.inputValue();
+  const answer = await app.send('Giờ tạo baseline C1000-24T-4G-L 15.2(7)E14 hostname SW-NEW.');
+  const newId = await selector.inputValue();
+  assert.notEqual(newId, pendingId);
+  assert.match(changeCli(await app.currentZip()), /hostname SW-NEW/, answer);
+  assert.doesNotMatch(await app.page.locator('.assistant-chat-scroll').innerText(), /LEAF-PENDING/);
+
+  await app.page.reload();
+  await app.page.waitForFunction(id => document.querySelector('#assistant-session')?.value === id, newId);
+  await app.page.getByLabel('Mô tả thiết kế mạng').fill('Quay lại LEAF-PENDING');
+  await app.page.getByRole('button', { name: 'Tạo / cập nhật CLI', exact: true }).click();
+  await app.page.waitForFunction(id => document.querySelector('#assistant-session')?.value === id, pendingId);
+  const result = await app.send('10.4(8)M');
+  const cli = changeCli(await app.currentZip());
+  assert.match(cli, /switchname LEAF-PENDING/, result);
+  assert.doesNotMatch(cli, /SW-NEW/);
+  assert.equal(app.calls(), 0);
+});
 
 test('OSPF | Complete design appears in the CLI preview before ZIP scope confirmation', async t => {
   const app = await session(t);
@@ -414,6 +490,35 @@ test('C01 | Branch | One chat request connects access port, gateway, policy and 
   await app.send('Kiểm tra cấu hình này');
   const reviewed = await app.currentZip();
   assert.equal(reviewed['devices/FW-BR/service/FW-BR-services.cli'], cli);
+  assert.equal(app.calls(), 0);
+});
+
+test('C04 | Topology | Natural chat produces per-device CLI and a reviewed cabling package', async t => {
+  const app = await session(t);
+  await app.send([
+    'Tạo topology thiết bị mới', 'Switch CORE-A là C9300-24T 17.15.6', 'Firewall FW-A là FG-201G FortiOS 7.6.7',
+    'Switch ACC-A là CCS-720XP-24Y6 4.34.9.2M',
+    'Nối cổng Gi1/0/1 của CORE-A với cổng port9 của FW-A, trunk VLAN 20 và 90, native VLAN 90',
+    'Nối cổng Gi1/0/2 của CORE-A với cổng Ethernet1 của ACC-A, access VLAN 20',
+    'VLAN 20 tên USERS', 'VLAN 90 tên NATIVE', 'Gateway VLAN 20 trên FW-A là 192.0.2.1/24',
+    'Gateway VLAN 90 trên FW-A là 198.51.100.1/24',
+  ].join('. '));
+  const fw = 'devices/FW-A/02-interfaces.cli';
+  const draft = await app.currentZip();
+  assert.equal(cliFiles(draft).length, 0);
+  assert.match(draft['02-Cabling.md'], /Gi1\/0\/1 \| FW-A \| port9 \| trunk \| 20, 90 \| 90/);
+  await app.page.getByLabel('Mô tả thiết kế mạng').fill('Xem CLI FW-A');
+  await app.page.getByRole('button', { name: 'Tạo / cập nhật CLI', exact: true }).click();
+  assert.equal(await app.page.getByLabel('Phần cấu hình', { exact: true }).inputValue(), fw);
+  assert.match(await app.page.locator(`[data-cli-file="${fw}"] pre`).innerText(), /set vlanid 20\s+set mode static\s+set ip 192\.0\.2\.1 /);
+  const review = app.page.getByRole('button', { name: 'Xác nhận đã hoàn tất kiểm tra nêu trên' });
+  await review.click();
+  await review.waitFor({ state: 'hidden' });
+  const files = await app.currentZip();
+  assert.match(files[fw], /set interface "port9"/);
+  assert.match(files['devices/CORE-A/02-interfaces.cli'], /switchport trunk native vlan 90/);
+  assert.match(files['devices/ACC-A/02-interfaces.cli'], /switchport access vlan 20/);
+  assert.equal(files['02-Cabling.md'], draft['02-Cabling.md']);
   assert.equal(app.calls(), 0);
 });
 

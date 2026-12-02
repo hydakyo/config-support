@@ -68,7 +68,12 @@ export function readAssistantPlan(value: unknown): AssistantPlan | undefined {
   const plan = value as AssistantPlan;
   if ((!plan.message.trim() && !plan.clarifications.length) || plan.message.length > 6_000 || looksLikeConfiguration(plan.message)) return;
   if ([...plan.clarifications, ...plan.assumptions].some((text) => !text.trim() || text.length > 1_000 || looksLikeConfiguration(text))) return;
-  if (containsConfigurationText(plan.workspacePatch) || containsConfigurationText(plan.switchBatchPatch)) return;
+  if (containsConfigurationText(plan.workspacePatch) || containsConfigurationText(plan.switchBatchPatch) ||
+      containsConfigurationText(plan.routingPlan) || containsConfigurationText(plan.topologyPlan)) return;
+  if (plan.topologyPlan && (plan.routingPlan || plan.switchBatchPatch || Object.keys(plan.workspacePatch).length ||
+      plan.topologyPlan.evidence.length > 60 || plan.topologyPlan.evidence.some(text => !text.trim() || text.length > 512 || /[\r\n]/.test(text)))) return;
+  if (plan.routingPlan && (plan.switchBatchPatch || Object.keys(plan.workspacePatch).length || plan.routingPlan.evidence.length > 24 ||
+      plan.routingPlan.evidence.some(text => !text.trim() || text.length > 160 || /[\r\n]/.test(text)))) return;
   try {
     if (plan.workspacePatch.values) {
       const { 'switch-rows': switchRows, ...otherRows } = plan.workspacePatch.values;

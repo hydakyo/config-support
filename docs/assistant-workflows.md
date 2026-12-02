@@ -4,6 +4,16 @@ Mở chat, mô tả việc cần làm rồi chọn **Tạo / cập nhật CLI**.
 
 Trong thiết kế đang mở, nhắn **“xem CLI node B”**, **“xem baseline”** hoặc **“mở rà soát”** để chuyển phần xem trước. Mục **Rà soát** mở các biểu mẫu thiết bị ngay cạnh chat. Với đợt switch, chọn thiết bị trong phần **CLI** rồi mở **Rà soát** để ghi nhận riêng từng switch.
 
+Khi đang làm một thiết bị, giao việc với SKU và hostname của thiết bị khác để mở cuộc trò chuyện mới. Ví dụ **“Tạo baseline C1000-24T-4G-L 15.2(7)E14 hostname SW-02”**. Assistant cũng mở cuộc trò chuyện riêng khi bạn giao một đợt switch mới có chỉ định model. Bản nháp và câu hỏi đang chờ vẫn có trong mục **Cuộc trò chuyện**. Nhắn **“Quay lại SW-01”** để mở lại rồi trả lời thông số còn thiếu. Nếu trùng hostname, chọn cuộc trò chuyện cần mở trong danh sách.
+
+Nếu một yêu cầu ghép có phần vượt phạm vi hỗ trợ, có thể nhắn phần cần giữ, ví dụ **“Chỉ VLAN 20 tên USERS, cổng 1 access VLAN 20”**. Assistant dùng lại model, firmware và hostname đã xác định cho yêu cầu đang chờ.
+
+## Cấu hình hàng loạt qua chat
+
+Ví dụ **“Tạo 100 switch C1000-24T-4G-L 15.2(7)E14, hostname ACC-001 đến ACC-100, IP quản trị 192.0.2.11/24 đến 192.0.2.110/24, VLAN quản trị 99 tên MGMT, VLAN 20 USERS, cổng 1-24 access VLAN 20.”** Trình duyệt ghép hostname và IP theo thứ tự tăng và đối chiếu số lượng trước khi tạo bản nháp. Khi chỉ nêu địa chỉ bắt đầu, ghi đủ prefix CIDR. Có thể thêm **“loại trừ IP 192.0.2.11”** để bỏ qua địa chỉ đã dùng trong dải.
+
+Nhắn **“Xem CLI ACC-100”** để chuyển bản xem trước. **“Xem điều kiện xuất xưởng”** hiện checklist của từng mẫu trong nhóm đang chọn. Sau khi đối chiếu từng thiết bị, nhắn **“Tôi đã đối chiếu xuất xưởng cho 100 switch đã chọn”** theo đúng số lượng Assistant báo. Nhắn **“Xuất ZIP”** để ứng dụng kiểm tra lại và đóng gói các switch được chọn. Các xác nhận riêng khác theo model vẫn được xử lý trong mục **Rà soát**.
+
 Với FortiGate HA, nhắn **“xác minh Primary”** để mở mục đọc trạng thái cụm. Sao chép nhóm lệnh chỉ đọc, chạy từ đúng console rồi chọn **Dán kết quả qua chat**. Trình duyệt kiểm tra transcript và cập nhật điều kiện xuất tệp. Dữ liệu console thô chỉ dùng cho lượt xác minh tại chỗ. Nhắn **“xuất gói ZIP”** để tải những tệp đủ điều kiện của thiết kế đang mở.
 
 ## Thay đổi trên thiết bị đang chạy
@@ -57,6 +67,8 @@ Với **Nexus vPC**, **Aruba VSX** và **PAN-OS HA**, có thể nêu cổng khá
 
 Trong hội thoại trực tuyến, DeepSeek có thể dùng hàm chỉ đọc để tra đúng SKU, firmware, build, revision, topology và cổng từ catalog của ứng dụng. Nếu còn nhiều release phù hợp, Assistant hỏi đúng thông số cần phân biệt. Trình duyệt đối chiếu topology và thông số được yêu cầu trước khi nhận bản thiết kế. [DeepSeek · Responses API](https://api-docs.deepseek.com/guides/responses_api/)
 
+Với mạng mới có nhiều thiết bị, có thể giao việc ngay trong chat. Ví dụ **“Tạo topology thiết bị mới. Switch CORE-A là C9300-24T 17.15.6. Firewall FW-A là FG-201G FortiOS 7.6.7. Nối cổng Gi1/0/1 của CORE-A với cổng port9 của FW-A, trunk VLAN 20 và 90, native VLAN 90. VLAN 20 tên USERS. VLAN 90 tên NATIVE. Gateway VLAN 20 trên FW-A là 192.0.2.1/24. Gateway VLAN 90 trên FW-A là 198.51.100.1/24.”** Nhắn **“Xem CLI FW-A”** để mở cấu hình cổng của firewall. Gói ZIP có `02-Cabling.md` ghi hai đầu từng link. Khi chỉ còn điều kiện kiểm tra xuất xưởng, CLI hiện để xem trước và ZIP cấu hình được mở sau khi xác nhận.
+
 Có thể dán bảng sau vào chat hoặc đính kèm TSV, Excel và LLD Word chứa các hàng dữ liệu. Nút **Topology nhiều thiết bị** có ví dụ hoàn chỉnh.
 
 ```text
@@ -104,7 +116,9 @@ Khi đã sửa topology qua chat, **Kiểm tra cấu hình này** đọc lại t
 
 Tệp đính kèm được đọc trên trình duyệt. Lịch sử có thể lưu kết quả biên dịch và thiết kế topology đã được nhận diện. Khi tải lại trang có thể cần đính kèm lại dữ liệu console hoặc hiện trạng. **Kết thúc tác vụ cục bộ** giải phóng tệp khỏi tác vụ hiện tại. Với chat tự do trên bản hosted, thông tin gửi đến provider theo thông báo tại ô nhập. Benchmark và E2E của dự án kiểm tra luồng tạo tệp, không xác minh trạng thái hoặc hành vi của thiết bị thật.
 
-Mẫu eBGP hỗ trợ FG-201G 7.6.7 với một IPv4 neighbor trực tiếp trong VRF 0. Mẫu OSPFv2 hỗ trợ C9300-24T 17.15.6 với một SVI. Khi đủ thông số hợp lệ, Assistant hiện CLI để xem và sao chép. ZIP nhận tệp CLI sau khi xác nhận phạm vi thiết bị mới. Nếu thiếu IP cục bộ, Assistant có thể dùng lại địa chỉ đã khai báo trong bản nháp standalone đúng hostname, SKU và release khi tìm được đúng một cổng kết nối trực tiếp. Có thể bổ sung qua chat, ví dụ **“Thiết bị mới, trên port9 192.0.2.1/24 VRF 0”** cho eBGP.
+Mẫu eBGP hỗ trợ FG-100F, FG-200F và FG-201G chạy FortiOS 7.6.7 build 3704 với một IPv4 neighbor trực tiếp trong VRF 0. Mẫu OSPFv2 hỗ trợ C9300-24T 17.15.6 với một SVI. Khi đủ thông số hợp lệ, Assistant hiện CLI để xem và sao chép. ZIP nhận tệp CLI sau khi xác nhận phạm vi thiết bị mới. Nếu thiếu IP cục bộ, Assistant có thể dùng lại địa chỉ đã khai báo trong bản nháp standalone đúng hostname, SKU và release khi tìm được đúng một cổng kết nối trực tiếp. Có thể bổ sung qua chat, ví dụ **“Thiết bị mới, trên port9 192.0.2.1/24 VRF 0”** cho eBGP. [Fortinet · Model hỗ trợ FortiOS 7.6.7](https://docs.fortinet.com/document/fortigate/7.6.7/fortios-release-notes/760203/introduction-and-supported-models) · [Fortinet · CLI BGP](https://docs.fortinet.com/document/fortigate/7.6.7/cli-reference/225427711/config-router-bgp)
+
+Trong bản trực tuyến, có thể diễn đạt tự nhiên với các cụm như **“AS phía mình là 64512”**, **“tiến trình số 2 thuộc vùng backbone”** hoặc **“thành viên số 1, dùng cổng port19”**. DeepSeek trích các cụm từ trong yêu cầu. Trình duyệt kiểm tra lại vai trò và giá trị rồi chạy bộ sinh tương ứng. Sau khi xác nhận phạm vi thiết bị mới, nhắn **“Xuất ZIP”** để tải gói. [DeepSeek · Responses API](https://api-docs.deepseek.com/guides/responses_api/)
 
 Với topology dùng baseline dự án, thêm các dòng `Project BANK` và `Baseline FW-A BANK@1` vào bảng. Baseline dùng chung của FGCP được gắn với thành viên đại diện trong thiết kế và xuất theo Primary đã xác minh.
 

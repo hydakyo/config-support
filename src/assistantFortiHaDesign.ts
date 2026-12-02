@@ -4,7 +4,6 @@ import { fgcpPriorityDefaults } from './fortigateHa.ts';
 import { fgcpSelectedHardware } from './fgcpHardware.ts';
 import type { DeviceCatalogEntry, ProjectInput } from './model.ts';
 import { integerInRange, parseCidr, validHostname } from './validator.ts';
-import { resolveAssistantDevice } from './assistantIntent.ts';
 
 // This grammar consumes the entire network portion. Keep unrelated instructions
 // together for the hosted planner instead of silently compiling a partial design.
@@ -12,21 +11,6 @@ export function splitFortiHaDesign(first: string) {
   const offset = first.search(/\b(?:(?:port|cổng)\s+(?:WAN|HA)|LACP\s+(?:tên|ten|name))\b/iu);
   if (offset < 0) return;
   return { header: first.slice(0, offset).trim(), network: first.slice(offset) };
-}
-
-// An explicitly named complete new-device request is a job boundary, not a
-// reply to an earlier unresolved request for a different SKU. Keep all replies
-// after that boundary; never drop earlier requirements for the same target.
-export function scopeFortiHaTurns(turns: string[]): string[] {
-  for (let i = turns.length - 1; i > 0; i--) {
-    const split = splitFortiHaDesign(turns[i]);
-    if (!split || !/^(?:tao|cau hinh|baseline)\b/i.test(foldLocalText(split.header)) ||
-      !/\bhostname\s*[:=]?\s+[a-z0-9][a-z0-9-]*\b/i.test(split.header)) continue;
-    const next = resolveAssistantDevice([split.header]).entry;
-    const prior = resolveAssistantDevice(turns.slice(0, i)).entry;
-    if (next?.fortios && prior && prior.model !== next.model) return turns.slice(i);
-  }
-  return turns;
 }
 
 type HaOption = { key: string; value: string | boolean };

@@ -7,6 +7,13 @@ const labels = {
 type Field = keyof typeof labels;
 export type RoutingFields = Partial<Record<Field, string>>;
 export type RoutingProtocol = 'ospf' | 'bgp' | 'sdwan';
+export class RoutingTextError extends Error {}
+
+export const routingProtocolPatterns: Record<RoutingProtocol, RegExp> = {
+  ospf: /(?<![\w.-])ospf(?:v[23])?(?=$|[^\w.-]|\.(?=\s|$))/,
+  bgp: /(?<![\w.-])(?:i|e)?bgp(?=$|[^\w.-]|\.(?=\s|$))/,
+  sdwan: /(?<![\w.-])sd[ -]?wan(?=$|[^\w.-]|\.(?=\s|$))/,
+};
 
 const ipv4 = String.raw`\d+(?:\.\d+){3}`;
 const assignment = String.raw`\s*(?:[=:]\s*|la\s+|is\s+)?`;
@@ -50,7 +57,7 @@ export function readRoutingFields(protocol: RoutingProtocol, source: string): Ro
     const separator = /^(?:[\s,;]+|\.\s+|(?:va|and|voi|with)\s+)/.exec(remaining);
     if (separator) { offset += separator[0].length; continue; }
     const match = rules[protocol].map(rule => rule.exec(remaining)).find(Boolean);
-    if (!match?.groups) throw new Error('Có chỉ dẫn routing chưa ánh xạ được. Cần làm rõ toàn bộ yêu cầu trước khi biên dịch.');
+    if (!match?.groups) throw new RoutingTextError('Có chỉ dẫn routing chưa ánh xạ được. Cần làm rõ toàn bộ yêu cầu trước khi biên dịch.');
     for (const [key, value] of Object.entries(match.groups)) {
       if (!value) continue;
       const field = key as Field;
@@ -89,4 +96,29 @@ const fieldNames: Record<Field, string> = {
 export function writeRoutingFields(fields: RoutingFields) {
   return (Object.keys(fieldNames) as Field[]).filter(key => fields[key] !== undefined)
     .map(key => fieldNames[key] + ' ' + fields[key]).join(', ');
+}
+
+const evidenceAliases: [string, RegExp][] = [
+  ['local AS', /^(?:ma |so )?asn?\s+(?:phia |ben |cua )?(?:minh|chung ta)\b/],
+  ['remote AS', /^(?:ma |so )?asn?\s+(?:phia |ben |cua )?(?:doi tac|doi dien|ben kia)\b/],
+  ['neighbor', /^(?:ip(?:v4)?|dia chi)\s+(?:phia |ben |cua )?(?:doi tac|doi dien|ben kia|neighbor|peer)\b/],
+  ['router-id', /^dinh danh\s+(?:router|bo dinh tuyen)\b/],
+  ['process', /^(?:tien trinh|process(?:[- ]id)?)\s+(?:so|id)\b/],
+  ['VLAN', /^svi\s+(?:cua|tren|thuoc)\s+vlan\b/],
+  ['IP local', /^(?:ip(?:v4)?|dia chi)\s+(?:noi bo|cuc bo|cua svi|svi|phia minh|tren cong)\b/],
+  ['trên', /^(?:dung|qua|su dung|noi qua|gan tren)\s+(?:cong|interface)\b/],
+  ['zone', /^(?:vung(?: sd[- ]?wan)?|zone)\s+ten\b/],
+  ['member', /^(?:(?:id|ma)\s+thanh vien|thanh vien(?:\s+so|\s+id)?)\b/],
+  ['gateway', /^(?:gw|cong mac dinh|dia chi gateway)\b/],
+];
+
+export function readRoutingEvidence(protocol: RoutingProtocol, excerpt: string) {
+  const source = excerpt.trim().normalize('NFC');
+  const words = normalizeRequest(source);
+  if (protocol === 'ospf' && /^(?:area|vung)(?:\s+(?:la|is))?\s+backbone$/.test(words)) return { area: '0' };
+  const alias = evidenceAliases.find(([, pattern]) => pattern.test(words));
+  if (!alias) return readRoutingFields(protocol, source);
+  const [label, pattern] = alias;
+  const literal = source.slice(pattern.exec(words)![0].length).replace(/^\s*(?:[:=]\s*|(?:là|la|is)\s+)?/iu, '');
+  return readRoutingFields(protocol, label + ' ' + literal);
 }

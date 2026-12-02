@@ -2,13 +2,15 @@ import { ForwardingConflict } from './assistantForwarding.ts';
 import { resolveNetworkWorkOrder } from './assistantNetworkRequest.ts';
 import { triageAssistantWorkOrder } from './assistantTriage.ts';
 import type { AssistantAttachment } from './assistantAttachments.ts';
-import { normalizeRequest, resolveAssistantDevice } from './assistantIntent.ts';
+import { normalizeRequest, requestedScope, resolveAssistantDevice } from './assistantIntent.ts';
 import { runAssistantNetwork, isAssistantNetworkInput, updateAssistantNetwork } from './assistantNetwork.ts';
+import { requestedNetworkChat } from './assistantNetworkChat.ts';
 import { runAssistantChange, verifyChangeSnapshot, type ChangeVerification } from './assistantChange.ts';
 import { changePlatform, parseChangeAsIs, parseChangeTarget, type ChangeFacts, type ChangeValues, type ChangeKey } from './assistantChangeParser.ts';
 import { createChangeBaseline, listChangeBaselines, resolveChangeBaselines, saveChangeBaseline } from './assistantChangeRegistry.ts';
 import type { BaselineLevel } from './assistantChangeRegistry.ts';
-import { isRoutingOrder, runRoutingIntent, routingFollowup } from './assistantRoutingIntent.ts';
+import { isRoutingOrder, runRoutingIntent, routingFollowup, routingWorkResult } from './assistantRoutingIntent.ts';
+import { RoutingTextError } from './assistantRoutingFields.ts';
 import { compileFortiWan, isFortiWanIntent } from './assistantFortiWan.ts';
 import { amendPolicyEgress, compileFortiServices, isFortiServiceIntent } from './assistantFortiServices.ts';
 import { applyAssistantWorkspacePatch, assistantHasBlockingErrors } from './assistantPatch.ts';
@@ -29,6 +31,7 @@ export interface LocalWorkResult {
   verification?: ChangeVerification;
   routingReview?: string;
   routingOrder?: string;
+  routingNeedsInterpretation?: boolean;
   serviceOrder?: string;
   factoryReviewHosts?: string[];
 }
@@ -44,10 +47,12 @@ const observationName = (phase: 'after' | 'rollback', name: string) => (phase ==
   : /(?:^|[_. -])(?:post[-_ ]?rollback|after[-_ ]?rollback)(?=[_. -]|$)/i).test(name);
 
 
-function followNetwork(source: string, instructions: string, review?: NetworkFactoryReview, captures: NetworkHaCapture[] = []) {
+export function followNetwork(source: string, instructions: string, review?: NetworkFactoryReview, captures: NetworkHaCapture[] = []): LocalWorkResult {
   const active = instructions ? resolveNetworkWorkOrder(source, instructions) ?? updateAssistantNetwork(source, instructions) : source;
   const result = runAssistantNetwork(active, review, captures);
-  return { title: result.stage ? 'Topology · gói chuẩn bị HA' : 'Topology · gói theo thiết bị', summary: result.summary, files: result.ready ? result.files : result.stageFiles ?? [], topology: result.ready || result.stage || result.factoryReviewHosts.length ? active : undefined, factoryReviewHosts: result.factoryReviewHosts };
+  return { title: result.stage ? 'Topology · gói chuẩn bị HA' : 'Topology · gói theo thiết bị', summary: result.summary,
+    files: result.ready ? result.files : result.stageFiles ?? [], previewFiles: result.previewFiles,
+    topology: result.ready || result.stage || result.factoryReviewHosts.length ? active : undefined, factoryReviewHosts: result.factoryReviewHosts };
 }
 function keyParts(spec: string) {
   const match = /^([\p{L}\p{N}][\p{L}\p{N} ._-]{0,63})@([\w.-]{1,32})$/u.exec(spec.trim());
@@ -185,7 +190,7 @@ export function runLocalConversationTurn(raw: string, attachments: readonly Assi
   const readCurrent = reviewOnly.test(folded);
   const routingScopeReply = (previous?.routingReview || previous?.routingOrder) &&
     /^(?:(?:dung|xac nhan)[, ]+)?(?:day la )?(?:thiet bi moi|greenfield)\b/.test(folded) && !/\b(?:hostname|ten may)\b/.test(folded);
-  const fresh = !verify && !readCurrent && !routingScopeReply && (isRoutingOrder(raw) ||
+  const fresh = !verify && !readCurrent && !routingScopeReply && ((!attachments.length && requestedNetworkChat(raw)) || isRoutingOrder(raw) ||
     /^(?:brownfield|compliance|doi chieu|greenfield|thiet bi moi|luu baseline|danh sach baseline|topology|migration|di tru)\b/.test(folded) ||
     Boolean(triageAssistantWorkOrder(raw, attachments)));
   const prior = fresh ? undefined : previous;
@@ -199,7 +204,8 @@ export function runLocalConversationTurn(raw: string, attachments: readonly Assi
     return runLocalWorkOrder(continueLocalOrder(scoped, prior), attachments, draft, bound, prior?.topology,
       undefined, prior?.previousTarget, prior?.verification);
   } catch (error) {
-    return { ...prior, title: 'Cần bổ sung dữ liệu', summary: error instanceof Error ? error.message : 'Chưa thể hoàn tất yêu cầu cục bộ.', files: [], previewFiles: undefined };
+    return { ...prior, title: 'Cần bổ sung dữ liệu', summary: error instanceof Error ? error.message : 'Chưa thể hoàn tất yêu cầu cục bộ.', files: [],
+      previewFiles: undefined, routingNeedsInterpretation: error instanceof RoutingTextError };
   }
 }
 
@@ -247,14 +253,11 @@ export function runLocalWorkOrder(input: string, attachments: readonly Assistant
   }
   if (!attachments.length && !previousTopology && !(bound && draft.project.deployment)) {
     const routing = runRoutingIntent(text, bound ? draft : undefined);
-    if (routing) {
-      const { orderText, ...delivery } = routing;
-      return delivery.files.some(f => f.name === '01-Routing-Review.md')
-        ? { ...delivery, routingReview: orderText } : { ...delivery, routingOrder: orderText };
-    }
+    if (routing) return routingWorkResult(routing);
   }
   if (!attachments.length && /\b(?:brownfield|running[- ]config|thiet bi dang (?:chay|van hanh)|he thong (?:hien tai|dang van hanh)|cau hinh dang van hanh)\b/.test(folded))
     throw Error('Đính kèm running-config của đúng thiết bị để tạo delta và rollback theo hiện trạng.');
+  if (!attachments.length && (requestedNetworkChat(text) || requestedScope(text) === 'switch-batch')) return;
   const relevant = attachments.length || /(?:^|\n)(?:brownfield|greenfield|compliance|doi chieu|migration|di tru|luu baseline|dung baseline|ap dung baseline|thiet bi moi)\b/.test(folded) || isFortiServiceIntent(text) || isFortiWanIntent(text);
   if (!relevant) return;
   const currentFile = attachments.find(f => sourceName.test(normalizeRequest(f.name)));

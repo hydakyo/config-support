@@ -224,6 +224,14 @@ export function recordDeviceEdit(template: SwitchBatchTemplate, row: SwitchBatch
   return { ...updated, reviews };
 }
 
+export function batchFactoryGroups(batch: SwitchBatchWorkspace) {
+  return batch.templates.flatMap(template => {
+    const field = batchFields(template.workspace).find(({ key }) => key === 'factoryReviewed');
+    const rows = batch.devices.filter(row => row.selected && row.templateId === template.id);
+    return field && rows.length ? [{ template, rows, condition: field.options?.find(({ value }) => value === 'yes')?.label ?? field.label }] : [];
+  });
+}
+
 export function confirmBatchFactory(template: SwitchBatchTemplate, row: SwitchBatchDevice): SwitchBatchDevice {
   const workspace = batchDeviceWorkspace(template, row);
   if (!batchFields(workspace).some(({ key }) => key === 'factoryReviewed')) return row;

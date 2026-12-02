@@ -4,12 +4,14 @@ import { normalizeRequest } from './assistantIntent.ts';
 import type { DeviceCatalogEntry } from './model.ts';
 import { findAdapter } from './platforms/index.ts';
 import { isAssistantPlatformField } from './assistantPatch.ts';
+import { routingProtocolPatterns } from './assistantRoutingFields.ts';
+import { routingAdapterIssue } from './assistantRoutingIntent.ts';
 
 // Features with no general-purpose design input in the conventional workspace.
 // Specialized factory cleanup and HA internal mechanisms are not generic adapters.
 const unavailable = [
-  ['OSPF', /\bospf(?:v[23])?\b/], ['BGP', /\b(?:i|e)?bgp\b/],
-  ['SD-WAN', /\bsd[ -]?wan\b/], ['VPN IPsec/IKE', /\b(?:ipsec|ikev?[12]?|vpn)\b/],
+  ['OSPF', routingProtocolPatterns.ospf], ['BGP', routingProtocolPatterns.bgp],
+  ['SD-WAN', routingProtocolPatterns.sdwan], ['VPN IPsec/IKE', /\b(?:ipsec|ikev?[12]?|vpn)\b/],
   ['VXLAN/EVPN', /\b(?:vxlan|evpn)\b/], ['route-map', /\broute[ -]?map\b/],
   ['redistribution', /\bredistribut(?:ion|e)\b/],
   ['DHCP snooping', /\bdhcp\s+snooping\b/], ['port security', /\bport[ -]security\b/],
@@ -34,8 +36,8 @@ export function assistantCapabilities(entry: DeviceCatalogEntry) {
       fields.filter(field => field.section === 'interfaces').map(field => field.label),
     workOrders: [
       ...(entry.fortios && !entry.cloudProvider && !entry.hypervisor && entry.version==='7.6.7' ? ['Chi nhánh greenfield: cổng access, trunk và policy liên VLAN theo planning', 'Static route IPv4, address, firewall policy/SNAT, SD-WAN manual, bản review IKEv2'] : []),
-      ...(entry.model==='C9300-24T' && entry.version==='17.15.6' ? ['OSPFv2 cho một SVI'] : []),
-      ...(entry.model==='FG-201G' && entry.version==='7.6.7' ? ['eBGP IPv4 với một neighbor trực tiếp'] : []),
+      ...(!routingAdapterIssue('ospf', entry) ? ['OSPFv2 cho một SVI'] : []),
+      ...(!routingAdapterIssue('bgp', entry) ? ['eBGP IPv4 với một neighbor trực tiếp'] : []),
     ],
     topologies: topologies.map(kind => catalogTopologyLabels[kind]),
     services: entry.fortios && entry.version === '7.6.7' && entry.build === '3704' && !entry.hypervisor && !entry.cloudProvider
@@ -47,5 +49,5 @@ export function assistantCapabilities(entry: DeviceCatalogEntry) {
 export function capabilityQuestion(text: string) {
   const query = normalizeRequest(text.trim());
   return /^(?:cho (?:toi|minh) (?:biet|xem) |liet ke |xem )?(?:(?:kha nang|capabilities|tinh nang|chuc nang)(?:\s|$)|.*\bho tro (?:gi|nhung gi|nhung tinh nang|nhung chuc nang)\b)/i.test(query) ||
-    /\bco ho tro (?:ha|stack(?:wise)?|vpc|vsx|vsf|irf|mlag|mclag|fortilink|virtual chassis) (?:hay )?khong[?.!]*$/i.test(query);
+    /\bco ho tro (?:ha|stack(?:wise)?|vpc|vsx|vsf|irf|mlag|mclag|fortilink|virtual chassis|(?:e?bgp|ospf(?:v2)?)(?: ipv4)?|sd[ -]?wan) (?:hay )?khong[?.!]*$/i.test(query);
 }

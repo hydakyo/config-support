@@ -14,7 +14,7 @@ import { fortiDnsTransports, fortiSyslogFormats } from './baseline.ts';
 import { assistantCatalogGroups, findAssistantModelHints } from './assistantCatalog.ts';
 import { assistantDeploymentContext, assistantDeploymentFieldPaths, assistantDeploymentShape, blockedAssistantField } from './assistantDeploymentFields.ts';
 export { findAssistantModelHints } from './assistantCatalog.ts';
-import { batchSelectionResults, batchSwitchCatalog, evaluateBatchDevice, newBatchDevice, newSwitchTemplate, type SwitchBatchWorkspace } from './switchFleet.ts';
+import { batchDeviceLimit, batchSelectionResults, batchSwitchCatalog, evaluateBatchDevice, newBatchDevice, newSwitchTemplate, type SwitchBatchWorkspace } from './switchFleet.ts';
 import { fortiBaselineOverrideSchema, type AssistantPlan, type AssistantSwitchBatchPatch, type AssistantWorkspacePatch } from './assistantContract.ts';
 import type { DeviceCatalogEntry, Issue, ProjectInput } from './model.ts';
 
@@ -84,7 +84,8 @@ function safeDeviceContext(entry: DeviceCatalogEntry, variants: DeviceCatalogEnt
   };
 }
 
-type ContextOptions = { priorUserMessages?: readonly string[]; hasDeviceTarget?: boolean };
+type ContextOptions = { priorUserMessages?: readonly string[]; hasDeviceTarget?: boolean;
+  batchAllocation?: { count: number; templateName?: string; managementVlanId?: string } };
 
 function candidateEntries(query: string, current: DeviceCatalogEntry | undefined, history: readonly string[]) {
   let hints = findAssistantModelHints(query);
@@ -186,6 +187,7 @@ export function buildAssistantContext(workspace: WorkspaceDraft, batch: SwitchBa
     baselineFields: isFortiGate ? fortiBaselineFields : [],
     currentDesign: current ? safeDesign(workspace.project, workspace.values) : undefined,
     switchBatch: safeBatchContext(batch),
+    ...(options.batchAllocation ? { batchAllocation: options.batchAllocation } : {}),
     contextOmissions: [] as string[],
     policy: [
       'catalogCandidates là các kết quả tra từ lời người dùng. Nếu thiếu model, hỏi đúng SKU. Không chọn model khác để thay thế.',
@@ -495,7 +497,9 @@ export function applyAssistantSwitchBatchPatch(batch: SwitchBatchWorkspace, sour
       active = { ...existing, workspace: applied.workspace,
         managementVlanId: safeValue(template.managementVlanId, 'VLAN quản trị') ?? existing.managementVlanId };
       next.templates = next.templates.map((item) => item.id === existing.id ? active! : item);
-      next.devices = next.devices.map((row) => row.templateId === existing.id ? { ...row, reviews: undefined } : row);
+      if (active.managementVlanId !== existing.managementVlanId || serializeWorkspaceDraft(active.workspace) !== serializeWorkspaceDraft(existing.workspace)) {
+        next.devices = next.devices.map((row) => row.templateId === existing.id ? { ...row, reviews: undefined } : row);
+      }
     } else {
       try {
         active = { ...newSwitchTemplate(templateName, applied.workspace),
@@ -518,21 +522,26 @@ export function applyAssistantSwitchBatchPatch(batch: SwitchBatchWorkspace, sour
       issues.push(issue('switchBatch.devices', 'Hãy chọn model và tạo mẫu switch trước khi thêm thiết bị.'));
       return { batch, issues, rejected: true };
     }
-    if (patch.devices.length > 100) return reject('switchBatch.devices', 'Mỗi tin nhắn chỉ thêm tối đa 100 switch.');
+    if (patch.devices.length > batchDeviceLimit) return reject('switchBatch.devices', `Mỗi tin nhắn chỉ thêm tối đa ${batchDeviceLimit} switch.`);
+    const addedNames = new Set<string>();
     for (const item of patch.devices) {
       const hostname = safeValue(item?.hostname, 'hostname')?.trim() ?? '';
       const managementCidr = safeValue(item?.managementCidr, 'managementCidr')?.trim() ?? '';
       if (!hostname || safeValue(item?.managementCidr, 'managementCidr') === undefined) {
         return reject('switchBatch.devices', 'Mỗi switch cần hostname. Nhập IP/CIDR quản trị nếu đã có thiết kế.');
       }
+      if (addedNames.has(hostname.toLowerCase())) return reject('switchBatch.devices', `Hostname ${hostname} xuất hiện nhiều lần trong cùng yêu cầu.`);
+      addedNames.add(hostname.toLowerCase());
       const existing = next.devices.find((row) => row.templateId === active!.id && row.hostname.toLowerCase() === hostname.toLowerCase());
-      if (existing) next.devices = next.devices.map((row) => row.id === existing.id
-        ? { ...row, managementCidr, reviews: undefined } : row);
+      if (existing) {
+        if (existing.managementCidr !== managementCidr) next.devices = next.devices.map((row) => row.id === existing.id
+          ? { ...row, managementCidr, reviews: undefined } : row);
+      }
       else next.devices = [...next.devices, newBatchDevice(active.id, hostname, managementCidr)];
     }
   }
-  if (next.devices.length > 100) {
-    issues.push(issue('switchBatch.devices', 'Mỗi đợt hỗ trợ tối đa 100 switch. Tách danh sách thành các đợt nhỏ hơn.'));
+  if (next.devices.length > batchDeviceLimit) {
+    issues.push(issue('switchBatch.devices', `Mỗi đợt hỗ trợ tối đa ${batchDeviceLimit} switch. Tách danh sách thành các đợt nhỏ hơn.`));
     return { batch, issues, rejected: true };
   }
   const results = new Map(next.devices.flatMap((row) => {

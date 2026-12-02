@@ -81,6 +81,8 @@ test('hardware gates can only be acknowledged for a matching planning input and 
   assert.equal(blocked.ready, false);
   assert.deepEqual(blocked.factoryReviewHosts, ['ACC']);
   assert.deepEqual(blocked.files, []);
+  assert.match(blocked.previewFiles?.find(f => f.name === 'devices/ACC/02-interfaces.cli')?.text ?? '', /switchport access vlan 20/);
+  assert.match(blocked.stageFiles?.find(f => f.name === '02-Cabling.md')?.text ?? '', /L1 \| CORE-A \| Gi1\/0\/1 \| ACC \| Ethernet1/);
   const intent = readNetworkIntent(arista);
   assert.equal(run(JSON.stringify({ ...intent, factoryReviewed: true })).ready, false);
   assert.equal(run(arista, { input: arista, hosts: ['CORE-A'] }).ready, false);

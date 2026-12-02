@@ -13,6 +13,19 @@ const references = {
   ospf: 'https://www.cisco.com/c/en/us/td/docs/switches/lan/catalyst9300/software/release/17-15/configuration_guide/rtng/b_1715_rtng_9300_cg/configuring_ospf.html',
 };
 
+const ebgpModels = ['FG-100F', 'FG-200F', 'FG-201G'];
+
+export function routingAdapterIssue(protocol: RoutingProtocol, device: DeviceCatalogEntry) {
+  const physicalForti = device.fortios && !device.cloudProvider && !device.hypervisor && device.version === '7.6.7' && device.build === '3704';
+  if (protocol === 'bgp' && (!physicalForti || !ebgpModels.includes(device.model))) {
+    return 'Adapter eBGP IPv4 hiện hỗ trợ ' + ebgpModels.join(', ') + ' chạy FortiOS 7.6.7 build 3704.';
+  }
+  if (protocol === 'ospf' && (device.model !== 'C9300-24T' || device.version !== '17.15.6')) {
+    return 'Adapter OSPFv2 hiện hỗ trợ một SVI trên C9300-24T 17.15.6.';
+  }
+  if (protocol === 'sdwan' && !physicalForti) return 'Adapter SD-WAN cần FortiGate vật lý 7.6.7 build 3704.';
+}
+
 export const routingExamples = {
   ospf: 'Thiết bị mới C9300-24T 17.15.6 hostname CORE-X, cấu hình OSPF process 2 area 0 trên VLAN 100 192.0.2.1/24, router-id 198.51.100.1.',
   bgp: 'Thiết bị mới FG-201G FortiOS 7.6.7 hostname EDGE-2, tạo BGP local AS 64512 và neighbor 192.0.2.2 remote AS 64513, router-id 192.0.2.1, trên port9 192.0.2.1/24 VRF 0.',
@@ -34,6 +47,11 @@ interface RoutingDelivery {
   summary: string;
   files: ExportFile[];
   previewFiles?: ExportFile[];
+}
+
+export function routingWorkResult({ orderText, ...delivery }: RoutingDelivery & { orderText: string }) {
+  return delivery.files.some(({ name }) => name === '01-Routing-Review.md')
+    ? { ...delivery, routingReview: orderText } : { ...delivery, routingOrder: orderText };
 }
 
 const header = /^(?:(greenfield|thiet bi moi)\s+)?(?:(?:tao|cau hinh|thiet lap)\s+(?:cho\s+)?)?(?:tren\s+)?(?:(?:cisco\s+)?catalyst\s+|fortinet\s+)?(fortigate\s+\d+[a-z]+|[a-z0-9-]+)[,;]?\s+(?:chay\s+)?(?:(?:fortios|ios xe|firmware)\s+)?(\d+\.\d+\.\d+)(?:\s+build\s+(\d+))?(?:\s+rev(?:ision)?\s*(\d+))?[,;]?\s+(?:hostname|ten may)\s+([a-z0-9-]+)\s*[,;\n]\s*(?:(?:tao|cau hinh|thiet lap|configure)\s+)?(e?bgp|ospf(?:v2)?|sd[- ]?wan)\b\s*([\s\S]*)$/d;
@@ -204,11 +222,8 @@ export function runRoutingIntent(text: string, draft?: WorkspaceDraft): (Routing
     return { orderText: source, title: 'Nhận diện thiết bị · ' + hostname, summary, files: [{name: '01-Routing-Review.md', text: summary}]};
   }
   const device = matches[0];
-  if (protocol === 'bgp' && (device.model !== 'FG-201G' || version !== '7.6.7')) reject('Adapter eBGP IPv4 hiện hỗ trợ FG-201G 7.6.7.');
-  if (protocol === 'ospf' && (device.model !== 'C9300-24T' || version !== '17.15.6')) reject('Adapter OSPFv2 hiện hỗ trợ một SVI trên C9300-24T 17.15.6.');
-  if (protocol === 'sdwan' && (!device.fortios || device.cloudProvider || device.hypervisor || version !== '7.6.7' || device.build !== '3704')) {
-    reject('Adapter SD-WAN cần FortiGate vật lý 7.6.7 build 3704.');
-  }
+  const unsupported = routingAdapterIssue(protocol, device);
+  if (unsupported) reject(unsupported);
   const body = source.slice(...head.indices![8]).replace(/[.!?]$/, '').trim();
   const fields = readRoutingFields(protocol, body);
   const fromDraft = fillFromDraft(protocol, fields, draft, device, hostname);

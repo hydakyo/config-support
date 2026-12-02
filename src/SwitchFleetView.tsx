@@ -7,7 +7,7 @@ import { readWorkspaceDraft, type WorkspaceDraft } from './draft';
 import type { Issue } from './model';
 import { WorkspaceOverridesContext } from './workspaceOverrides';
 import { managementVlans, supportsManagementVlan, switchAddresses } from './switchManagement';
-import { allocateBatchAddresses, batchDeviceLimit, batchDraftMaxBytes, batchFields, batchSelectionResults, batchSwitchCatalog,
+import { allocateBatchAddresses, batchDeviceLimit, batchDraftMaxBytes, batchFactoryGroups, batchFields, batchSelectionResults, batchSwitchCatalog,
   batchReviewFields, confirmBatchFactory, effectiveBatchWorkspace, evaluateBatchDevice, newBatchDevice,
   newSwitchTemplate, parseBatchDeviceTable, recordDeviceEdit,
   type BatchDeviceResult, type SwitchBatchDevice, type SwitchBatchTemplate, type SwitchBatchWorkspace } from './switchFleet';
@@ -192,10 +192,8 @@ export default function SwitchFleet({ batch, setBatch, source, close, onOpenAssi
     const matches = `${row.hostname} ${template?.name} ${template?.workspace.project.device.model}`.toLowerCase().includes(search.toLowerCase());
     return matches && (filter === 'all' || (filter === 'selected' ? row.selected : filter === 'ready' ? results.get(row.id)?.ready : !results.get(row.id)?.ready));
   });
-  const confirmable = selected.filter((row) => {
-    const template = batch.templates.find(({ id }) => id === row.templateId);
-    return template && batchFields(template.workspace).some(({ key }) => key === 'factoryReviewed');
-  });
+  const factoryGroups = batchFactoryGroups(batch);
+  const confirmable = factoryGroups.flatMap(({ rows }) => rows);
   useEffect(() => {
     if (exportController.current) { exportController.current.abort(); exportController.current = undefined; setProgress(undefined); }
   }, [batch]);
@@ -435,11 +433,9 @@ export default function SwitchFleet({ batch, setBatch, source, close, onOpenAssi
         }}>Thêm danh sách</button></div>
     </BatchDialog>}
     {modal === 'confirm' && <BatchDialog title={`Xác nhận ${confirmable.length} switch xuất xưởng`} close={() => setModal(undefined)}>
-      <ul className="batch-confirm-list">{batch.templates.map((template) => {
-        const matching = confirmable.filter(({ templateId }) => templateId === template.id);
-        const field = batchFields(template.workspace).find(({ key }) => key === 'factoryReviewed');
-        return matching.length ? <li key={template.id}><strong>{template.name} · {matching.length} switch</strong><p>{field?.options?.find(({ value }) => value === 'yes')?.label}</p></li> : null;
-      })}</ul>
+      <ul className="batch-confirm-list">{factoryGroups.map(({ template, rows, condition }) => (
+        <li key={template.id}><strong>{template.name} · {rows.length} switch</strong><p>{condition}</p></li>
+      ))}</ul>
       <label className="batch-confirm-label"><input type="checkbox" checked={confirmed} onChange={(event) => setConfirmed(event.target.checked)} /> Tôi đã đối chiếu các điều kiện trên cho từng switch trong nhóm được chọn.</label>
       <div className="batch-dialog-actions"><button className="button secondary" onClick={() => setModal(undefined)}>Hủy</button>
         <button className="button primary" disabled={!confirmed} onClick={() => {

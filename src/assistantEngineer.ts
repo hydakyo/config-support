@@ -4,21 +4,27 @@ import { localCatalogBaselinePlan } from './assistantCatalogBaseline.ts';
 import { checkFortiBaselineProposal, describeFortiRequirements, readFortiRequirements, verifyFortiBaseline } from './assistantFortiRequirements.ts';
 import { evaluateWorkspace } from './evaluateWorkspace.ts';
 import { localFortiGatePlan } from './assistantLocal.ts';
-import { scopeFortiHaTurns } from './assistantFortiHaDesign.ts';
+import { assistantJobBoundary, assistantMessagesForTurns, assistantNarrowPrefix, requestedAssistantHostname } from './assistantConversation.ts';
+import { findAssistantModelHints } from './assistantCatalog.ts';
 import { localStackIntent, localSwitchIntent } from './assistantSwitchIntent.ts';
+import { applyBatchRangeToPlan, declaredSwitchBatchCount, localBatchRangePlan, readAssistantBatchRange } from './assistantBatchIntent.ts';
 import { checkPlanTarget, normalizeRequest, requestedScope, resolveAssistantDevice } from './assistantIntent.ts';
+import { groundedNetworkChat, localNetworkChat, networkChatScopeIssue, requestedNetworkChat } from './assistantNetworkChat.ts';
 import { checkAssistantTopologyPlan, resolveAssistantTopology } from './assistantTopologyIntent.ts';
 import { checkAssistantVniPlan, localNexusVniPlan, readAssistantVniRequest, requestsVni, unsupportedVniScope } from './assistantVxlanIntent.ts';
+import { compileRoutingPlan, requestedRoutingProtocol, routingFeatureLabels, routingLanguageHold } from './assistantRoutingPlanner.ts';
+import { routingAdapterIssue } from './assistantRoutingIntent.ts';
 import { sameDeviceTarget } from './deviceIdentity.ts';
 import { readAssistantPlan, containsConfigurationText } from './assistantPlanValidation.ts';
 import { checkAssistantDesignFacts, checkAssistantNetworkIntent, checkCompiledVlanCoverage, checkFortiRowAssignments } from './assistantDesignFacts.ts';
 import { buildAssistantContext, applyAssistantWorkspacePatch, applyAssistantSwitchBatchPatch, assistantHasBlockingErrors } from './assistantPatch.ts';
 import { encodeAssistantTurn } from './assistantTurn.ts';
 import { fetchAssistantApi } from './assistantSession.ts';
+import { followNetwork } from './assistantWorkOrder.ts';
 import type { AssistantProgress } from './assistantStore.ts';
 import type { WorkspaceDraft } from './draft.ts';
-import { emptySwitchBatch, type SwitchBatchWorkspace } from './switchFleet.ts';
-import type { Issue } from './model.ts';
+import { batchDeviceLimit, batchSwitchCatalog, emptySwitchBatch, type SwitchBatchTemplate, type SwitchBatchWorkspace } from './switchFleet.ts';
+import type { DeviceCatalogEntry, Issue } from './model.ts';
 import { parseCidr } from './validator.ts';
 
 type Target = 'device' | 'switch-batch';
@@ -81,13 +87,41 @@ function normalizeNetworkPatch(input: AssistantWorkspacePatch, portNames: readon
 }
 
 export async function runAssistantDesignTurn(input: DesignTurn, requestPlan: RequestPlan = hostedPlan): Promise<AssistantTurnResult> {
-  const { workspace, batch, text, target, progress, localOnly } = input;
-  let turns = scopeFortiHaTurns(input.turns);
+  const { text, localOnly } = input;
+  const boundary = assistantJobBoundary(input.turns, input.progress.deviceIdentified ? input.workspace.project.device : undefined, input.target);
+  const separateJob = boundary !== undefined;
+  const workspace: WorkspaceDraft = separateJob ? {
+    project: { device: { ...input.workspace.project.device, hostname: '' }, profile: 'standard',
+      baseline: {}, physical: [], aggregates: [], vlans: [] }, values: {},
+  } : input.workspace;
+  const batch = separateJob ? emptySwitchBatch() : input.batch;
+  const target = separateJob ? requestedScope(input.turns[boundary]) ?? 'device' : input.target;
+  const progress = separateJob ? { deviceIdentified: false } : input.progress;
+  const scopedTurns = input.turns.slice(boundary);
   // A user can explicitly narrow an earlier blocked compound request to a supported subset.
-  if (/^(?:chi|chi can|only)\s+/i.test(normalizeRequest(text))) turns = [text.replace(/^(?:chỉ cần|chỉ|chi can|chi|only)\s+/iu, '')];
+  const narrowing = scopedTurns.findLastIndex(turn => assistantNarrowPrefix.test(turn));
+  const requestedTurns = scopedTurns.slice(Math.max(0, narrowing));
+  const turns = requestedTurns.map(turn => turn.replace(assistantNarrowPrefix, '').replace(/^(?:bây giờ|giờ|tiếp theo|sau đó)[, ]+/iu, ''));
+  const localTexts = new Set(input.requestMessages.filter(message => message.localOnly).map(message => message.content));
+  let retainedIdentity = '';
+  if (narrowing > 0 && !requestedAssistantHostname(turns)) {
+    const hints = findAssistantModelHints(turns[0]);
+    if (!hints.exactModels.length && !hints.unknownModels.length && !hints.familyModels.length) {
+      const priorTurns = scopedTurns.slice(0, narrowing).filter(turn => localOnly || !localTexts.has(turn));
+      const hostname = requestedAssistantHostname(priorTurns);
+      const entry = resolveAssistantDevice(priorTurns).entry;
+      if (hostname && entry) {
+        retainedIdentity = [/^\d+$/.test(entry.model) ? `${entry.vendor} ${entry.model}` : entry.model, entry.version,
+          entry.build && 'build ' + entry.build, entry.hardwareRevision, 'hostname ' + hostname].filter(Boolean).join(' ');
+        turns.unshift(retainedIdentity);
+      }
+    }
+  }
+  const scopedMessages = assistantMessagesForTurns(input.requestMessages, requestedTurns);
   const steps: AssistantToolStep[] = ['identify_device', 'get_capabilities'];
-  const result: AssistantTurnResult = { workspace, batch, target, message: '', steps,
-    progress: { ...progress, pendingFrom: input.hold, localBaselinePending: localOnly } };
+  const result: AssistantTurnResult = { workspace: input.workspace, batch: input.batch, target: input.target, message: '', steps,
+    progress: { ...input.progress, pendingFrom: boundary ? assistantMessagesForTurns(input.requestMessages, scopedTurns)[0]?.id ?? input.hold : input.hold,
+      localBaselinePending: localOnly } };
   const stop = (message: string) => ({ ...result, message });
   const current = progress.deviceIdentified ? workspace.project.device : undefined;
   const resolved = resolveAssistantDevice(turns, current);
@@ -98,9 +132,43 @@ export async function runAssistantDesignTurn(input: DesignTurn, requestPlan: Req
     return stop([caps.firmware, 'Baseline: ' + caps.baseline.join(', '), 'Interfaces: ' + (caps.interfaces.join(', ') || 'Xem theo topology'),
       ...(caps.workOrders.length ? ['Tác vụ qua chat: '+caps.workOrders.join(' · ')] : []), 'Topology: ' + ['standalone', ...caps.topologies].join(', '), ...(caps.services.length ? ['Yêu cầu greenfield standalone: ' + caps.services.join(', ')] : []), 'Nguồn theo catalog: ' + caps.sources.slice(0, 2).map(source => source.url).join(' · ')].join('\n'));
   }
+  const combined = turns.join(' ');
+  if (requestedNetworkChat(combined)) {
+    const scopeIssue = networkChatScopeIssue(combined);
+    if (scopeIssue) return stop(scopeIssue);
+    steps.push('plan_intent');
+    try {
+      let source = localNetworkChat(turns);
+      if (!source) {
+        if (input.offline || localOnly) {
+          return stop('Mô tả hostname, model, firmware và từng link trên các câu riêng hoặc dùng mẫu Topology.');
+        }
+        const messages = scopedMessages.filter(message => !message.localOnly);
+        if (messages.at(-1)?.content !== text || containsConfigurationText(messages.map(message => message.content))) {
+          return stop('Hãy dùng mẫu Topology trên máy cho nội dung có CLI hoặc thông tin truy cập.');
+        }
+        const publicTurns = requestedTurns.filter(turn => !localTexts.has(turn));
+        const context = buildAssistantContext(workspace, emptySwitchBatch(), 'device', text, {
+          priorUserMessages: publicTurns.slice(0, -1), hasDeviceTarget: false,
+        });
+        const plan = await requestPlan(messages, context);
+        if (plan.clarifications.length) return stop(plan.clarifications.join('\n'));
+        if (!plan.topologyPlan || plan.routingPlan || plan.switchBatchPatch || Object.keys(plan.workspacePatch).length) {
+          return stop('Chưa đối chiếu được thiết bị và link từ mô tả. Hãy ghi hostname và cổng ở mỗi đầu link.');
+        }
+        source = groundedNetworkChat(publicTurns, plan.topologyPlan.evidence);
+      }
+      steps.push('validate_design');
+      const delivery = followNetwork(source, '');
+      if (delivery.files.some(({ name }) => name.endsWith('.cli')) || delivery.previewFiles?.length) steps.push('generate_configuration');
+      return { ...result, message: delivery.summary,
+        progress: { ...result.progress, delivery, pendingFrom: delivery.topology ? undefined : result.progress.pendingFrom } };
+    } catch (error) {
+      return stop(error instanceof Error ? error.message : 'Chưa biên dịch được topology.');
+    }
+  }
   const requestedTopology = resolved.entry && resolveAssistantTopology(turns, resolved.entry);
   if (requestedTopology?.question) return stop(requestedTopology.question);
-  const combined = turns.join(' ');
   const scope = requestedScope(text) ?? turns.map(requestedScope).filter(Boolean).at(-1);
   let vniRequest: ReturnType<typeof readAssistantVniRequest>;
   if (requestsVni(combined)) {
@@ -116,19 +184,61 @@ export async function runAssistantDesignTurn(input: DesignTurn, requestPlan: Req
     catch (error) { return stop((error as Error).message); }
     if (!vniRequest) return stop('Bạn muốn ánh xạ VLAN nào vào VNI nào? Ví dụ VLAN 200 VNI 10200.');
   }
-  const unsupported = unsupportedAssistantFeatures(combined).filter(feature => !vniRequest || feature !== 'VXLAN/EVPN');
+  const routing = requestedRoutingProtocol(combined);
+  const unsupported = unsupportedAssistantFeatures(routing ? combined.replace(/\bvrf\b/gi, ' ') : combined)
+    .filter(feature => (!vniRequest || feature !== 'VXLAN/EVPN') && (!routing || feature !== routingFeatureLabels[routing]));
   if (unsupported.length) return stop('Lượt này chưa thể biên dịch ' + unsupported.join(', ') +
     '. Với FortiOS 7.6.7 vật lý standalone, dùng mẫu Route và policy, SD-WAN hoặc VPN IKEv2 theo phạm vi. Để tạo riêng phần còn lại, nhắn “Chỉ …” kèm yêu cầu và thiết bị.');
-  const canUseLocal = localOnly || (scope !== 'switch-batch' && (target === 'device' || scope === 'device' || vniRequest || /(?:fortigate|\bfg-\d)/i.test(text)));
+  if (routing) {
+    const hold = routingLanguageHold(combined);
+    if (hold) return stop(hold);
+    if (!resolved.entry) return stop(resolved.question!);
+    const adapterIssue = routingAdapterIssue(routing, resolved.entry);
+    if (adapterIssue) return stop(adapterIssue);
+    if (scope === 'switch-batch' || (requestedTopology?.kind && requestedTopology.kind !== 'standalone') ||
+        (current && sameDeviceTarget(current, resolved.entry) && workspace.project.deployment)) {
+      return stop('Luồng routing này yêu cầu một thiết bị standalone.');
+    }
+  }
+  let batchRange: ReturnType<typeof readAssistantBatchRange>;
+  let declaredCount: ReturnType<typeof declaredSwitchBatchCount>;
+  let rangeTemplate: SwitchBatchTemplate | undefined;
+  let rangeEntry: DeviceCatalogEntry | undefined;
+  if ((scope ?? target) === 'switch-batch' && !localOnly) {
+    try {
+      const managementReply = input.lastQuestion?.startsWith('Bạn muốn gán dải IP vào VLAN quản trị nào?') && /^(\d{1,4})[.!]?$/.exec(text.trim());
+      batchRange = readAssistantBatchRange(managementReply ? [...turns.slice(0, -1), 'VLAN quản trị ' + managementReply[1]] : turns);
+      if (!batchRange) declaredCount = declaredSwitchBatchCount(turns);
+    } catch (error) { return stop((error as Error).message); }
+    if (declaredCount !== undefined && (declaredCount < 1 || declaredCount > batchDeviceLimit)) return stop(`Một đợt nhận từ 1 đến ${batchDeviceLimit} switch.`);
+    if (batchRange) {
+      const range = batchRange;
+      rangeTemplate = range.templateName ? batch.templates.find(({ name }) => name.toLowerCase() === range.templateName!.toLowerCase())
+        : batch.templates.length === 1 ? batch.templates[0] : undefined;
+      if (!range.templateName && batch.templates.length > 1) return stop('Đợt đang có nhiều mẫu. Bạn cho biết tên mẫu cho dải hostname này nhé.');
+      const rangeTarget = resolveAssistantDevice(turns, rangeTemplate?.workspace.project.device);
+      if (!rangeTarget.entry) return stop(rangeTarget.question!);
+      if (!batchSwitchCatalog.includes(rangeTarget.entry)) return stop('Chọn model switch Ethernet standalone trong catalog cho đợt cấu hình.');
+      rangeEntry = rangeTarget.entry;
+      if (range.devices.some(row => row.managementCidr) && !range.managementVlanId && !rangeTemplate?.managementVlanId) {
+        return stop('Bạn muốn gán dải IP vào VLAN quản trị nào? Ví dụ VLAN quản trị 99.');
+      }
+      const requestedHosts = new Set(range.devices.map(({ hostname }) => hostname.toLowerCase()));
+      const existingHost = batch.devices.find(row => row.templateId !== rangeTemplate?.id && requestedHosts.has(row.hostname.toLowerCase()));
+      if (existingHost) return stop(`Hostname ${existingHost.hostname} đã thuộc một mẫu khác. Hãy chọn đúng mẫu hoặc dải hostname cần tạo.`);
+    }
+  }
+  const canUseLocal = !routing && (localOnly || (scope !== 'switch-batch' && (target === 'device' || scope === 'device' || vniRequest || /(?:fortigate|\bfg-\d)/i.test(text))));
   steps.push('resolve_baseline', 'plan_intent');
-  let plan = canUseLocal ? localFortiGatePlan(turns, workspace, progress.deviceIdentified, input.lastQuestion) : undefined;
+  let plan = batchRange ? localBatchRangePlan(batchRange, workspace, rangeTemplate)
+    : canUseLocal ? localFortiGatePlan(turns, workspace, progress.deviceIdentified, input.lastQuestion) : undefined;
   if (canUseLocal && !plan && !localOnly) {
     plan = (vniRequest && localNexusVniPlan(vniRequest, workspace, progress.deviceIdentified, input.lastQuestion)) ??
       localStackIntent(requestedTopology?.kind, turns, workspace, progress.deviceIdentified, input.lastQuestion) ??
       localSwitchIntent(turns, workspace, progress.deviceIdentified, input.lastQuestion) ??
       localCatalogBaselinePlan(turns, workspace, progress.deviceIdentified, input.lastQuestion);
   }
-  if (!plan && turns.length > 1 && /^(?:tạo |cấu hình |baseline )?(?:baseline )?(?:FortiGate|FG-)/i.test(text)) {
+  if (!routing && !plan && turns.length > 1 && /^(?:tạo |cấu hình |baseline )?(?:baseline )?(?:FortiGate|FG-)/i.test(text)) {
     const fresh = localFortiGatePlan([text], workspace, false);
     if (fresh && !fresh.clarifications.length) plan = fresh;
   }
@@ -136,17 +246,17 @@ export async function runAssistantDesignTurn(input: DesignTurn, requestPlan: Req
   if (!plan) {
     if (localOnly) return stop('Baseline vừa nhập dành cho FortiGate. Cho biết model FortiGate, firmware và hostname để xử lý trên máy.');
     if (input.offline) return stop('Yêu cầu này cần trợ lý trực tuyến hoặc thêm dữ liệu thiết kế. Bản offline hỗ trợ baseline theo catalog, VLAN FortiGate và VLAN, access, trunk, LACP trên switch standalone tương thích.');
-    let scopedMessages = input.requestMessages;
-    if (turns.length < input.turns.length) {
-      const index = scopedMessages.findLastIndex(message => message.role === 'user' && message.content === turns[0]);
-      if (index >= 0) scopedMessages = scopedMessages.slice(index);
-    }
-    const messages = scopedMessages.filter(message => !message.localOnly);
-    const localTexts = new Set(input.requestMessages.filter(message => message.localOnly).map(message => message.content));
+    let messages = scopedMessages.filter(message => !message.localOnly);
     if (localTexts.has(text) || messages.at(-1)?.content !== text) return stop('Yêu cầu có nguồn cục bộ. Hãy dùng trình xử lý tệp trên máy.');
-    const publicTurns = turns.filter(turn => !localTexts.has(turn));
+    const publicTurns = requestedTurns.filter(turn => !localTexts.has(turn));
+    if (retainedIdentity) {
+      messages = [{ ...messages[0], content: retainedIdentity + '\n' + messages[0].content }, ...messages.slice(1)];
+      publicTurns.unshift(retainedIdentity);
+    }
     const context = buildAssistantContext(workspace, progress.localDesign ? emptySwitchBatch() : batch, scope ?? target, text, {
       priorUserMessages: publicTurns.slice(0, -1), hasDeviceTarget: progress.deviceIdentified && !progress.localDesign,
+      batchAllocation: batchRange && { count: batchRange.devices.length, templateName: batchRange.templateName ?? rangeTemplate?.name,
+        managementVlanId: batchRange.managementVlanId ?? rangeTemplate?.managementVlanId },
     });
     if (progress.localDesign) context.contextOmissions.push('currentDesign', 'switchBatch');
     if (containsConfigurationText(messages.map(message => message.content)) || containsConfigurationText(context.currentDesign) ||
@@ -154,12 +264,42 @@ export async function runAssistantDesignTurn(input: DesignTurn, requestPlan: Req
     plan = await requestPlan(messages, context);
   }
   if (plan.clarifications.length) return stop(plan.clarifications.join('\n'));
+  if (plan.topologyPlan) return stop('Nêu rõ yêu cầu tạo topology và các thiết bị cần kết nối.');
+  if (batchRange && rangeEntry) {
+    try { plan = applyBatchRangeToPlan(plan, batchRange, rangeEntry, rangeTemplate); }
+    catch (error) { return stop((error as Error).message); }
+  } else if (declaredCount !== undefined && plan.switchBatchPatch) {
+    const distinct = new Set(plan.switchBatchPatch.devices?.map(({ hostname }) => hostname.toLowerCase())).size;
+    if (distinct !== declaredCount) return stop(`Bạn giao ${declaredCount} switch, thiết kế mới có ${distinct} hostname. Hãy nêu đủ hostname hoặc dải hostname cần tạo.`);
+  }
+  if (routing || plan.routingPlan) {
+    if (!routing || !resolved.entry || !plan.routingPlan || plan.switchBatchPatch || Object.keys(plan.workspacePatch).length) {
+      return stop('Chưa nhận được bộ thông số có thể đối chiếu cho yêu cầu routing. Hãy nêu giao thức, thiết bị và các vai trò cần thiết lập.');
+    }
+    steps.push('validate_design');
+    try {
+      const delivery = compileRoutingPlan(plan.routingPlan, routing, requestedTurns.filter(turn => !localTexts.has(turn)),
+        resolved.entry, progress.deviceIdentified ? workspace : undefined);
+      const configured = delivery.files.some(({ name }) => name.endsWith('.cli'));
+      if (configured || delivery.previewFiles?.length) steps.push('generate_configuration');
+      return { ...result, message: delivery.summary,
+        progress: { ...result.progress, delivery, pendingFrom: configured ? undefined : result.progress.pendingFrom } };
+    } catch (error) { return stop(error instanceof Error ? error.message : 'Chưa biên dịch được yêu cầu routing.'); }
+  }
   const templateName = plan.switchBatchPatch?.template?.name;
   const template = templateName ? batch.templates.find(item => item.name.toLowerCase() === templateName.toLowerCase())
     : batch.templates.length === 1 ? batch.templates[0] : undefined;
   steps.push('validate_design');
   const mismatch = checkPlanTarget(plan, turns, current, target, template?.workspace.project.device);
   if (mismatch) return stop(mismatch);
+  const expectedHostname = !plan.switchBatchPatch && Object.keys(plan.workspacePatch).length ? requestedAssistantHostname(turns) : undefined;
+  if (expectedHostname) {
+    const proposed = plan.workspacePatch.device?.hostname;
+    if (proposed && proposed.toLowerCase() !== expectedHostname.toLowerCase()) {
+      return stop('Yêu cầu ghi hostname ' + expectedHostname + ', nhưng bản thiết kế trả về dùng ' + proposed + '. Hãy xác nhận hostname cần cấu hình.');
+    }
+    plan.workspacePatch.device = { ...plan.workspacePatch.device, hostname: expectedHostname };
+  }
   const vniPatch = plan.workspacePatch.platform?.vxlanVnis;
   if (plan.switchBatchPatch?.template?.platform?.vxlanVnis || (vniRequest && (plan.switchBatchPatch || plan.workspacePatch.deployment))) {
     return stop('Ánh xạ VLAN–VNI trong chat áp dụng cho một Nexus standalone.');
@@ -205,8 +345,13 @@ export async function runAssistantDesignTurn(input: DesignTurn, requestPlan: Req
     plan = { ...plan, workspacePatch: { ...plan.workspacePatch,
       baseline: { ...plan.workspacePatch.baseline, ...explicitBaseline } } };
   }
-  const checkFacts = () => online ? checkAssistantDesignFacts(plan!, turns, workspace, batch, progress.deviceIdentified) ??
-    checkAssistantNetworkIntent(plan!, turns, workspace, progress.deviceIdentified, batch, resolved.entry) : undefined;
+  const checkFacts = () => {
+    if (!online) return;
+    // For a verified range, the browser produced every hostname/IP pair above.
+    const facts = batchRange && plan!.switchBatchPatch ? { ...plan!, switchBatchPatch: { ...plan!.switchBatchPatch, devices: undefined } } : plan!;
+    return checkAssistantDesignFacts(facts, turns, workspace, batch, progress.deviceIdentified) ??
+      checkAssistantNetworkIntent(facts, turns, workspace, progress.deviceIdentified, batch, rangeEntry ?? resolved.entry);
+  };
   if (plan.switchBatchPatch) {
     const question = checkFacts();
     if (question) return stop(question);

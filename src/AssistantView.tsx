@@ -8,11 +8,13 @@ import { assistantNetworkExample, assistantNetworkHaExample } from './assistantN
 import { assistantBranchExample } from './assistantNetworkInput';
 import { fortiSdwanExample, fortiVpnExample } from './assistantFortiWan';
 import { routingExamples } from './assistantRoutingIntent';
+import { requestedRoutingProtocol } from './assistantRoutingPlanner';
 import { fortiServiceExample } from './assistantFortiServices';
 import { runAssistantDesignTurn } from './assistantEngineer';
 import App, { initialProject } from './App';
 import { AssistantObservationContext, type AssistantObservation } from './assistantObservation';
-import { normalizeRequest } from './assistantIntent';
+import { normalizeRequest, requestedScope } from './assistantIntent';
+import { assistantJobBoundary, pendingAssistantMessages, requestedAssistantHostname, requestedConversationHost } from './assistantConversation';
 import CliPreview, { type CliPreviewFile } from './CliPreview';
 import ResizableWorkspace from './ResizableWorkspace';
 import type { AssistantMessage } from './assistantContract';
@@ -23,13 +25,17 @@ import type { Issue } from './model';
 import type { Generation } from './generate';
 import { readAssistantStore, removeAssistantSession, saveAssistantSession, setActiveAssistantSession,
   type AssistantSessionRecord, type AssistantProgress } from './assistantStore';
-import { batchSelectionResults, effectiveBatchWorkspace, emptySwitchBatch, evaluateBatchDevice, recordDeviceEdit,
+import { batchFactoryGroups, batchSelectionResults, confirmBatchFactory, effectiveBatchWorkspace, emptySwitchBatch, evaluateBatchDevice, recordDeviceEdit,
   type BatchDeviceResult, type SwitchBatchWorkspace } from './switchFleet';
 import { readSwitchBatchDraft, serializeSwitchBatchDraft } from './switchFleetDraft';
 import { exportSwitchBatch } from './switchFleetExport';
 import './assistant.css';
 
 type Target = 'device' | 'switch-batch';
+type ConversationState = {
+  id: string; messages: AssistantMessage[]; workspace: WorkspaceDraft;
+  batch: SwitchBatchWorkspace; target: Target; progress: AssistantProgress;
+};
 type Props = {
   fromEditor?: Target;
   workspace: WorkspaceDraft;
@@ -55,6 +61,25 @@ function restoredProgress(record: AssistantSessionRecord, workspace: WorkspaceDr
 }
 
 function localId() { return crypto.randomUUID(); }
+
+function newAssistantWorkspace(): WorkspaceDraft {
+  return { project: structuredClone(initialProject), values: {} };
+}
+
+function deliveryOrder(delivery?: LocalWorkResult) {
+  return delivery?.routingReview ?? delivery?.routingOrder ?? delivery?.serviceOrder ?? delivery?.continuation;
+}
+
+function conversationHostname(record: AssistantSessionRecord) {
+  const { progress } = record;
+  const pending = pendingAssistantMessages(record.messages, progress?.pendingFrom).filter(({ role }) => role === 'user');
+  const order = deliveryOrder(progress?.delivery);
+  const named = requestedAssistantHostname(pending.map(({ content }) => content)) ?? progress?.delivery?.verification?.device.hostname ??
+    (order ? requestedAssistantHostname([order]) : undefined);
+  if (named || record.target !== 'device' || !progress?.deviceIdentified) return named;
+  try { return readWorkspaceDraft(record.workspaceDraft).project.device.hostname; }
+  catch { return; }
+}
 
 function freshRecord(workspace: WorkspaceDraft, batch: SwitchBatchWorkspace, target: Target = 'device'): AssistantSessionRecord {
   const now = Date.now();
@@ -122,8 +147,11 @@ export default function AssistantView({ fromEditor, workspace, setWorkspace, bat
     const previous = sessionsRef.current.find((session) => session.id === id);
     const firstUserText = nextMessages.find(({ role }) => role === 'user')?.content.trim();
     const title = firstUserText ? firstUserText.slice(0, 48) : previous?.title ?? 'Cuộc trò chuyện mới';
+    const savedMessages = nextMessages.slice(-40);
+    const root = pendingAssistantMessages(nextMessages, nextProgress.pendingFrom)[0];
+    if (root && !savedMessages.some(message => message.id === root.id)) savedMessages.splice(0, 1, root);
     const record: AssistantSessionRecord = { id, title, createdAt: previous?.createdAt ?? Date.now(), updatedAt: Date.now(),
-      messages: nextMessages.slice(-40), workspaceDraft: serializeWorkspaceDraft(nextWorkspace),
+      messages: savedMessages, workspaceDraft: serializeWorkspaceDraft(nextWorkspace),
       batchDraft: serializeSwitchBatchDraft(nextBatch), target: nextTarget, progress: nextProgress };
     try {
       await saveAssistantSession(record, isActive);
@@ -132,7 +160,6 @@ export default function AssistantView({ fromEditor, workspace, setWorkspace, bat
       return record;
     } catch (error) {
       setStorageError(error instanceof Error ? error.message : storageErrorText);
-      return record;
     }
   }, []);
 
@@ -231,9 +258,10 @@ export default function AssistantView({ fromEditor, workspace, setWorkspace, bat
 
   async function createConversation() {
     if (activeId) await persist(activeId, messages, workspace, batch, target, progress);
-    const record = freshRecord({ project: structuredClone(initialProject), values: {} }, emptySwitchBatch());
+    const cleared = newAssistantWorkspace();
+    const record = freshRecord(cleared, emptySwitchBatch());
     setSessions((items) => [record, ...items]); setActiveId(record.id); setMessages([]); setTarget('device'); setProgress({ deviceIdentified: false });
-    setWorkspace({ project: structuredClone(initialProject), values: {} }); setBatch(emptySwitchBatch());
+    setWorkspace(cleared); setBatch(emptySwitchBatch());
     setRequestError(''); setInput(''); setExportState(''); setSelectedFile(''); setSelectedBatchId('');
     await saveAssistantSession(record, true).catch(() => setStorageError(storageErrorText));
   }
@@ -293,13 +321,13 @@ export default function AssistantView({ fromEditor, workspace, setWorkspace, bat
     setProgress(p=>({...p,delivery:undefined,pendingFrom:undefined,localBaselinePending:false}));
   }
 
-  async function finishLocal(result:LocalWorkResult, label:string) {
-    const nextMessages: AssistantMessage[] = [...messages,
+  async function finishLocal(result:LocalWorkResult, label:string, job: ConversationState = { id: activeId, messages, workspace, batch, target, progress }) {
+    const nextMessages: AssistantMessage[] = [...job.messages,
       {id:localId(),role:'user',content:label,localOnly:true,createdAt:Date.now()},
       {id:localId(),role:'assistant',content:result.summary,localOnly:true,createdAt:Date.now()}];
-    const nextProgress = {deviceIdentified:progress.deviceIdentified,localDesign:progress.localDesign,trace:progress.trace,delivery:result};
+    const nextProgress = {deviceIdentified:job.progress.deviceIdentified,localDesign:job.progress.localDesign,trace:job.progress.trace,delivery:result};
     setMessages(nextMessages); setProgress(nextProgress); setInput(''); setRequestError(''); setSelectedFile(''); setPending(true);
-    try {if (activeId) await persist(activeId,nextMessages,workspace,batch,target,nextProgress);}
+    try {if (job.id) await persist(job.id,nextMessages,job.workspace,job.batch,job.target,nextProgress);}
     finally {setPending(false);requestAnimationFrame(()=>inputRef.current?.focus());}
   }
 
@@ -354,9 +382,61 @@ export default function AssistantView({ fromEditor, workspace, setWorkspace, bat
     setProgress(current => current.trace ? { ...current, trace: undefined } : current);
   }, [batchActive?.id, setBatch]);
 
+  function reviewBatchByChat(raw: string, command: string) {
+    if (target !== 'switch-batch' || !canReview) return false;
+    const ask = /^(?:xem|mo) (?:dieu kien|checklist) xuat xuong$/.test(command);
+    const attestation = /^(?:toi )?da doi chieu xuat xuong cho (\d+) switch da chon$/.exec(command);
+    if (!ask && !attestation) return false;
+    const groups = batchFactoryGroups(batch);
+    const count = groups.reduce((total, group) => total + group.rows.length, 0);
+    let nextBatch = batch;
+    let answer = 'Đợt hiện tại chưa có switch được chọn cần xác nhận xuất xưởng.';
+    if (count && ask) {
+      answer = groups.map(({ template, rows, condition }) => `${template.name} · ${template.workspace.project.device.model} · ${rows.length} switch\n${condition}`).join('\n\n') +
+        `\n\nSau khi đối chiếu từng switch, nhắn “Tôi đã đối chiếu xuất xưởng cho ${count} switch đã chọn”.`;
+    } else if (count && Number(attestation?.[1]) !== count) {
+      answer = `Nhóm đang chọn có ${count} switch cần xác nhận xuất xưởng. Nhắn “Xem điều kiện xuất xưởng” để đối chiếu nhóm hiện tại.`;
+    } else if (count) {
+      const templates = new Map(groups.flatMap(({ rows, template }) => rows.map(row => [row.id, template] as const)));
+      nextBatch = { ...batch, devices: batch.devices.map(row => {
+        const template = templates.get(row.id);
+        return template ? confirmBatchFactory(template, row) : row;
+      }) };
+      setBatch(nextBatch);
+      answer = `Đã ghi nhận xác nhận xuất xưởng của bạn cho ${count} switch. Nhắn “Xuất ZIP” để kiểm tra và đóng gói các switch đã chọn.`;
+    }
+    const nextMessages: AssistantMessage[] = [...messages,
+      { id: localId(), role: 'user', content: raw, localOnly: true, createdAt: Date.now() },
+      { id: localId(), role: 'assistant', content: answer, localOnly: true, createdAt: Date.now() }];
+    setMessages(nextMessages); setInput(''); setRequestError('');
+    if (activeId) void persist(activeId, nextMessages, workspace, nextBatch, target, progress);
+    return true;
+  }
+
   function showRequestedPreview(raw: string) {
-    if (!canReview || attachments.length) return false;
     const command = normalizeRequest(raw).replace(/[.!?]+$/, '').trim();
+    if (delivery?.files.length && /^(?:xuat|tai) (?:goi )?zip$/.test(command)) {
+      exportDelivery(); setInput(''); setRequestError('');
+      return true;
+    }
+    const topologyHost = delivery?.topology && /^(?:mo|xem|show) cli (?:cua )?([a-z0-9-]+)$/.exec(command)?.[1];
+    if (topologyHost && delivery && !attachments.length) {
+      const files = [...delivery.previewFiles ?? [], ...delivery.files].filter(({ name }) =>
+        name.toLowerCase().startsWith(`devices/${topologyHost}/`) && name.endsWith('.cli'));
+      const file = files.find(({ name }) => name.endsWith('/02-interfaces.cli')) ?? files[0];
+      if (!file) { setRequestError('Chưa có CLI để xem cho ' + topologyHost + '.'); return true; }
+      setSelectedFile(file.name); setInput(''); setRequestError('');
+      return true;
+    }
+    if (!canReview || attachments.length) return false;
+    if (reviewBatchByChat(raw, command)) return true;
+    const switchPreview = target === 'switch-batch' && /^(?:mo|xem|show) cli (?:(?:cua |switch )?)([a-z0-9-]+)$/.exec(command);
+    if (switchPreview && switchPreview[1] !== 'baseline') {
+      const selected = batch.devices.find(row => row.hostname.toLowerCase() === switchPreview[1]);
+      if (!selected) { setRequestError('Đợt này chưa có switch ' + switchPreview[1] + '.'); return true; }
+      closeReview(); setSelectedBatchId(selected.id); setSelectedFile(''); setInput(''); setRequestError('');
+      return true;
+    }
     if (/^(?:(?:mo|xem) )?(?:ra soat|checklist|dieu kien xuat)$/.test(command) ||
         /^(?:vi sao|tai sao) chua xuat (?:duoc )?(?:cli|zip|cau hinh)$/.test(command)) {
       openReview();
@@ -384,6 +464,47 @@ export default function AssistantView({ fromEditor, workspace, setWorkspace, bat
     return true;
   }
 
+  async function resumeConversation(raw: string) {
+    const request = requestedConversationHost(raw);
+    if (!request || attachments.length) return false;
+    const matching = sessions.filter(record => conversationHostname(record)?.toLowerCase() === request.hostname);
+    if (!matching.length && !request.explicit) return false;
+    if (matching.length !== 1) {
+      setRequestError(matching.length ? 'Có nhiều cuộc trò chuyện cùng hostname. Chọn bản cần tiếp tục ở mục Cuộc trò chuyện.' :
+        'Chưa tìm thấy cuộc trò chuyện có hostname ' + request.hostname + '.');
+    } else if (matching[0].id !== activeId) {
+      await changeSession(() => switchSession(matching[0].id));
+    } else {
+      setRequestError(''); setInput('');
+    }
+    return true;
+  }
+
+  async function conversationForOrder(raw: string): Promise<ConversationState | undefined> {
+    const current = { id: activeId, messages, workspace, batch, target, progress };
+    if (!activeId || attachments.length) return current;
+    const unresolved = pendingAssistantMessages(messages, progress.pendingFrom).filter(({ role }) => role === 'user').map(({ content }) => content);
+    const order = deliveryOrder(progress.delivery);
+    if (!unresolved.length && order) unresolved.push(order);
+    const bound = progress.deviceIdentified ? workspace.project.device : undefined;
+    if (!bound && !unresolved.length && !batch.templates.length) return current;
+    const boundary = assistantJobBoundary([...unresolved, raw], bound, target);
+    if (boundary !== unresolved.length) return current;
+
+    setPending(true);
+    const saved = await persist(activeId, messages, workspace, batch, target, progress, false);
+    if (!saved) { setPending(false); return; }
+    const cleared = newAssistantWorkspace();
+    const newBatch = emptySwitchBatch();
+    const nextTarget = requestedScope(raw) ?? 'device';
+    const record = freshRecord(cleared, newBatch, nextTarget);
+    const newProgress = { deviceIdentified: false };
+    setSessions(items => [record, ...items]);
+    setActiveId(record.id); setWorkspace(cleared); setBatch(newBatch); setTarget(nextTarget);
+    setSelectedBatchId(''); setMessages([]); setProgress(newProgress);
+    return { id: record.id, messages: [], workspace: cleared, batch: newBatch, target: nextTarget, progress: newProgress };
+  }
+
   async function send(event?: FormEvent) {
     event?.preventDefault();
     if (observation) {
@@ -400,41 +521,44 @@ export default function AssistantView({ fromEditor, workspace, setWorkspace, bat
     }
     const raw = input.trim();
     if ((!raw && !attachments.length) || busy || fileProblem || !storageReady) return;
+    if (await resumeConversation(raw)) return;
     if (showRequestedPreview(raw)) return;
     closeReview();
-    const work = runLocalConversationTurn(raw, attachments, workspace, target === 'device' && progress.deviceIdentified, delivery);
-    if (work) {
+    const job = await conversationForOrder(raw);
+    if (!job) return;
+    const work = runLocalConversationTurn(raw, attachments, job.workspace, job.target === 'device' && job.progress.deviceIdentified, job.progress.delivery);
+    const interpretRouting = work?.routingNeedsInterpretation && requestedRoutingProtocol(raw) && !attachments.length && location.protocol !== 'file:';
+    if (work && !interpretRouting) {
       // Never put uploaded configuration, pasted manifests or unparsed user clauses in history.
-      await finishLocal(work,attachments.length ? 'Xử lý '+attachments.length+' tệp trên máy.' : 'Xử lý yêu cầu cục bộ · '+work.title);
+      await finishLocal(work,attachments.length ? 'Xử lý '+attachments.length+' tệp trên máy.' : 'Xử lý yêu cầu cục bộ · '+work.title, job);
       return;
     }
     const parsed = parseAssistantBaselineInput(raw);
-    if (parsed.kind === 'error') { setRequestError(parsed.message); return; }
-    const localOnly = parsed.kind === 'baseline' || Boolean(progress.localBaselinePending);
+    if (parsed.kind === 'error') { setRequestError(parsed.message); setPending(false); return; }
+    const localOnly = parsed.kind === 'baseline' || Boolean(job.progress.localBaselinePending);
     const text = parsed.kind === 'baseline' ? parsed.text : raw;
     const user: AssistantMessage = { id: localId(), role: 'user', content: text, localOnly, createdAt: Date.now() };
-    const requestMessages = [...messages, user];
-    const pendingIndex = progress.pendingFrom ? messages.findIndex(item => item.id === progress.pendingFrom) : -1;
-    const turns = requestMessages.slice(pendingIndex >= 0 ? pendingIndex : -1)
-      .filter(item => item.role === 'user' && (localOnly || !item.localOnly)).map(item => item.content);
-    const hold = pendingIndex >= 0 ? progress.pendingFrom ?? user.id : user.id;
-    let nextWorkspace = workspace, nextBatch = batch, nextTarget = target;
-    let nextProgress: AssistantProgress = { ...progress, delivery:undefined, pendingFrom: hold, localBaselinePending: localOnly };
+    const requestMessages = [...job.messages, user];
+    const activeMessages = [...pendingAssistantMessages(job.messages, job.progress.pendingFrom), user];
+    const turns = activeMessages.filter(item => item.role === 'user' && (localOnly || !item.localOnly)).map(item => item.content);
+    const hold = activeMessages[0].id;
+    let nextWorkspace = job.workspace, nextBatch = job.batch, nextTarget = job.target;
+    let nextProgress: AssistantProgress = { ...job.progress, delivery:undefined, pendingFrom: hold, localBaselinePending: localOnly };
     let content: string;
     setInput(''); setRequestError(''); setExportState(''); setPending(true); setMessages(requestMessages);
     try {
-      const result = await runAssistantDesignTurn({ text, turns, requestMessages, lastQuestion: messages.at(-1)?.content,
-        workspace, batch, target, progress:{...progress,delivery:undefined}, localOnly, hold, offline: location.protocol === 'file:' });
+      const result = await runAssistantDesignTurn({ text, turns, requestMessages: activeMessages, lastQuestion: activeMessages.at(-2)?.content,
+        workspace: job.workspace, batch: job.batch, target: job.target, progress:{...job.progress,delivery:undefined}, localOnly, hold, offline: location.protocol === 'file:' });
       nextWorkspace = result.workspace; nextBatch = result.batch; nextTarget = result.target;
       nextProgress = result.progress; content = result.message;
-      if (result.steps.includes('generate_configuration') && !nextProgress.pendingFrom) {
-        const previous = nextTarget==='device' ? workspace.project : batch;
+      if (result.steps.includes('generate_configuration') && !nextProgress.pendingFrom && !nextProgress.delivery) {
+        const previous = nextTarget==='device' ? job.workspace.project : job.batch;
         const after = nextTarget==='device' ? nextWorkspace.project : nextBatch;
         const sections = Object.keys({...previous,...after}).filter(key=>
           JSON.stringify(Reflect.get(previous,key))!==JSON.stringify(Reflect.get(after,key)));
-        if (nextTarget==='device' && JSON.stringify(workspace.values)!==JSON.stringify(nextWorkspace.values)) sections.push('values');
-        const ids = requestMessages.slice(pendingIndex>=0 ? pendingIndex : -1).filter(m=>m.role==='user').map(m=>m.id);
-        const priorTrace = target===nextTarget && (nextTarget==='switch-batch' || workspace.project.device.model===nextWorkspace.project.device.model) ? progress.trace??[] : [];
+        if (nextTarget==='device' && JSON.stringify(job.workspace.values)!==JSON.stringify(nextWorkspace.values)) sections.push('values');
+        const ids = activeMessages.filter(m=>m.role==='user').map(m=>m.id);
+        const priorTrace = job.target===nextTarget && (nextTarget==='switch-batch' || job.workspace.project.device.model===nextWorkspace.project.device.model) ? job.progress.trace??[] : [];
         nextProgress.trace = [...priorTrace,{requestIds:ids,steps:result.steps,sections}].slice(-40);
       }
     } catch (error) {
@@ -443,7 +567,7 @@ export default function AssistantView({ fromEditor, workspace, setWorkspace, bat
     const nextMessages = [...requestMessages, { id: localId(), role: 'assistant' as const, content, localOnly, createdAt: Date.now() }];
     setWorkspace(nextWorkspace); setBatch(nextBatch); setTarget(nextTarget); setProgress(nextProgress);
     setSelectedFile(''); setMessages(nextMessages);
-    if (activeId) await persist(activeId, nextMessages, nextWorkspace, nextBatch, nextTarget, nextProgress);
+    if (job.id) await persist(job.id, nextMessages, nextWorkspace, nextBatch, nextTarget, nextProgress);
     setPending(false);
     requestAnimationFrame(() => inputRef.current?.focus());
   }

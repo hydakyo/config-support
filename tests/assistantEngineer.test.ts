@@ -47,6 +47,75 @@ test('single-device engineer compiles a fully specified access and trunk request
   assert.match(updated, /name CAM/); assert.match(updated, /switchport trunk native vlan 20/);
 });
 
+test('creating a second device on the same release does not inherit the first device network', async () => {
+  const first = await runAssistantDesignTurn(turn('Cấu hình C1000-24T-4G-L 15.2(7)E14, hostname SW-OLD, VLAN 20 CAMERAS, cổng 1 access VLAN 20.'), offline);
+  const newDevice = await runAssistantDesignTurn({ ...turn('Giờ tạo baseline C1000-24T-4G-L 15.2(7)E14 hostname SW-NEW.'),
+    workspace: first.workspace, progress: first.progress }, offline);
+  assert.equal(newDevice.progress.pendingFrom, undefined, newDevice.message);
+  assert.equal(newDevice.workspace.project.device.hostname, 'SW-NEW');
+  const files = evaluateWorkspace(newDevice.workspace).result;
+  assert.ok(files.files.some(file => file.name.endsWith('.cli') && file.text.includes('SW-NEW')));
+  assert.ok(!files.previewBlocks.some(block => /CAMERAS|switchport access vlan 20/.test(block.cli)));
+  assert.ok(evaluateWorkspace(first.workspace).result.previewBlocks.some(block => /CAMERAS/.test(block.cli)));
+  const renamed = await runAssistantDesignTurn({ ...turn('Đổi hostname SW-RENAMED.'), workspace: first.workspace, progress: first.progress }, offline);
+  assert.equal(renamed.workspace.project.device.hostname, 'SW-RENAMED');
+  assert.ok(evaluateWorkspace(renamed.workspace).result.previewBlocks.some(block => /CAMERAS/.test(block.cli)));
+});
+
+test('a fresh hosted job receives neither a different pending topology nor the previous device design', async () => {
+  const earlier = 'Cấu hình vPC N9K-C93180YC-FX3 10.4(8)M hostname LEAF-OLD, peer LEAF-PEER.';
+  const request = 'Tạo cấu hình N9K-C93180YC-FX3 10.4(8)M hostname LEAF-NEW, dùng DNS 192.0.2.53.';
+  const active = await runAssistantDesignTurn(turn('Tạo baseline N9K-C93180YC-FX3 10.4(8)M hostname LEAF-CURRENT.'), offline);
+  active.workspace.project.platform = { dns: '198.51.100.53' };
+  const oldMessages = [{ id: 'vpc', role: 'user' as const, content: earlier, createdAt: 0 },
+    { id: 'question', role: 'assistant' as const, content: 'Chọn cổng peer-link.', createdAt: 1 }];
+  const input = { ...turn(request, true), offline: false, turns: [earlier, request],
+    workspace: active.workspace, requestMessages: [...oldMessages, ...turn(request).requestMessages], hold: 'vpc' };
+  const result = await runAssistantDesignTurn(input, async (messages, context) => {
+    assert.deepEqual(messages.map(({ content }) => content), [request]);
+    assert.equal(context.currentDesign, undefined);
+    assert.equal(context.currentCatalogDevice, undefined);
+    assert.doesNotMatch(JSON.stringify(context), /LEAF-OLD|LEAF-CURRENT|198\.51\.100\.53/);
+    return { message: 'Đã tạo cấu hình DNS.', assumptions: [], clarifications: [], workspacePatch: { platform: { dns: '192.0.2.53' },
+      device: { model: 'N9K-C93180YC-FX3' } } };
+  });
+  assert.equal(result.progress.pendingFrom, undefined, result.message);
+  assert.equal(result.workspace.project.device.hostname, 'LEAF-NEW');
+  assert.equal(result.workspace.project.platform?.dns, '192.0.2.53');
+  const missing = await runAssistantDesignTurn(input, async () => ({ message: '', assumptions: [], workspacePatch: {}, clarifications: ['Chọn DNS phụ.'] }));
+  assert.equal(missing.progress.pendingFrom, 't');
+  assert.equal(missing.workspace, active.workspace);
+});
+
+test('an explicit request for a supported subset reuses the pending device without reintroducing discarded features', async () => {
+  const original = 'Tạo cấu hình C1000-24T-4G-L 15.2(7)E14 hostname SW-SUBSET, VLAN 20 USERS và DHCP snooping.';
+  const held = await runAssistantDesignTurn(turn(original), offline);
+  assert.match(held.message, /DHCP snooping/);
+  const text = 'Chỉ VLAN 20 tên USERS, cổng 1 access VLAN 20.';
+  const followup = turn(text);
+  const result = await runAssistantDesignTurn({ ...followup, turns: [original, text], hold: 'root',
+    requestMessages: [{ ...turn(original).requestMessages[0], id: 'root' }, ...followup.requestMessages] }, offline);
+  assert.equal(result.progress.pendingFrom, undefined, result.message);
+  assert.equal(result.workspace.project.device.hostname, 'SW-SUBSET');
+  const cli = evaluateWorkspace(result.workspace).result.previewBlocks.map(block => block.cli).join('\n');
+  assert.match(cli, /switchport access vlan 20/);
+  assert.doesNotMatch(cli, /snooping/i);
+});
+
+test('a new switch batch can start while a different topology is waiting for clarification', async () => {
+  const pending = 'Cấu hình HA FG-201G 7.6.7 hostname FGT-WAIT.';
+  const order = 'Tạo hai switch C1000-24T-4G-L 15.2(7)E14 cho ACC-01 và ACC-02, dùng VLAN 20.';
+  const input = turn(order);
+  const result = await runAssistantDesignTurn({ ...input, offline: false, turns: [pending, order], hold: 'pending',
+    requestMessages: [{ ...turn(pending).requestMessages[0], id: 'pending' }, ...input.requestMessages] }, async (messages, context) => {
+    assert.deepEqual(messages.map(({ content }) => content), [order]);
+    assert.equal(context.target, 'switch-batch');
+    return { message: '', assumptions: [], workspacePatch: {}, clarifications: ['Nhập IP/CIDR quản trị của hai switch.'] };
+  });
+  assert.equal(result.progress.pendingFrom, 't');
+  assert.match(result.message, /IP\/CIDR/);
+});
+
 test('LACP requires explicit members, mode and VLAN membership, and hands unsupported text back intact', async () => {
   const text = 'C1000-24T-4G-L 15.2(7)E14, hostname SW-LAB, VLAN 20 USERS, LACP 1 active cổng 1-2 access VLAN 20';
   const result = await runAssistantDesignTurn(turn(text), offline);

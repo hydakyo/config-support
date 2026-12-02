@@ -26,6 +26,7 @@ export interface NetworkResult {
   ready: boolean;
   summary: string;
   files: ExportFile[];
+  previewFiles?: ExportFile[];
   factoryReviewHosts: string[];
   stage?: 'ha-preparation';
   stageFiles?: ExportFile[];
@@ -209,6 +210,14 @@ function linkDescription(link: NetworkLink) {
   return `${link.id} · ${link.a.host} ${link.a.port} ↔ ${link.b.host} ${link.b.port} · ${link.mode} · VLAN ${link.vlans.join(',')}${link.nativeVlan === undefined ? '' : ' · native ' + link.nativeVlan}`;
 }
 
+function cablingTable(intent: NetworkIntent): ExportFile {
+  return { name: '02-Cabling.md', text: lineReport(['# Bảng đấu nối Data', '',
+    '| Link | Thiết bị A | Cổng A | Thiết bị B | Cổng B | Mode | VLAN | Native VLAN |',
+    '| --- | --- | --- | --- | --- | --- | --- | --- |',
+    ...intent.links.map(link => `| ${link.id} | ${link.a.host} | ${link.a.port} | ${link.b.host} | ${link.b.port} | ${link.mode} | ${link.vlans.join(', ')} | ${link.nativeVlan ?? '—'} |`),
+  ]) };
+}
+
 function compile(intent: NetworkIntent, review: NetworkFactoryReview | undefined, captures: readonly NetworkHaCapture[], baselines?: readonly ChangeBaseline[]): NetworkResult {
   const nodes = identifyNodes(intent);
   for (const flow of intent.services ?? []) {
@@ -223,6 +232,7 @@ function compile(intent: NetworkIntent, review: NetworkFactoryReview | undefined
   validateAddresses(intent, nodes);
   const routes = validateConnectivity(intent, nodes);
   const blockers: string[] = [], factoryReviewHosts: string[] = [], files: ExportFile[] = [], warnings: string[] = [];
+  const previewFiles: ExportFile[] = [];
   const haPending: string[] = [], haReviews: string[] = [];
   const serviceChecks: string[] = [];
   const baselineSources: Record<string, ReturnType<typeof applyNetworkBaseline>> = Object.create(null);
@@ -250,6 +260,12 @@ function compile(intent: NetworkIntent, review: NetworkFactoryReview | undefined
       reviewOnly = false;
       blockers.push(`${node.hostname} còn CLI chờ xác minh tại bộ sinh thiết bị.`);
     }
+    const devicePreviews = new Map(result.previewBlocks.filter(block => block.file === '02-interfaces.cli' || (node.baseline && block.file === '01-baseline.cli'))
+      .map(block => [block.file, block.cli]));
+    for (const { name, text } of result.files) if (name === '02-interfaces.cli' || (node.baseline && name === '01-baseline.cli')) {
+      devicePreviews.set(name, text);
+    }
+    for (const [name, text] of devicePreviews) previewFiles.push({ name: 'devices/' + node.hostname + '/' + name, text });
     for (const file of result.files) if (file.name === '02-interfaces.cli' || (node.baseline && file.name === '01-baseline.cli') ||
       file.name === '00-preflight-readonly.txt' || file.name === 'review-checklist.md') {
       files.push({ name: 'devices/' + node.hostname + '/' + file.name, text: file.text });
@@ -261,12 +277,14 @@ function compile(intent: NetworkIntent, review: NetworkFactoryReview | undefined
       serviceChecks.push(...services.checks);
     }
   }
-  if (blockers.length) return { ready: false, summary: blockers.join('\n'), files: [], factoryReviewHosts: reviewOnly ? factoryReviewHosts : [] };
+  if (blockers.length) return { ready: false, summary: blockers.join('\n'), files: [], factoryReviewHosts: reviewOnly ? factoryReviewHosts : [],
+    ...(reviewOnly && { previewFiles, stageFiles: [cablingTable(intent), ...files.filter(file => /\/(?:00-preflight-readonly\.txt|review-checklist\.md)$/.test(file.name))] }) };
   const links = intent.links.map(l => '- ' + linkDescription(l));
   for (const target of nodes.values()) for (const [port, id] of target.accessPorts)
     links.push(`- ${target.node.hostname} ${port} · access VLAN ${id}.`);
   const addresses = intent.addresses.map(a => `- ${a.host} · VLAN ${a.vlan} · ${a.cidr}.`);
   const file = (name: string, lines: string[]) => files.push({ name, text: lineReport(lines) });
+  files.push(cablingTable(intent));
   file('00-Precheck.md', ['# Kiểm tra trước khi áp dụng', '',
     'Phạm vi thiết bị mới theo topology. Lưu cấu hình đầy đủ của từng node và kiểm tra truy cập console/OOB trước khi chỉnh cổng.',
     'Chạy tệp 00-preflight-readonly.txt trong từng thư mục devices. Đối chiếu SKU, firmware, cổng, transceiver, VLAN và mọi phụ thuộc đang dùng.',

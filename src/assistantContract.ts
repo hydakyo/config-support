@@ -1,5 +1,6 @@
 import type { WorkspaceDraft } from './draft.ts';
 import type { DeploymentInput } from './deployment.ts';
+import type { RoutingProtocol } from './assistantRoutingFields.ts';
 
 export type AssistantRole = 'user' | 'assistant';
 
@@ -38,6 +39,8 @@ export interface AssistantPlan {
   assumptions: string[];
   workspacePatch: AssistantWorkspacePatch;
   switchBatchPatch?: AssistantSwitchBatchPatch;
+  routingPlan?: { protocol: RoutingProtocol; evidence: string[] };
+  topologyPlan?: { evidence: string[] };
 }
 
 export interface AssistantSwitchBatchPatch {
@@ -111,6 +114,9 @@ export const assistantResponseSchema = {
     message: string,
     clarifications: stringArray,
     assumptions: stringArray,
+    routingPlan: { type: 'object', additionalProperties: false, required: ['protocol', 'evidence'],
+      properties: { protocol: { type: 'string', enum: ['ospf', 'bgp', 'sdwan'] }, evidence: stringArray } },
+    topologyPlan: { type: 'object', additionalProperties: false, required: ['evidence'], properties: { evidence: stringArray } },
     switchBatchPatch: {
       type: 'object', additionalProperties: false,
       properties: {
@@ -194,6 +200,8 @@ export const assistantSystemInstructions = [
   'Bạn là Network Config Assistant. Trao đổi bằng tiếng Việt, hiểu câu viết tắt và lỗi chính tả trong yêu cầu mạng.',
   'Bạn chỉ chuyển yêu cầu thành bản thiết kế có cấu trúc. Không viết, sửa, hoặc khẳng định CLI trong câu trả lời.',
   'Bản xem trước CLI do ứng dụng tạo từ bộ sinh theo đúng vendor, model, firmware và baseline.',
+  'Với OSPFv2 trên một SVI, eBGP IPv4 trực tiếp hoặc một SD-WAN member tĩnh, trả routingPlan gồm protocol và evidence. evidence là các cụm từ trích nguyên văn từ lượt người dùng, mỗi cụm giữ vai trò và giá trị, ví dụ "AS phía mình là 64512", "IP bên đối tác là 192.0.2.2". Tách mỗi trường thành một cụm ngắn, bỏ qua thông tin đã có trong bản nháp. Giữ workspacePatch rỗng và không dùng switchBatchPatch. Ứng dụng xác định thiết bị, đọc từng giá trị và quyết định phạm vi xuất. Với mục tiêu vượt khả năng của bộ sinh, ghi clarifications cụ thể.',
+  'Với topology nhiều thiết bị mô tả qua chat, trả topologyPlan.evidence là các cụm trích nguyên văn từ yêu cầu. Mỗi cụm nên gắn đủ dữ kiện của một thiết bị, link, VLAN, gateway, access, đường kiểm tra hoặc policy. Ví dụ "CORE-A là C9300-24T 17.15.6", "nối cổng Gi1/0/1 của CORE-A với cổng port9 của FW-A, trunk VLAN 20,90 native VLAN 90", "VLAN 20 tên USERS" và "gateway VLAN 20 trên FW-A là 192.0.2.1/24". Giữ cả hai đầu link trong một cụm, không đổi cổng, native VLAN hoặc gán địa chỉ sang thiết bị khác. Dùng clarifications nếu còn thiếu dữ kiện. Với topologyPlan, workspacePatch rỗng và bỏ switchBatchPatch, routingPlan.',
   'Chỉ đặt giá trị người dùng đã nói rõ hoặc giá trị có trong catalog/baseline được gửi kèm. Không tự bịa hostname, IP, VLAN, cổng, firmware, build, port-channel ID, HA group ID hoặc phương thức xác minh.',
   'Nếu thiếu thông tin bắt buộc, hỏi gọn các câu còn thiếu. Ghi câu hỏi trong clarifications. Không thêm giá trị phỏng đoán vào workspacePatch.',
   'Chỉ hỏi khi thiếu dữ kiện thực sự chặn việc tạo bản thiết kế. Không hỏi lại điều người dùng đã cung cấp hoặc có thể suy ra chắc chắn. Với trường tùy chọn có mặc định hợp lệ được catalog hoặc engine công bố, sử dụng mặc định đó (hoặc bỏ trường để engine tự điền) và ghi rõ giả định. Không tự cấp phát địa chỉ mạng, không phỏng đoán hiện trạng và không bỏ qua bước xác minh.',
@@ -202,6 +210,7 @@ export const assistantSystemInstructions = [
   'Dùng lookup_device_catalog khi cần kiểm tra release, topology hoặc vai trò cổng chưa hiện trong catalogCandidates, đặc biệt khi có nhiều thiết bị hoặc contextOmissions. Công cụ trả dữ liệu catalog của ứng dụng. Nếu còn nhiều kết quả, hỏi SKU, firmware hoặc revision còn thiếu. Chỉ dùng cổng có tên CLI đã xác nhận.',
   'Dùng các trường topologyFields/fields của đúng topology. Đường dẫn a.uplink trong danh mục là thuộc tính uplink bên trong đối tượng a, không phải khóa chuỗi chứa dấu chấm. Chỉ điền thông số thiết kế và để các xác nhận thực địa cho kỹ sư.',
   'Tự nhận ra đối tượng của lượt hiện tại: một thiết bị/cặp HA/stack thì dùng workspacePatch, nhiều switch standalone cùng mẫu thì dùng switchBatchPatch. target là ngữ cảnh lượt trước. Không yêu cầu người dùng chọn chế độ.',
+  'Khi ngữ cảnh có batchAllocation, ứng dụng đã kiểm tra và sẽ tự phân bổ hostname/IP theo dải người dùng. Chỉ trả mẫu switchBatchPatch.template và cấu hình dùng chung. Bỏ devices và không yêu cầu người dùng liệt kê từng máy. Giữ đúng mẫu và VLAN quản trị trong batchAllocation.',
   'Một câu trả lời có câu hỏi làm rõ sẽ chờ tại chat, chưa áp dụng bản sửa. Sau khi nhận câu trả lời, khôi phục đầy đủ các yêu cầu ở lượt chưa hoàn thành.',
   'Đối với baseline riêng, ánh xạ từng yêu cầu sang đúng trường của model. Chỉ dùng FGT-BL-001 cho FortiGate. Trường ngoài khả năng của engine phải được nêu cụ thể, hỏi có muốn tạo phần được hỗ trợ. Không nhận đã sinh phần đó.',
   'Một thao tác thêm/sửa chỉ gửi các dòng cần đổi, đầy đủ thuộc tính của dòng. VLAN FortiGate nhận diện theo tên interface, aggregate theo tên và physical theo port. Chưa hỗ trợ xóa từng dòng qua chat.',

@@ -12,6 +12,7 @@ import { findAdapter } from './platforms/index.ts';
 import { internalStandard, profiles, timezoneOptions } from './profiles.ts';
 import { fortiDnsTransports, fortiSyslogFormats } from './baseline.ts';
 import { assistantCatalogGroups, findAssistantModelHints } from './assistantCatalog.ts';
+import { assistantDeploymentContext, assistantDeploymentFieldPaths, assistantDeploymentShape, blockedAssistantField } from './assistantDeploymentFields.ts';
 export { findAssistantModelHints } from './assistantCatalog.ts';
 import { batchSelectionResults, batchSwitchCatalog, evaluateBatchDevice, newBatchDevice, newSwitchTemplate, type SwitchBatchWorkspace } from './switchFleet.ts';
 import { fortiBaselineOverrideSchema, type AssistantPlan, type AssistantSwitchBatchPatch, type AssistantWorkspacePatch } from './assistantContract.ts';
@@ -20,11 +21,7 @@ import type { DeviceCatalogEntry, Issue, ProjectInput } from './model.ts';
 const baselineKeys = new Set(Object.keys(fortiBaselineOverrideSchema.properties));
 const structuredEditors = new Set(['fortigate-rows', 'switch-rows', 'panos-rows', 'routed-rows', 'gaia-cluster-rows',
   'srx-cluster-rows', 'san-aliases', 'san-zone']);
-const blockedField = /password|secret|token|credential|community|private|observation|review|verified|captured|serials|prep|joined|refcnt|factory|ztp/i;
-export function isAssistantPlatformField(key: string) { return !blockedField.test(key) && !isDeviceReviewField(key); }
-const deploymentExtras: Partial<Record<DeploymentInput['kind'], readonly string[]>> = {
-  'fortigate-ha': ['heartbeat1', 'heartbeat2', 'heartbeatPriority1', 'heartbeatPriority2', 'priorityA', 'priorityB', 'lacpSecondary'],
-};
+export function isAssistantPlatformField(key: string) { return !blockedAssistantField.test(key) && !isDeviceReviewField(key); }
 
 const safeValue = (value: unknown, label: string, max = 4096, allowNewlines = false): string | undefined =>
   typeof value === 'string' && value.length <= max && !/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/u.test(value) &&
@@ -79,10 +76,9 @@ function safeDeviceContext(entry: DeviceCatalogEntry, variants: DeviceCatalogEnt
         .map((kind) => {
           const topology = kind as DeploymentInput['kind'];
           if (kind === 'san-dual') return { kind, label: catalogTopologyLabels['san-dual'], fields: ['platform.sanMode'] };
-          return { kind, label: catalogTopologyLabels[topology], fields: Object.keys(newDeployment(topology))
-            .concat(deploymentExtras[topology] ?? []).filter((key, index, all) => key !== 'kind' && !blockedField.test(key) && all.indexOf(key) === index) };
+          return { kind, label: catalogTopologyLabels[topology], fields: assistantDeploymentFieldPaths(assistantDeploymentShape(topology)) };
         }) : [] })),
-    ports: detailed ? entry.ports.filter(({ physical }) => physical).map(({ name }) => name) : [],
+    ports: detailed ? entry.ports.filter(({ physical, cliNameVerified }) => physical && cliNameVerified !== false).map(({ name }) => name) : [],
     fieldDefinitions: fields,
     fieldDefinitionsVersion: fields && entry.version,
   };
@@ -123,10 +119,8 @@ function safeDesign(project: ProjectInput, values: WorkspaceDraft['values']) {
   const allowedPlatform = new Set(deviceFields
     .filter(({ key }) => isAssistantPlatformField(key)).map(({ key }) => key));
   const platform = Object.fromEntries(Object.entries(project.platform ?? {}).filter(([key, value]) =>
-    allowedPlatform.has(key) && !blockedField.test(key) && typeof value === 'string').slice(0, 100));
-  const safeDeployment = project.deployment ? Object.fromEntries(Object.entries(project.deployment)
-    .filter(([key, value]) => key === 'kind' || (!blockedField.test(key) &&
-      ((typeof value === 'string' && value.length <= 4096) || typeof value === 'boolean')))) : undefined;
+    allowedPlatform.has(key) && typeof value === 'string').slice(0, 100));
+  const safeDeployment = project.deployment && assistantDeploymentContext(project.deployment);
   const safeValues = Object.fromEntries(Object.entries(values).filter(([key, value]) => structuredEditors.has(key) && Array.isArray(value)));
   return {
     device: { ...project.device }, profile: project.profile,
@@ -250,7 +244,7 @@ function upsertRows<T>(current: T[], edits: T[], identity: (row: T) => string): 
 
 function mergeSwitchField(field: string, current: string, update: string, os?: string) {
   const format = switchInputFormat(os);
-  if (!format || !['vlans', 'svis', 'ports', 'lags', 'lacp'].includes(field)) return update;
+  if (!format || !['vlans', 'svis', 'ports', 'lags', 'lacp', 'vxlanVnis'].includes(field)) return update;
   const lines = (text: string) => text.split(/\r?\n/).map((line) => line.trim()).filter(Boolean);
   const identity = (line: string) => {
     const cells = format.syntax === 'csv' ? line.split(',') : line.split(/\s+/);
@@ -292,15 +286,14 @@ function applyEditorRows(values: WorkspaceDraft['values'], patch: NonNullable<As
 function cleanDeployment(kind: DeploymentInput['kind'], source: Record<string, unknown>, current?: DeploymentInput): DeploymentInput {
   const defaults = newDeployment(kind);
   const base = current?.kind === kind ? structuredClone(current) : defaults;
-  const extra = deploymentExtras[kind] ?? [];
   // Only persisted design fields may be set by a plan. An existing observation never becomes an editable field.
   function mergeFields(template: Record<string, unknown>, existing: Record<string, unknown>, edits: Record<string, unknown>, root = false) {
     const result = { ...existing };
     for (const [key, value] of Object.entries(edits)) {
       if (root && key === 'kind') continue;
       const prototypeValue = Object.hasOwn(template, key) ? template[key] : undefined;
-      if (blockedField.test(key)) throw new Error(`Trường ${key} cần được xác nhận trên thiết bị.`);
-      if (typeof prototypeValue === 'string' || (root && extra.includes(key))) {
+      if (blockedAssistantField.test(key)) throw new Error(`Trường ${key} cần được xác nhận trên thiết bị.`);
+      if (typeof prototypeValue === 'string') {
         const text = safeValue(value, key, 4096, ['vlans', 'ports', 'lags', 'lacp', 'svis', 'primaryPorts', 'secondaryPorts', 'gateways', 'activeGateways'].includes(key));
         if (text !== undefined) { result[key] = text; continue; }
       }
@@ -313,7 +306,7 @@ function cleanDeployment(kind: DeploymentInput['kind'], source: Record<string, u
     }
     return result;
   }
-  return mergeFields({ ...defaults }, { ...base }, source, true) as unknown as DeploymentInput;
+  return mergeFields(assistantDeploymentShape(kind), { ...base }, source, true) as unknown as DeploymentInput;
 }
 
 export function applyAssistantWorkspacePatch(current: WorkspaceDraft, patch: AssistantWorkspacePatch) {

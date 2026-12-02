@@ -79,3 +79,14 @@ export function missingRoutingFields(protocol: RoutingProtocol, fields: RoutingF
   if (protocol === 'bgp' && (fields.port || fields.cidr || fields.vrf || required.some(key => !fields[key]))) required.push('port', 'cidr', 'vrf');
   return required.filter(key => !fields[key]).map(key => labels[key]);
 }
+
+const fieldNames: Record<Field, string> = {
+  localAs: 'local AS', remoteAs: 'remote AS', peer: 'neighbor', routerId: 'router-id',
+  zone: 'zone', member: 'member', gateway: 'gateway', port: 'trên', cidr: 'IP local', vrf: 'VRF',
+  process: 'process', area: 'area', vlan: 'VLAN',
+};
+
+export function writeRoutingFields(fields: RoutingFields) {
+  return (Object.keys(fieldNames) as Field[]).filter(key => fields[key] !== undefined)
+    .map(key => fieldNames[key] + ' ' + fields[key]).join(', ');
+}

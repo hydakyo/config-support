@@ -45,5 +45,7 @@ export function assistantCapabilities(entry: DeviceCatalogEntry) {
 }
 
 export function capabilityQuestion(text: string) {
-  return /^(?:cho (?:toi|minh) (?:biet|xem) |liet ke |xem )?(?:(?:kha nang|capabilities|tinh nang|chuc nang)(?:\s|$)|.*\bho tro (?:gi|nhung gi|nhung tinh nang|nhung chuc nang)\b)/i.test(normalizeRequest(text.trim()));
+  const query = normalizeRequest(text.trim());
+  return /^(?:cho (?:toi|minh) (?:biet|xem) |liet ke |xem )?(?:(?:kha nang|capabilities|tinh nang|chuc nang)(?:\s|$)|.*\bho tro (?:gi|nhung gi|nhung tinh nang|nhung chuc nang)\b)/i.test(query) ||
+    /\bco ho tro (?:ha|stack(?:wise)?|vpc|vsx|vsf|irf|mlag|mclag|fortilink|virtual chassis) (?:hay )?khong[?.!]*$/i.test(query);
 }

@@ -8,6 +8,7 @@ const releases = [
   { version: "10.4(8)M", train: "104x", releaseSlug: "1048", scaleSlug: "1048" },
   { version: "10.6(4)M", train: "106x", releaseSlug: "1064M", scaleSlug: "1064m" },
   { version: "10.3(9)M", train: "103x", releaseSlug: "1039", scaleSlug: "1039" },
+  { version: "10.4(3)F", train: "104x", releaseSlug: "1043", scaleSlug: "1043" },
 ] as const;
 
 function releaseDocs({ train, releaseSlug, scaleSlug }: (typeof releases)[number]) {
@@ -32,6 +33,7 @@ function releaseDocs({ train, releaseSlug, scaleSlug }: (typeof releases)[number
     l2: `${interfaces}/${legacy ? "b-cisco-nexus-9000-nx-os-interfaces-configuration-guide-93x_chapter_0100" : "m_configuring_layer_2_interfaces_9x"}.html`,
     lacp: `${interfaces}/${legacy ? "b-cisco-nexus-9000-nx-os-interfaces-configuration-guide-93x_chapter_010000" : "m_configuring_port_channels_93x"}.html`,
     svi: `${interfaces}/${legacy ? "b-cisco-nexus-9000-nx-os-interfaces-configuration-guide-93x_chapter_0101" : "m_configuring_layer_3_interfaces_9x"}.html`,
+    vxlan: `${base}/configuration/vxlan/cisco-nexus-9000-series-nx-os-vxlan-configuration-guide-release-${train}/m_configuring_vxlan_93x.html`,
   };
 }
 
@@ -40,7 +42,7 @@ const models: { model: string; downlink?: string; uplink: string; uplinks: numbe
   hardware: string; versions: readonly (typeof releases)[number]["version"][]; hardwareCheck?: string }[] = [
   {
     model: "N9K-C93180YC-FX3", downlink: "SFP28 · 100M/1/10/25 GbE", uplink: "QSFP28 · 10/25/40/50/100 GbE",
-    uplinks: 6, maxSvis: 510, versions: fxReleases,
+    uplinks: 6, maxSvis: 510, versions: [...fxReleases, "10.4(3)F"],
     hardware: `${ciscoDocs}/dcn/hw/nx-os/nexus9000/93180yc-fx3/cisco-nexus-93180yc-fx3-nx-os-mode-switch-hardware-installation-guide/m_overview1.html`,
   },
   {
@@ -95,6 +97,7 @@ const devices = models.flatMap(({ model, downlink, uplink, uplinks, maxSvis, har
       { label: "Cisco · Layer 2 access/trunk", url: docs.l2 },
       { label: "Cisco · Port-channel và LACP", url: docs.lacp },
       { label: "Cisco · VLAN interface IPv4", url: docs.svi },
+      { label: "Cisco · Ánh xạ VLAN sang VXLAN VNI", url: docs.vxlan },
     ];
     const catalog: DeviceCatalogEntry = {
       vendor: "cisco", os: "NX-OS", model, version: release.version, build: "",
@@ -162,6 +165,23 @@ interface VlanConfig {
   address?: ParsedAddress;
 }
 
+export function nxosVniMappings(raw: string, report: Report) {
+  const bindings = new Map<string, string>();
+  const used = new Set<string>();
+  for (const { row, values } of nxosRows(raw, 'vxlanVnis', report)) {
+    const [vlan, vni = ''] = values;
+    if (values.length !== 2 || !integerInRange(vlan, 2, 3967) || !integerInRange(vni, 1, 16_777_214)) {
+      report('vxlanVnis', `Dòng ${row}: nhập VLAN 2–3967 và VNI 1–16777214.`, row);
+    } else if (bindings.has(vlan) || used.has(vni)) {
+      report('vxlanVnis', `Dòng ${row}: VLAN hoặc VNI đã có trong một ánh xạ khác.`, row);
+    } else {
+      bindings.set(vlan, vni);
+      used.add(vni);
+    }
+  }
+  return bindings;
+}
+
 function networkCommands(input: Record<string, string>, { catalog: device, maxSvis }: (typeof devices)[number], report: Report) {
   const vlans = new Map<string, VlanConfig>();
   const names = new Set(["default"]);
@@ -182,6 +202,9 @@ function networkCommands(input: Record<string, string>, { catalog: device, maxSv
       vlans.set(id, { name, cidr, address });
     }
   }
+
+  const vnis = nxosVniMappings(input.vxlanVnis ?? '', report);
+  for (const id of vnis.keys()) if (!vlans.has(id)) vlans.set(id, { name: '', cidr: '' });
 
   // NX-OS also creates VLAN 1's default SVI when enabling interface-vlan.
   if ([...vlans.values()].filter(({ address }) => address).length >= maxSvis) {
@@ -267,13 +290,15 @@ function networkCommands(input: Record<string, string>, { catalog: device, maxSv
   const sviCommands: string[] = [];
   const enableSvis: string[] = [];
   for (const [id, item] of [...vlans].sort(([a], [b]) => Number(a) - Number(b))) {
-    vlanCommands.push(`vlan ${id}`, ` name ${item.name}`, " exit");
+    const vni = vnis.get(id);
+    vlanCommands.push(`vlan ${id}`, ...(item.name ? [` name ${item.name}`] : []), ...(vni ? [` vn-segment ${vni}`] : []), " exit");
     if (item.address) {
       sviCommands.push(`interface vlan ${id}`, " shutdown", ` ip address ${item.cidr}`, " exit");
       enableSvis.push(`vlan ${id}`);
     }
   }
   const commands = [
+    ...(vnis.size ? ["feature nv overlay", "feature vn-segment-vlan-based"] : []),
     ...vlanCommands,
     ...(groups.size ? ["feature lacp"] : []),
     ...portCommands,
@@ -313,6 +338,7 @@ function generate(input: ProjectInput, target: DeviceCatalogEntry): PlatformOutp
   }
   const { catalog: device, docs, hardwareCheck } = match;
   const values = input.platform ?? {};
+  const vxlanRequested = Boolean(values.vxlanVnis?.trim());
   const blocks: Block[] = [];
   const issues: Issue[] = [];
   const report = (section: Issue["section"]): Report => (key, message, line) =>
@@ -350,7 +376,7 @@ function generate(input: ProjectInput, target: DeviceCatalogEntry): PlatformOutp
   const networkReady = hostnameValid && network.length > 0 && !issues.some(({ section }) => section === "interfaces");
   const networkDesigned = hostnameValid && network.length > 0 &&
     !issues.some(({ section, path }) => section === "interfaces" && path !== "platform.factoryReviewed");
-  const networkBlock = networkDesigned ? nxosBlock("Cisco · VLAN, LACP và SVI NX-OS", network, "02-interfaces.cli") : undefined;
+  const networkBlock = networkDesigned ? nxosBlock(vxlanRequested ? "Cisco · Mạng và ánh xạ VLAN–VNI" : "Cisco · VLAN, LACP và SVI NX-OS", network, "02-interfaces.cli") : undefined;
   if (networkReady && networkBlock) blocks.push(networkBlock);
   const status = baselineReady ? "emit" : "missing";
   const controls: BaselineItem[] = [
@@ -382,14 +408,19 @@ function generate(input: ProjectInput, target: DeviceCatalogEntry): PlatformOutp
     issues, blocks, controls, switching,
     ...(networkBlock && !networkReady ? { previewBlocks: [{ ...networkBlock, file: "02-interfaces.cli" }] } : {}),
     preflight: ["show version", "show inventory", "show interface status", "show vlan brief",
-      "show port-channel summary", "show feature", "show vrf"],
+      "show port-channel summary", "show feature", "show vrf", ...(vxlanRequested ? ["show system vlan reserved", "show vlan vn-segment", "show running-config interface nve1"] : [])],
     checks: [
       `Đối chiếu PID ${device.model}, NX-OS ${device.version}, chế độ NX-OS độc lập, cổng vật lý chưa breakout và transceiver hợp lệ. Dùng console nếu trước đây còn dùng Telnet.`,
       "Kiểm tra VRF management/default đã có IP và reachability trước khi dùng DNS/NTP. Hoàn thiện AAA, khóa SSH, giới hạn truy cập và syslog từ xa theo thiết kế.",
+      ...(vxlanRequested ? [
+        "Đối chiếu license và bảng VLAN–VNI đang dùng. Xác nhận VLAN chưa thuộc vùng dự trữ, VNI phù hợp với fabric và các peer cần dùng cùng ánh xạ trước khi nạp.",
+        "Gói này tạo ánh xạ Layer 2. Thiết kế NVE, underlay, BGP EVPN và phương thức replication phải được xác định theo fabric. Kiểm tra ánh xạ bằng show vlan vn-segment.",
+        `Tham chiếu cấu hình VXLAN của Cisco: ${docs.vxlan}`,
+      ] : []),
       ...(networkReady ? [
         ...(hardwareCheck ? [hardwareCheck] : []),
         "Giữ cáp dữ liệu rời khi nạp cấu hình qua console. Tệp dựng VLAN, port-channel và SVI trước khi bật cổng. Dừng nếu bất kỳ lệnh nào báo lỗi, rồi kiểm tra cấu hình trước khi nối cáp.",
-        "Đối chiếu mode access/trunk, native và allowed VLAN hai đầu, tốc độ, duplex và STP. Ít nhất một phía LACP phải active. Profile không thiết lập speed, breakout, vPC hay VXLAN.",
+        "Đối chiếu mode access/trunk, native và allowed VLAN hai đầu, tốc độ, duplex và STP. Ít nhất một phía LACP phải active.",
         "SVI IPv4 nằm trong VRF default; các SVI có thể định tuyến giữa các subnet. Đối chiếu chính sách phân đoạn và VLAN 1 do feature interface-vlan tạo trước khi đưa switch vào mạng.",
         "Kiểm tra show vlan brief, show interface trunk, show port-channel summary, show spanning-tree và show ip interface brief.",
       ] : []),
@@ -410,6 +441,8 @@ export const nxos: PlatformAdapter = {
     { key: "ntp", label: "NTP IPv4 NX-OS", hint: "Tối đa 2 địa chỉ, cách nhau bằng khoảng trắng." },
     { key: "vlans", label: "VLAN và SVI NX-OS", section: "interfaces", multiline: true,
       hint: "Mỗi dòng ID,Tên[,IPv4/CIDR]. Ví dụ 20,Users,192.0.2.1/24 hoặc 30,Native." },
+    { key: "vxlanVnis", label: "Ánh xạ VLAN–VNI Layer 2", section: "interfaces", multiline: true,
+      hint: "Mỗi dòng VLAN,VNI. Ví dụ 200,10200. Khai báo tên VLAN ở bảng VLAN nếu cần." },
     { key: "ports", label: "Cổng access/trunk NX-OS", section: "interfaces", multiline: true,
       hint: "Cổng hoặc dải,mode,VLAN[+VLAN][,native][,mô tả]." },
     { key: "lacp", label: "Nhóm LACP NX-OS", section: "interfaces", multiline: true,

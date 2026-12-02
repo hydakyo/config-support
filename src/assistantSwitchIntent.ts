@@ -2,17 +2,34 @@ import type { AssistantPlan, AssistantSwitchBatchPatch } from './assistantContra
 import { localCatalogBaselinePlan } from './assistantCatalogBaseline.ts';
 import { normalizeRequest, resolveAssistantDevice } from './assistantIntent.ts';
 import type { WorkspaceDraft } from './draft.ts';
+import type { CatalogTopology } from './catalogTopology.ts';
 import { switchInputFormat } from './switchInput.ts';
 import { findAdapter } from './platforms/index.ts';
 
 type Row = NonNullable<NonNullable<AssistantSwitchBatchPatch['template']>['switchRows']>[number];
-const port = '([a-z0-9/+.\\-]+)';
+const portValue = '[a-z0-9/.\\-]+';
+const port = '(' + portValue + '(?:\\s*\\+\\s*' + portValue + '|\\s+(?:va|den|toi)\\s+' + portValue + ')*)';
 const access = '(?:vao\\s+)?(?:access\\s+)?(?:vlan\\s*)?(\\d+)';
 const trunk = 'trunk\\s+native\\s+(?:vlan\\s*)?(\\d+)\\s+(?:tagged|tag|cho phep)\\s+(?:vlan\\s*)?(\\d+(?:[+ ,]+\\d+)*)';
 const membership = (primary: string, tagged?: string): Row['membership'] => ({
   mode: tagged === undefined ? 'access' : 'trunk', vlanId: primary,
   taggedIds: tagged?.trim().split(/[+ ,]+/).filter(id => id !== primary) ?? [], tagNative: false,
 });
+
+export function localStackIntent(kind: CatalogTopology | 'standalone' | undefined, turns: readonly string[], workspace: WorkspaceDraft,
+  bound: boolean, lastQuestion?: string): AssistantPlan | undefined {
+  if (kind !== 'cisco-stackwise' && kind !== 'c1300-stack' && kind !== 'huawei-stack' && kind !== 'c1000-single-ip') return;
+  const stackName = kind === 'c1000-single-ip' ? 'single[ -]ip(?: management)?' : 'stack(?:wise)?(?: vật lý)?';
+  const clause = new RegExp('(?<![\\w.-])(?:cụm\\s+)?' + stackName + '(?:\\s+(?:2|hai)\\s+(?:switch|members?|thiết bị|con))?(?![\\w.-])', 'giu');
+  const clauses = turns.map(turn => turn.replace(clause, ' '));
+  if (clauses.every((turn, index) => turn === turns[index])) return;
+  const planningWorkspace = { ...workspace, project: { ...workspace.project, deployment: undefined } };
+  const plan = localSwitchIntent(clauses, planningWorkspace, bound, lastQuestion) ??
+    localCatalogBaselinePlan(clauses, planningWorkspace, bound, lastQuestion);
+  if (!plan || plan.clarifications.length) return plan;
+  return { ...plan, message: `Đã lập cấu hình cụm cho ${plan.workspacePatch.device?.hostname} theo catalog.`,
+    workspacePatch: { ...plan.workspacePatch, ...(bound ? { profile: workspace.project.profile } : {}), deployment: { kind } } };
+}
 
 // Consume only complete operations. The unconsumed identity / baseline must pass its
 // own parser as a whole, so an unrecognized second request cannot silently disappear.
@@ -50,7 +67,8 @@ export function localSwitchIntent(turns: readonly string[], workspace: Workspace
         // Port names, LAG names and VLAN names are identifiers; use the original spelling.
         const parts = new RegExp(expression.source, 'id').exec(text)!;
         const literal = (group: number) => original.slice(index + parts.indices![group][0], index + parts.indices![group][1]);
-        rows.push({ type: lag ? 'lacp' : 'port', id: lag ? literal(1) : '', name: '', portsA: literal(start),
+        const portsA = literal(start).replace(/\s+(?:và|va)\s+/giu, '+').replace(/\s+(?:đến|den|tới|toi)\s+/giu, '-');
+        rows.push({ type: lag ? 'lacp' : 'port', id: lag ? literal(1) : '', name: '', portsA,
           portsB: '', lacp: lag ? match[2] : '', membership: membership(match[start + 1], isTrunk ? match[start + 2] : undefined) });
         end = match[0].length;
         break;

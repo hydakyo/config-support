@@ -61,9 +61,10 @@ test("NX-OS registers exact models, releases, and model-specific port media", ()
     "N9K-C93240YC-FX2": [60, "SFP28 · 1/10/25 GbE", "QSFP28 · 40/100 GbE"],
     "N9K-C9336C-FX2": [36, undefined, "QSFP28 · 40/100 GbE"],
   } as const;
-  const releaseSlugs: Record<string, string> = { "10.3(9)M": "1039", "10.4(8)M": "1048", "10.6(4)M": "1064M" };
+  const releaseSlugs: Record<string, string> = { "10.3(9)M": "1039", "10.4(3)F": "1043", "10.4(8)M": "1048", "10.6(4)M": "1064M" };
   assert.deepEqual(nxos.devices.map(({ model, version }) => [model, version]), [
     ["N9K-C93180YC-FX3", "10.4(8)M"], ["N9K-C93180YC-FX3", "10.6(4)M"],
+    ["N9K-C93180YC-FX3", "10.4(3)F"],
     ["N9K-C93108TC-FX3", "10.4(8)M"], ["N9K-C93108TC-FX3", "10.6(4)M"],
     ["N9K-C93180YC-FX", "10.4(8)M"], ["N9K-C93180YC-FX", "10.6(4)M"],
     ["N9K-C93180YC-EX", "10.3(9)M"],

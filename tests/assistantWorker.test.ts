@@ -136,6 +136,7 @@ test('authorized assistant turn validates Cloudflare Access JWT and uses statele
     workspacePatch: { device: { hostname: 'SW-LAB' } } };
   const message = (text: string) => ({ type: 'message', status: 'completed', role: 'assistant', content: [{ type: 'output_text', text }] });
   let providerResponse: unknown = { status: 'completed', output: [message(JSON.stringify(validPlan))] };
+  let providerSequence: unknown[] = [];
   let providerCalls = 0;
   let providerStatus = 200;
   globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
@@ -147,7 +148,7 @@ test('authorized assistant turn validates Cloudflare Access JWT and uses statele
     assert.equal(address, 'https://api.deepseek.com/responses');
     providerBody = JSON.parse(String(init?.body)) as Record<string, unknown>;
     providerCalls++;
-    return Response.json(providerResponse, { status: providerStatus });
+    return Response.json(providerSequence.shift() ?? providerResponse, { status: providerStatus });
   }) as typeof fetch;
 
   const env = {
@@ -176,6 +177,42 @@ test('authorized assistant turn validates Cloudflare Access JWT and uses statele
     assert.match(input[0].content, /"target":"device"/);
     assert.deepEqual(input.slice(1), [{ role: 'user', content: 'FortiGate 200F' }]);
     assert.ok(!String(providerBody?.instructions).includes('"target":"device"'));
+    assert.deepEqual((providerBody?.tools as { type: string; name: string }[]).map(({ type, name }) => ({ type, name })),
+      [{ type: 'function', name: 'lookup_device_catalog' }]);
+
+    const catalogCall = (call_id: string, name = 'lookup_device_catalog') => ({ type: 'function_call', status: 'completed', call_id, name,
+      arguments: { model: 'N9K-C93180YC-FX3', version: '10.4(8)M', topology: 'nexus-vpc', port: 'Ethernet1/49' } });
+    const outputWithCall = (id: string, name?: string) => ({ status: 'completed', output: [catalogCall(id, name)] });
+    const beforeCatalog = providerCalls;
+    providerSequence = [{ status: 'completed', output: [{ type: 'reasoning', content: [{ type: 'reasoning_text', text: 'internal fixture' }] }, catalogCall('lookup-1')] }];
+    const lookedUp = await send('Nexus N9K-C93180YC-FX3 10.4(8)M vPC dùng Ethernet1/49');
+    assert.equal(lookedUp.status, 200);
+    assert.deepEqual(await lookedUp.json(), { plan: validPlan });
+    assert.equal(providerCalls, beforeCatalog + 2);
+    const continuation = providerBody?.input as { type?: string; call_id?: string; output?: string }[];
+    const toolReply = continuation.find(item => item.type === 'function_call_output');
+    assert.equal(toolReply?.call_id, 'lookup-1');
+    const found = JSON.parse(toolReply?.output ?? '{}');
+    assert.equal(found.release.version, '10.4(8)M');
+    assert.equal(found.status, 'exact-release');
+    assert.equal(found.ports[0].name, 'Ethernet1/49');
+    assert.ok(found.topologyFields[0].fields.includes('peerLinkA1'));
+    assert.ok(found.topologyFields[0].hardware.peerLinkCandidates.includes('Ethernet1/49'));
+    assert.ok(continuation.some(item => item.type === 'reasoning'));
+
+    providerSequence = [outputWithCall('other', 'execute_network_command')];
+    const beforeUnknownTool = providerCalls;
+    assert.equal((await send('Cấu hình vPC')).status, 502);
+    assert.equal(providerCalls, beforeUnknownTool + 1);
+    providerSequence = [outputWithCall('repeat'), outputWithCall('repeat')];
+    const beforeDuplicate = providerCalls;
+    assert.equal((await send('Cấu hình vPC')).status, 502);
+    assert.equal(providerCalls, beforeDuplicate + 2);
+    providerSequence = [outputWithCall('one'), outputWithCall('two'), outputWithCall('three')];
+    const beforeLimit = providerCalls;
+    assert.equal((await send('Cấu hình vPC')).status, 502);
+    assert.equal(providerCalls, beforeLimit + 3);
+    assert.equal(providerBody?.tool_choice, 'none');
 
     const cisco = { vendor: 'cisco', model: 'C1000-24T-4G-L', version: '15.2(7)E14', build: '', hostname: 'SW-LAB' };
     const switchRows = [

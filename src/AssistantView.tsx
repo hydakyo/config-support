@@ -482,7 +482,10 @@ export default function AssistantView({ fromEditor, workspace, setWorkspace, bat
   const batchIssues = batchResult?.result.issues ?? [];
   const reviewIssues = activeIssues.filter(issue => issue.severity === 'warning' ||
     assistantHasBlockingErrors([issue]) || assistantHasReviewGates([issue]));
-  const previewFiles = delivery && !pending ? delivery.files.map(file=>({file:file.name,title:file.name,cli:file.text,exportable:true})) : !showDesign ? [] : target === 'device' ? singleConfigs : batchPreviewFiles;
+  const previewFiles = delivery && !pending ? [
+    ...(delivery.previewFiles ?? []).map(({ name, text }) => ({ file: name, title: name, cli: text, exportable: false })),
+    ...delivery.files.map(({ name, text }) => ({ file: name, title: name, cli: text, exportable: true })),
+  ] : !showDesign ? [] : target === 'device' ? singleConfigs : batchPreviewFiles;
   const previewBlocked = showDesign && (target === 'device' ? singleBlocked : batchBlocked);
 
   return <>

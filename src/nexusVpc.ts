@@ -63,6 +63,9 @@ export function generateVpc(input: ProjectInput, settings: NexusVpcInput, result
   function report(field: string, message: string, pending = false) {
     issues.push({ path: `deployment.${field}`, section: "interfaces", severity: "error", message, ...(pending ? { pending: true } : {}) });
   }
+  if (input.platform?.vxlanVnis?.trim()) {
+    report('kind', 'Bản thiết kế đang có ánh xạ VLAN–VNI standalone. Cần đối chiếu cấu hình VXLAN của cả hai peer trước khi tạo gói vPC.');
+  }
   const nameValid = validHostname(peerHostname) && peerHostname.toLowerCase() !== hostname.toLowerCase();
   if (!nameValid) report("peerHostname", "Nhập hostname riêng cho peer B, khác hostname của peer A.");
   const domainValid = integerInRange(domainId, 1, 1000);

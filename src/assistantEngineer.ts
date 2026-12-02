@@ -5,8 +5,11 @@ import { checkFortiBaselineProposal, describeFortiRequirements, readFortiRequire
 import { evaluateWorkspace } from './evaluateWorkspace.ts';
 import { localFortiGatePlan } from './assistantLocal.ts';
 import { scopeFortiHaTurns } from './assistantFortiHaDesign.ts';
-import { localSwitchIntent } from './assistantSwitchIntent.ts';
+import { localStackIntent, localSwitchIntent } from './assistantSwitchIntent.ts';
 import { checkPlanTarget, normalizeRequest, requestedScope, resolveAssistantDevice } from './assistantIntent.ts';
+import { checkAssistantTopologyPlan, resolveAssistantTopology } from './assistantTopologyIntent.ts';
+import { checkAssistantVniPlan, localNexusVniPlan, readAssistantVniRequest, requestsVni, unsupportedVniScope } from './assistantVxlanIntent.ts';
+import { sameDeviceTarget } from './deviceIdentity.ts';
 import { readAssistantPlan, containsConfigurationText } from './assistantPlanValidation.ts';
 import { checkAssistantDesignFacts, checkAssistantNetworkIntent, checkCompiledVlanCoverage, checkFortiRowAssignments } from './assistantDesignFacts.ts';
 import { buildAssistantContext, applyAssistantWorkspacePatch, applyAssistantSwitchBatchPatch, assistantHasBlockingErrors } from './assistantPatch.ts';
@@ -95,15 +98,34 @@ export async function runAssistantDesignTurn(input: DesignTurn, requestPlan: Req
     return stop([caps.firmware, 'Baseline: ' + caps.baseline.join(', '), 'Interfaces: ' + (caps.interfaces.join(', ') || 'Xem theo topology'),
       ...(caps.workOrders.length ? ['Tác vụ qua chat: '+caps.workOrders.join(' · ')] : []), 'Topology: ' + ['standalone', ...caps.topologies].join(', '), ...(caps.services.length ? ['Yêu cầu greenfield standalone: ' + caps.services.join(', ')] : []), 'Nguồn theo catalog: ' + caps.sources.slice(0, 2).map(source => source.url).join(' · ')].join('\n'));
   }
-  const unsupported = unsupportedAssistantFeatures(turns.join(' '));
+  const requestedTopology = resolved.entry && resolveAssistantTopology(turns, resolved.entry);
+  if (requestedTopology?.question) return stop(requestedTopology.question);
+  const combined = turns.join(' ');
+  const scope = requestedScope(text) ?? turns.map(requestedScope).filter(Boolean).at(-1);
+  let vniRequest: ReturnType<typeof readAssistantVniRequest>;
+  if (requestsVni(combined)) {
+    if (!resolved.entry) return stop(resolved.question!);
+    if (resolved.entry.os !== 'NX-OS' || scope === 'switch-batch' ||
+        (requestedTopology?.kind && requestedTopology.kind !== 'standalone') || unsupportedVniScope(combined)) {
+      return stop('Hiện có thể tạo ánh xạ VLAN–VNI Layer 2 cho một Nexus standalone. Hãy giao riêng cặp VLAN và VNI cần ánh xạ.');
+    }
+    if (current && sameDeviceTarget(current, resolved.entry) && workspace.project.deployment) {
+      return stop('Bản nháp Nexus đang dùng topology cụm. Hãy mở bản nháp standalone để tạo ánh xạ VLAN–VNI Layer 2.');
+    }
+    try { vniRequest = readAssistantVniRequest(turns); }
+    catch (error) { return stop((error as Error).message); }
+    if (!vniRequest) return stop('Bạn muốn ánh xạ VLAN nào vào VNI nào? Ví dụ VLAN 200 VNI 10200.');
+  }
+  const unsupported = unsupportedAssistantFeatures(combined).filter(feature => !vniRequest || feature !== 'VXLAN/EVPN');
   if (unsupported.length) return stop('Lượt này chưa thể biên dịch ' + unsupported.join(', ') +
     '. Với FortiOS 7.6.7 vật lý standalone, dùng mẫu Route và policy, SD-WAN hoặc VPN IKEv2 theo phạm vi. Để tạo riêng phần còn lại, nhắn “Chỉ …” kèm yêu cầu và thiết bị.');
-  const scope = requestedScope(text) ?? turns.map(requestedScope).filter(Boolean).at(-1);
-  const canUseLocal = localOnly || (scope !== 'switch-batch' && (target === 'device' || scope === 'device' || /(?:fortigate|\bfg-\d)/i.test(text)));
+  const canUseLocal = localOnly || (scope !== 'switch-batch' && (target === 'device' || scope === 'device' || vniRequest || /(?:fortigate|\bfg-\d)/i.test(text)));
   steps.push('resolve_baseline', 'plan_intent');
   let plan = canUseLocal ? localFortiGatePlan(turns, workspace, progress.deviceIdentified, input.lastQuestion) : undefined;
   if (canUseLocal && !plan && !localOnly) {
-    plan = localSwitchIntent(turns, workspace, progress.deviceIdentified, input.lastQuestion) ??
+    plan = (vniRequest && localNexusVniPlan(vniRequest, workspace, progress.deviceIdentified, input.lastQuestion)) ??
+      localStackIntent(requestedTopology?.kind, turns, workspace, progress.deviceIdentified, input.lastQuestion) ??
+      localSwitchIntent(turns, workspace, progress.deviceIdentified, input.lastQuestion) ??
       localCatalogBaselinePlan(turns, workspace, progress.deviceIdentified, input.lastQuestion);
   }
   if (!plan && turns.length > 1 && /^(?:tạo |cấu hình |baseline )?(?:baseline )?(?:FortiGate|FG-)/i.test(text)) {
@@ -138,6 +160,23 @@ export async function runAssistantDesignTurn(input: DesignTurn, requestPlan: Req
   steps.push('validate_design');
   const mismatch = checkPlanTarget(plan, turns, current, target, template?.workspace.project.device);
   if (mismatch) return stop(mismatch);
+  const vniPatch = plan.workspacePatch.platform?.vxlanVnis;
+  if (plan.switchBatchPatch?.template?.platform?.vxlanVnis || (vniRequest && (plan.switchBatchPatch || plan.workspacePatch.deployment))) {
+    return stop('Ánh xạ VLAN–VNI trong chat áp dụng cho một Nexus standalone.');
+  }
+  const differentHost = current?.hostname && plan.workspacePatch.device?.hostname &&
+    current.hostname.toLowerCase() !== plan.workspacePatch.device.hostname.toLowerCase();
+  if (vniRequest || vniPatch !== undefined) {
+    const previous = current && resolved.entry && !differentHost && sameDeviceTarget(current, resolved.entry)
+      ? workspace.project.platform?.vxlanVnis : undefined;
+    const mappingMismatch = checkAssistantVniPlan(vniRequest, plan.workspacePatch, previous);
+    if (mappingMismatch) return stop(mappingMismatch);
+  }
+  if (requestedTopology?.kind && !plan.switchBatchPatch && Object.keys(plan.workspacePatch).length) {
+    const previous = current && resolved.entry && sameDeviceTarget(current, resolved.entry) ? workspace.project : undefined;
+    const topologyMismatch = checkAssistantTopologyPlan(requestedTopology.kind, plan.workspacePatch, previous);
+    if (topologyMismatch) return stop(topologyMismatch);
+  }
   const sameFortiTarget = current && resolved.entry?.fortios && current.vendor === resolved.entry.vendor &&
     current.model === resolved.entry.model && current.version === resolved.entry.version && current.build === resolved.entry.build &&
     current.hardwareRevision === resolved.entry.hardwareRevision && (!plan.workspacePatch.device?.hostname ||
@@ -195,15 +234,14 @@ export async function runAssistantDesignTurn(input: DesignTurn, requestPlan: Req
   }
   // The initial editor may contain a saved project, including a hostname,
   // reviewed collector and baseline overrides. It isn't evidence for a new chat target.
-  const differentHost = current?.hostname && plan.workspacePatch.device?.hostname &&
-    current.hostname.toLowerCase() !== plan.workspacePatch.device.hostname.toLowerCase();
   const newHost = differentHost && /\b(?:thiet bi (?:moi|khac)|new device|new firewall|greenfield)\b/.test(normalizeRequest(text));
   if (online && resolved.entry?.fortios && differentHost && !newHost &&
       !/\b(?:doi (?:ten|hostname)|rename|change (?:the )?hostname)\b/.test(normalizeRequest(text))) {
     return stop('Cần xác nhận đổi hostname của thiết bị đang sửa hay bắt đầu cấu hình cho một thiết bị mới.');
   }
   const newFortiHa = !current && plan.workspacePatch.deployment?.kind === 'fortigate-ha';
-  const source = (online || newFortiHa) && resolved.entry?.fortios && (!current || newHost) ? {
+  const newVniTarget = vniRequest && (!current || differentHost);
+  const source = newVniTarget || ((online || newFortiHa) && resolved.entry?.fortios && (!current || newHost)) ? {
     project: { device: { ...workspace.project.device, hostname: '' }, profile: 'standard',
       baseline: {}, physical: [], aggregates: [], vlans: [] }, values: {},
   } : workspace;

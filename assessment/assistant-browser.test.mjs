@@ -101,6 +101,28 @@ async function session(t, planner) {
 const cliFiles = files => Object.entries(files).filter(([name]) => name.endsWith('.cli'));
 const changeCli = files => cliFiles(files).map(([, content]) => content).join('\n');
 
+test('OSPF | Complete design appears in the CLI preview before ZIP scope confirmation', async t => {
+  const app = await session(t);
+  const answer = await app.send('Trên C9300-24T 17.15.6 hostname CORE-X, cấu hình OSPF process 2 area 0 trên VLAN 100 192.0.2.1/24, router-id 198.51.100.1.');
+  const preview = app.page.getByRole('complementary', { name: 'Xem trước CLI' });
+  const cli = preview.locator('[data-cli-file$="01-routing.cli"] pre');
+  assert.match(await cli.textContent(), /router ospf 2\s+router-id 198\.51\.100\.1/, answer);
+  assert.equal(cliFiles(await app.currentZip()).length, 0);
+  await app.send('Xác nhận đây là thiết bị mới.');
+  assert.match(changeCli(await app.currentZip()), /router ospf 2\s+router-id 198\.51\.100\.1/);
+  assert.equal(app.calls(), 0);
+});
+
+test('Nexus VLAN–VNI | Chat previews the mapping and leaves the interfaces file in review', async t => {
+  const app = await session(t);
+  const answer = await app.send('N9K-C93180YC-FX3 10.4(3)F hostname LEAF-1, cấu hình VLAN 200 VNI 10200 cho VXLAN.');
+  const preview = app.page.getByRole('complementary', { name: 'Xem trước CLI' });
+  const cli = preview.locator('[data-cli-file="02-interfaces.cli"] pre');
+  assert.match(await cli.textContent(), /vlan 200\s+vn-segment 10200/, answer);
+  assert.ok(!Object.hasOwn(await app.currentZip(), '02-interfaces.cli'));
+  assert.equal(app.calls(), 0);
+});
+
 test('FortiGate 201G | Chat chooses proposed HA defaults and previews the design immediately', async t => {
   const app = await session(t);
   const answer = await app.send('Cấu hình FortiGate 201G, FortiOS 7.6.7, hostname FW-LAB, với cấu hình baseline, port wan là 1 và 2 port HA là HA và 16, LACP tên TO-CORE gồm 2 member port 3-4. Trong TO-CORE có 6 VLAN: 10 VLAN10, 20 VLAN20, 30 VLAN30, 40 VLAN40, 50 VLAN50, 60 VLAN60. IP mỗi VLAN, ví dụ VLAN 10 là 192.168.10.1/24, tương tự với các VLAN 20-60.');
@@ -119,6 +141,36 @@ test('FortiGate 201G | Chat chooses proposed HA defaults and previews the design
     assert.ok(vlan.includes('set ip 192.168.' + id + '.1 255.255.255.0'));
   }
   assert.equal(app.calls(), 0);
+});
+
+test('Catalyst StackWise | One sentence keeps both stack member ranges in the CLI preview', async t => {
+  const app = await session(t);
+  const reply = await app.send('Cấu hình stack 2 switch C9300-24T 17.15.6 hostname SW-STACK, VLAN 20 USERS, cổng Gi1/0/1 và Gi2/0/1 access VLAN 20.');
+  const preview = app.page.getByRole('complementary', { name: 'Xem trước CLI' });
+  const cli = (await preview.locator('[data-cli-file] pre').allTextContents()).join('\n');
+  assert.match(cli, /interface Gi1\/0\/1[\s\S]*switchport access vlan 20/, reply);
+  assert.match(cli, /interface Gi2\/0\/1[\s\S]*switchport access vlan 20/, reply);
+  assert.ok(Object.hasOwn(await app.currentZip(), '00-preflight-readonly.txt'));
+  assert.equal(app.calls(), 0);
+});
+
+test('Nexus vPC | Requested peer-link and keepalive reach both previews from a chat request', async t => {
+  const app = await session(t, { message: 'Đã lập vPC theo cổng được yêu cầu.', assumptions: [], clarifications: [], workspacePatch: {
+    device: { vendor: 'cisco', model: 'N9K-C93180YC-FX3', version: '10.4(8)M', build: '', hostname: 'NX-A' },
+    deployment: { kind: 'nexus-vpc', peerHostname: 'NX-B', domainId: '42', keepalivePrimary: '198.51.100.1/31',
+      peerLinkA1: 'Ethernet1/51', peerLinkA2: 'Ethernet1/52', peerLinkB1: 'Ethernet1/51', peerLinkB2: 'Ethernet1/52',
+      keepalivePortA: 'Ethernet1/47', keepalivePortB: 'Ethernet1/47' },
+  } });
+  const reply = await app.send('Cấu hình vPC N9K-C93180YC-FX3 NX-OS 10.4(8)M đang standalone, hostname NX-A, peer NX-B, domain ID 42, peer-link Ethernet1/51-52 hai đầu, keepalive Ethernet1/47 hai đầu, 198.51.100.1/31.');
+  for (const node of ['a', 'b']) {
+    const cli = (await app.page.locator(`[data-cli-file$="vpc-peer-${node}-setup.cli"] pre`).allTextContents()).join('\n');
+    assert.match(cli, /interface Ethernet1\/51/, reply);
+    assert.match(cli, /interface Ethernet1\/52/, reply);
+    assert.match(cli, /interface Ethernet1\/47/, reply);
+  }
+  const review = await app.currentZip();
+  assert.equal(cliFiles(review).length, 0);
+  assert.equal(app.calls(), 1);
 });
 
 // Flat FortiOS tables used here have one edit/next per object. Stop matching at

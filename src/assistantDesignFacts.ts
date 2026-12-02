@@ -1,6 +1,8 @@
 import type { AssistantPlan, AssistantWorkspacePatch } from './assistantContract.ts';
 import type { WorkspaceDraft } from './draft.ts';
-import { normalizeRequest } from './assistantIntent.ts';
+import { fortiLinkRoleText, isFortiLinkRequest, normalizeRequest } from './assistantIntent.ts';
+import { findAssistantModelHints } from './assistantCatalog.ts';
+import { managedFortiSwitchOptions, type DeploymentInput } from './deployment.ts';
 import { evaluateWorkspace } from './evaluateWorkspace.ts';
 import { readInterfaceEntries, readAssistantSwitchRows } from './interfaceEntryDraft.ts';
 import { portNameMap, resolvePortSelection } from './portRange.ts';
@@ -12,6 +14,12 @@ const quote = (value: string) => value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 const word = (pattern: string, flags = 'i') =>
   new RegExp('(?<![a-z0-9_.-])' + pattern + '(?=$|[^a-z0-9_./-]|\\.(?:\\s|$))', flags);
 const between = '\\s*(?:–|—|-|\\.{2,3}|\\b(?:den|toi|to|through)\\b)\\s*';
+const topologyPort = /^(?:port[AB]?|(?:control|state|wan|lan|sync|fabric|keepalive|vcp|vmHeartbeat|ha1Backup|ha2|vmHa1Backup|vmHa2|fortigate|switch)Port[AB]?|(?:peerLink|isl|svl)[AB][12]|dad[AB]|link[12][12]|madPort[12]|heartbeat[12]|uplink|secondaryUplink|isl|icl2|mainInterface)$/;
+const topologyValue = /^(?:peerHostname|groupId|groupName|domainId|clusterId|clusterName|management[AB]|gateway[AB]?|syncAddress[AB]|oobAddress[AB]|vmAddress[AB]|address[AB]|(?:control|state)(?:Address|Standby)|ha1A|ha1BackupA|ha2A|keepalivePrimary|peerAddress|heartbeat[AB]|systemMac|peerLinkId|peerVlanId|islLag|madVlan|madAddress|priority[AB12]|heartbeatPriority[12]|member[012](?:Serial|Mac)|serial|switchId)$/;
+const fortiLinkModes = {
+  'fortilink-managed': 'direct', 'fortilink-split': 'split', 'fortilink-mclag': 'mclag',
+  'fgcp-fortilink': 'fgcp', 'fgcp-fortilink-mclag': 'fgcp-mclag',
+} as const;
 
 function sameTarget(change: AssistantWorkspacePatch['device'], previous: DeviceInput) {
   return (['vendor', 'model', 'hardwareRevision', 'version', 'build'] as const).every(
@@ -141,6 +149,39 @@ function matchesBatchAccessRange(rows: ReturnType<typeof readAssistantSwitchRows
   return expected.names.length === actual.size && expected.names.every(name => actual.has(name));
 }
 
+function fortiLinkModel(data: unknown, key: 'switchModel' | 'a' | 'b') {
+  if (!data || typeof data !== 'object') return;
+  const raw = Reflect.get(data, key);
+  const model = key !== 'switchModel' && raw && typeof raw === 'object' ? Reflect.get(raw, 'model') : raw;
+  if (typeof model === 'string' && model) return model;
+}
+
+function checkFortiLinkMembers(deployment: NonNullable<AssistantWorkspacePatch['deployment']>, previous: DeploymentInput | undefined,
+  turns: readonly string[], controller: DeviceCatalogEntry | undefined) {
+  if (!controller || !Object.hasOwn(fortiLinkModes, deployment.kind)) return;
+  const mode = fortiLinkModes[deployment.kind as keyof typeof fortiLinkModes];
+  const switchText = turns.map(turn => fortiLinkRoleText(turn, 'switch')).join(' ');
+  const hints = findAssistantModelHints(switchText);
+  if (hints.unknownModels.length) return 'Catalog chưa có model FortiSwitch ' + hints.unknownModels.join(', ').toUpperCase() + ' đã nêu.';
+  const known = new Set(hints.exactModels);
+  const chosen = new Set<string>();
+  for (const key of mode === 'direct' ? ['switchModel'] as const : ['a', 'b'] as const) {
+    const existing = previous?.kind === deployment.kind ? fortiLinkModel(previous, key) : undefined;
+    const model = fortiLinkModel(deployment, key) ?? existing;
+    if (model && model !== existing && !known.has(model)) return 'Bạn ghi đúng SKU FortiSwitch sẽ nối vào FortiLink nhé.';
+    if (model) chosen.add(model);
+  }
+  if ([...known].some(model => !chosen.has(model))) return 'Thiết kế FortiLink chưa khớp danh sách model FortiSwitch bạn đã nêu.';
+  const compatible = managedFortiSwitchOptions(controller, mode).filter(({ model }) => chosen.has(model));
+  if (!compatible.length) return;
+  const versions = [...switchText.matchAll(/(?<![.\d])v?(\d+\.\d+\.\d+)(?![.\d/])/gi)].map(match => match[1]);
+  const builds = [...switchText.matchAll(/\bbuild\s*[:=]?\s*(\d+)\b/gi)].map(match => match[1]);
+  if (versions.some(version => !compatible.every(entry => entry.version === version)) || builds.some(build => !compatible.every(entry => entry.build === build))) {
+    const releases = [...new Set(compatible.map(entry => `${entry.version} build ${entry.build}`))];
+    return `FortiLink trên ${controller.model} ${controller.version} dùng FortiSwitchOS ${releases.join(', ')} cho model đã chọn. Bạn xác nhận firmware của FortiSwitch nhé.`;
+  }
+}
+
 // Provider fields that designate physical resources must come from this request or
 // the same existing row. A catalog match proves existence, not the user's choice.
 export function checkAssistantNetworkIntent(plan: AssistantPlan, turns: readonly string[], workspace: WorkspaceDraft, bound: boolean, batch?: SwitchBatchWorkspace, device?: DeviceCatalogEntry) {
@@ -153,17 +194,41 @@ export function checkAssistantNetworkIntent(plan: AssistantPlan, turns: readonly
   const patch = plan.workspacePatch;
   const prior = bound && sameTarget(patch.device, workspace.project.device) ? workspace.project : undefined;
   const old = prior?.deployment;
-  if (patch.deployment === null && old && !/\b(?:standalone|doc lap|go (?:ha|stack)|bo (?:ha|stack))\b/i.test(text)) {
+  if (patch.deployment === null && old && !/\b(?:standalone|doc lap|(?:go|bo|tat|khong (?:dung|chay|bat)) (?:ha|stack|vsx|vsf|vpc|mlag))\b/i.test(text)) {
     return 'Thiết kế đang có topology. Bạn muốn giữ topology hiện tại hay chuyển sang standalone?';
   }
   if (patch.deployment) {
-    if (old?.kind !== patch.deployment.kind && !/\b(?:ha|fgcp|fortilink|active[ /-]passive|du phong|cluster(?:xl)?|stack(?:wise)?|virtual chassis|irf|mlag|mclag|vpc|vsf|vsx|single[ -]ip)\b/i.test(text)) return 'Bạn muốn dùng topology nào cho thiết bị?';
-    const role = (key: string) => /^(?:groupId|groupName|domainId|clusterId|controlPort|statePort|wanPort|lanPort|heartbeat[12]|management[AB]|gateway[AB]|syncAddress[AB])$/.test(key);
-    for (const [key, value] of Object.entries(patch.deployment)) {
-      if (!role(key) || typeof value !== 'string' || !value) continue;
-      const existing = old?.kind === patch.deployment.kind ? (old as unknown as Record<string, unknown>)[key] : undefined;
-      if (existing !== value && !mentioned(value)) return 'Bạn cung cấp giá trị ' + key + ' cho topology ' + patch.deployment.kind + ' nhé.';
+    if (old?.kind !== patch.deployment.kind && !isFortiLinkRequest(text) && !/\b(?:ha|fgcp|fortilink|active\s*[/-]\s*passive|du phong|failover|cluster(?:xl)?|stack(?:wise)?|svl|virtual chassis|irf|mlag|mclag|vpc|vcp|vsf|vsx|single[ -]ip)\b/i.test(text)) return 'Bạn muốn dùng topology nào cho thiết bị?';
+    const fortiLinkQuestion = checkFortiLinkMembers(patch.deployment, old, turns, device);
+    if (fortiLinkQuestion) return fortiLinkQuestion;
+    const explicitPorts = new Set<string>();
+    if (device) {
+      const names = portNameMap(device.ports, false);
+      const selected = [
+        ...text.matchAll(/\b(?:ports?|cong|peer[ -]?link|isl|keepalive|heartbeat)\s*[:=]?\s+([\w/]+(?:\s*[-+]\s*[\w/]+)*)/gi),
+        ...text.matchAll(/\b([A-Za-z]+\d+\/\d+(?:\/\d+)*(?:\s*[-+]\s*(?:[A-Za-z]+\d+\/)?\d+(?:\/\d+)*)*)/g),
+      ];
+      for (const [, range] of selected) {
+        const ports = resolvePortSelection(range, names, device.os);
+        if (typeof ports !== 'string') for (const port of ports.names) explicitPorts.add(port.toLowerCase());
+      }
     }
+    function ungrounded(fields: Record<string, unknown>, before: unknown, prefix = ''): string | undefined {
+      for (const [key, value] of Object.entries(fields)) {
+        const previous = before && typeof before === 'object' ? Reflect.get(before, key) : undefined;
+        const path = prefix + key;
+        if (value && typeof value === 'object' && !Array.isArray(value)) {
+          const nested = ungrounded(value as Record<string, unknown>, previous, path + '.');
+          if (nested) return nested;
+        }
+        if ((!topologyPort.test(key) && !topologyValue.test(key)) || typeof value !== 'string' || !value) continue;
+        if (typeof previous === 'string' && previous.toLowerCase() === value.toLowerCase()) continue;
+        if (mentioned(value) || (topologyPort.test(key) && explicitPorts.has(value.toLowerCase()))) continue;
+        return path;
+      }
+    }
+    const missing = ungrounded(patch.deployment, old?.kind === patch.deployment.kind ? old : undefined);
+    if (missing) return 'Bạn cung cấp giá trị ' + missing + ' cho topology ' + patch.deployment.kind + ' nhé.';
   }
   const check = (values: string[], existing: string[], subject: string) => {
     for (const item of values) if (item && !existing.some(old => old.toLowerCase() === item.toLowerCase()) && !mentioned(item)) {

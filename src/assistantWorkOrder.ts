@@ -8,7 +8,7 @@ import { runAssistantChange, verifyChangeSnapshot, type ChangeVerification } fro
 import { changePlatform, parseChangeAsIs, parseChangeTarget, type ChangeFacts, type ChangeValues, type ChangeKey } from './assistantChangeParser.ts';
 import { createChangeBaseline, listChangeBaselines, resolveChangeBaselines, saveChangeBaseline } from './assistantChangeRegistry.ts';
 import type { BaselineLevel } from './assistantChangeRegistry.ts';
-import { runRoutingIntent, routingFollowup } from './assistantRoutingIntent.ts';
+import { isRoutingOrder, runRoutingIntent, routingFollowup } from './assistantRoutingIntent.ts';
 import { compileFortiWan, isFortiWanIntent } from './assistantFortiWan.ts';
 import { amendPolicyEgress, compileFortiServices, isFortiServiceIntent } from './assistantFortiServices.ts';
 import { applyAssistantWorkspacePatch, assistantHasBlockingErrors } from './assistantPatch.ts';
@@ -22,6 +22,7 @@ export interface LocalWorkResult {
   title: string;
   summary: string;
   files: ExportFile[];
+  previewFiles?: ExportFile[];
   topology?: string;
   continuation?: string;
   previousTarget?: ChangeValues;
@@ -154,17 +155,10 @@ function runMigration(text: string, attachments: readonly AssistantAttachment[])
 /** Apply a conversational amendment to the last verified local request, then send the whole design through its compiler again. */
 export function continueLocalOrder(raw: string, previous?: LocalWorkResult) {
   if (!previous) return raw;
-  if (previous.routingReview) {
-    const amended = routingFollowup(previous.routingReview, raw);
+  const routing = previous.routingReview ?? previous.routingOrder;
+  if (routing) {
+    const amended = routingFollowup(routing, raw);
     if (amended) return amended;
-    const scope = /^(?:(?:đúng|xác nhận)[, ]+)?(?:đây là )?(?:thiết bị mới|greenfield)[. ]*(?:,\s*)?(.*)$/iu.exec(raw.trim());
-    const dependency = /^(?:trên|on)\s+\S+\s+[\d./]+\s+VRF\s+\d+[.!]?$/iu;
-    const extra = scope ? scope[1].trim() : raw.trim();
-    if ((scope && (!extra || dependency.test(extra))) || dependency.test(extra)) {
-      const original = previous.routingReview.replace(/[.!]$/u, '');
-      const prefix = scope && !/^(?:thiết bị mới|greenfield)\s/iu.test(original) ? 'Thiết bị mới ' : '';
-      return prefix + original + (extra ? ', ' + extra : '');
-    }
   }
   if (previous.serviceOrder) {
     if (reviewOnly.test(normalizeRequest(raw.trim()))) return previous.serviceOrder;
@@ -189,8 +183,11 @@ export function runLocalConversationTurn(raw: string, attachments: readonly Assi
   const folded = normalizeRequest(raw.trim());
   const verify = verificationRequest.test(folded);
   const readCurrent = reviewOnly.test(folded);
-  const fresh = !verify && !readCurrent && (/^(?:brownfield|compliance|doi chieu|greenfield|thiet bi moi|luu baseline|danh sach baseline|topology|migration|di tru)\b/.test(folded)
-    || Boolean(triageAssistantWorkOrder(raw, attachments)));
+  const routingScopeReply = (previous?.routingReview || previous?.routingOrder) &&
+    /^(?:(?:dung|xac nhan)[, ]+)?(?:day la )?(?:thiet bi moi|greenfield)\b/.test(folded) && !/\b(?:hostname|ten may)\b/.test(folded);
+  const fresh = !verify && !readCurrent && !routingScopeReply && (isRoutingOrder(raw) ||
+    /^(?:brownfield|compliance|doi chieu|greenfield|thiet bi moi|luu baseline|danh sach baseline|topology|migration|di tru)\b/.test(folded) ||
+    Boolean(triageAssistantWorkOrder(raw, attachments)));
   const prior = fresh ? undefined : previous;
   try {
     if (verify) {
@@ -199,10 +196,10 @@ export function runLocalConversationTurn(raw: string, attachments: readonly Assi
     }
     const scoped = prior?.continuation ? prior.continuation + (readCurrent ? '' : '\n' + raw)
       : (readCurrent ? prior?.serviceOrder ?? prior?.routingOrder ?? prior?.routingReview ?? raw : raw);
-    return runLocalWorkOrder(continueLocalOrder(scoped, previous), attachments, draft, bound, prior?.topology,
+    return runLocalWorkOrder(continueLocalOrder(scoped, prior), attachments, draft, bound, prior?.topology,
       undefined, prior?.previousTarget, prior?.verification);
   } catch (error) {
-    return { ...prior, title: 'Cần bổ sung dữ liệu', summary: error instanceof Error ? error.message : 'Chưa thể hoàn tất yêu cầu cục bộ.', files: [] };
+    return { ...prior, title: 'Cần bổ sung dữ liệu', summary: error instanceof Error ? error.message : 'Chưa thể hoàn tất yêu cầu cục bộ.', files: [], previewFiles: undefined };
   }
 }
 
@@ -249,9 +246,12 @@ export function runLocalWorkOrder(input: string, attachments: readonly Assistant
     return next;
   }
   if (!attachments.length && !previousTopology && !(bound && draft.project.deployment)) {
-    const routing = runRoutingIntent(text);
-    if (routing) return routing.files.some(f => f.name === '01-Routing-Review.md')
-      ? { ...routing, routingReview: text } : { ...routing, routingOrder: text };
+    const routing = runRoutingIntent(text, bound ? draft : undefined);
+    if (routing) {
+      const { orderText, ...delivery } = routing;
+      return delivery.files.some(f => f.name === '01-Routing-Review.md')
+        ? { ...delivery, routingReview: orderText } : { ...delivery, routingOrder: orderText };
+    }
   }
   if (!attachments.length && /\b(?:brownfield|running[- ]config|thiet bi dang (?:chay|van hanh)|he thong (?:hien tai|dang van hanh)|cau hinh dang van hanh)\b/.test(folded))
     throw Error('Đính kèm running-config của đúng thiết bị để tạo delta và rollback theo hiện trạng.');

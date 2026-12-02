@@ -51,6 +51,12 @@ Có thể chỉ định `Dùng baseline BANK@1` và thêm override từng trư�
 
 ## Topology, bảng planning và cụm HA
 
+Có thể giao việc một câu cho các topology có trong catalog. Ví dụ **“Cấu hình stack 2 switch C9300-24T 17.15.6 hostname SW-STACK, VLAN 20 USERS, cổng Gi1/0/1 và Gi2/0/1 access VLAN 20”**. Khi firmware, cổng và mode hợp lệ, các bước cấu hình stack hiện ngay trong phần CLI. Gói ZIP phát hành từng phần sau khi có đủ kết quả rà soát.
+
+Với **Nexus vPC**, **Aruba VSX** và **PAN-OS HA**, có thể nêu cổng khác mặc định theo từng đầu. Ví dụ **“Cấu hình vPC N9K-C93180YC-FX3 NX-OS 10.4(8)M hostname NX-A, peer NX-B, domain ID 42, peer-link Ethernet1/51-52 hai đầu, keepalive Ethernet1/47 hai đầu, IPv4 198.51.100.1/31”**. Khi dùng FortiLink, nêu firmware và build cạnh từng model để Assistant phân biệt FortiOS trên controller và FortiSwitchOS trên switch.
+
+Trong hội thoại trực tuyến, DeepSeek có thể dùng hàm chỉ đọc để tra đúng SKU, firmware, build, revision, topology và cổng từ catalog của ứng dụng. Nếu còn nhiều release phù hợp, Assistant hỏi đúng thông số cần phân biệt. Trình duyệt đối chiếu topology và thông số được yêu cầu trước khi nhận bản thiết kế. [DeepSeek · Responses API](https://api-docs.deepseek.com/guides/responses_api/)
+
 Có thể dán bảng sau vào chat hoặc đính kèm TSV, Excel và LLD Word chứa các hàng dữ liệu. Nút **Topology nhiều thiết bị** có ví dụ hoàn chỉnh.
 
 ```text
@@ -98,7 +104,11 @@ Khi đã sửa topology qua chat, **Kiểm tra cấu hình này** đọc lại t
 
 Tệp đính kèm được đọc trên trình duyệt. Lịch sử có thể lưu kết quả biên dịch và thiết kế topology đã được nhận diện. Khi tải lại trang có thể cần đính kèm lại dữ liệu console hoặc hiện trạng. **Kết thúc tác vụ cục bộ** giải phóng tệp khỏi tác vụ hiện tại. Với chat tự do trên bản hosted, thông tin gửi đến provider theo thông báo tại ô nhập. Benchmark và E2E của dự án kiểm tra luồng tạo tệp, không xác minh trạng thái hoặc hành vi của thiết bị thật.
 
-Hai mẫu routing có phạm vi riêng. Mẫu eBGP hỗ trợ FG-201G 7.6.7 với một IPv4 neighbor trực tiếp trong VRF 0. Mẫu OSPFv2 hỗ trợ C9300-24T 17.15.6 với một SVI. Khi câu đầu chưa xác định thiết bị mới, Assistant trả bản review. Có thể bổ sung ngay trong lượt sau, ví dụ **“Thiết bị mới, trên port9 192.0.2.1/24 VRF 0”** cho eBGP. Với topology dùng baseline dự án, thêm các dòng `Project BANK` và `Baseline FW-A BANK@1` vào bảng. Baseline dùng chung của FGCP được gắn với thành viên đại diện trong thiết kế và xuất theo Primary đã xác minh.
+Mẫu eBGP hỗ trợ FG-201G 7.6.7 với một IPv4 neighbor trực tiếp trong VRF 0. Mẫu OSPFv2 hỗ trợ C9300-24T 17.15.6 với một SVI. Khi đủ thông số hợp lệ, Assistant hiện CLI để xem và sao chép. ZIP nhận tệp CLI sau khi xác nhận phạm vi thiết bị mới. Nếu thiếu IP cục bộ, Assistant có thể dùng lại địa chỉ đã khai báo trong bản nháp standalone đúng hostname, SKU và release khi tìm được đúng một cổng kết nối trực tiếp. Có thể bổ sung qua chat, ví dụ **“Thiết bị mới, trên port9 192.0.2.1/24 VRF 0”** cho eBGP.
+
+Với topology dùng baseline dự án, thêm các dòng `Project BANK` và `Baseline FW-A BANK@1` vào bảng. Baseline dùng chung của FGCP được gắn với thành viên đại diện trong thiết kế và xuất theo Primary đã xác minh.
+
+Với Nexus standalone, ví dụ **“N9K-C93180YC-FX3 10.4(3)F hostname LEAF-1, cấu hình VLAN 200 VNI 10200 cho VXLAN.”** sinh phần ánh xạ Layer 2 ở `02-interfaces.cli`. Để thay đổi một cặp trong bản nháp, nhắn **“Đổi VNI của VLAN 200 thành 10201.”** Xác nhận điều kiện triển khai trong bước rà soát để đưa tệp interfaces vào ZIP. Thiết kế fabric gồm NVE, underlay, EVPN và replication cần dữ kiện riêng. [Cisco · Cấu hình VXLAN trên NX-OS 10.4(x)](https://www.cisco.com/c/en/us/td/docs/dcn/nx-os/nexus9000/104x/configuration/vxlan/cisco-nexus-9000-series-nx-os-vxlan-configuration-guide-release-104x/m_configuring_vxlan_93x.html)
 
 ## Đối chiếu yêu cầu với CLI của planner
 

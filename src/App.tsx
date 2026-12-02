@@ -6080,7 +6080,7 @@ export default function App({ workspace: suppliedWorkspace, onWorkspaceChange, o
         delete platform.azureNicReviewed;
       }
       if (factoryReview?.section === 'interfaces' &&
-        current.platform?.factoryReviewed === 'yes' && ['vlans', 'ports', 'lacp', 'lags'].some((key) => changes.includes(key))) {
+        current.platform?.factoryReviewed === 'yes' && ['vlans', 'ports', 'lacp', 'lags', 'vxlanVnis'].some((key) => changes.includes(key))) {
         platform.factoryReviewed = '';
       }
       if (current.device.vendor === 'cisco' && changes.includes('vlans')) {

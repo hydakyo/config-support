@@ -10,9 +10,27 @@ export function normalizeRequest(text: string) {
   return text.normalize('NFD').replace(/[\u0300-\u036f]/g, '').replace(/đ/gi, 'd').toLowerCase();
 }
 
+export function isFortiLinkRequest(text: string) {
+  const words = normalizeRequest(text);
+  return (/(?<![\w.-])fortilink(?![\w.-])/.test(words) && !/\b(?:go|bo|thao|tat|don)\s+fortilink\b/.test(words)) ||
+    /\b(?:fortigate\b|fg-?\d)/.test(words) && /\b(?:fortiswitch\b|fs-?\d)/.test(words) && /\b(?:managed|quan ly)\b/.test(words);
+}
+
+// Both devices can use the same version number, but their builds describe
+// different software. Retain that association while resolving the controller.
+export function fortiLinkRoleText(text: string, role: 'controller' | 'switch') {
+  const markers = [...text.matchAll(/(?<![\w-])(?:fortigate\b|fortiswitch\b|fgt?-?(?=\d)|fs-?(?=\d))/gi)];
+  const sections = role === 'controller' ? [text.slice(0, markers[0]?.index ?? text.length)] : [];
+  for (const [index, marker] of markers.entries()) {
+    const switchSide = /^(?:fs|fortiswitch)/i.test(marker[0]);
+    if (switchSide === (role === 'switch')) sections.push(text.slice(marker.index, markers[index + 1]?.index));
+  }
+  return sections.join(' ');
+}
+
 export function requestedScope(text: string): TurnTarget | undefined {
   const words = normalizeRequest(text);
-  if (/\b(?:ha|stack|stackwise|mlag|vpc|virtual chassis|cluster(?:xl)?|vsf|vsx|irf)\b/.test(words)) return 'device';
+  if (isFortiLinkRequest(text) || /(?<![\w.-])(?:ha|active\s*[/-]\s*passive|stack|stackwise(?:[ -]virtual)?|svl|mlag|mclag|vpc|vcp|virtual chassis|cluster(?:xl)?|vsf|vsx|irf|single[ -]ip)(?![\w.-])/.test(words)) return 'device';
   if (/\b(?:hang loat|nhieu switch|lo switch|(?:hai|ba|bon|nam|muoi|[2-9]|[1-9]\d+)\s+(?:thiet bi\s+)?switch)\b/.test(words)) return 'switch-batch';
   if (/\b(?:mot thiet bi|mot switch|standalone duy nhat|cau hinh rieng cho)\b/.test(words)) return 'device';
 }
@@ -24,15 +42,20 @@ function includesToken(text: string, token: string) {
 
 // Only prior, unresolved requests participate. A new SKU starts a new identity scope.
 export function resolveAssistantDevice(turns: readonly string[], current?: DeviceInput) {
+  const fortilink = turns.some(isFortiLinkRequest);
+  const switchModels = fortilink && turns.map(turn => findAssistantModelHints(fortiLinkRoleText(turn, 'switch')))
+    .flatMap(({ exactModels, unknownModels }) => [...exactModels, ...unknownModels]);
+  const targetTurns = switchModels && switchModels.length ? turns.map(turn => fortiLinkRoleText(turn, 'controller')) : turns;
   let model = current?.model;
   let family = false;
   let unknown: string[] = [];
   let first = 0;
-  for (const [index, turn] of turns.entries()) {
+  for (const [index, turn] of targetTurns.entries()) {
     const hints = findAssistantModelHints(turn);
     if (hints.unknownModels.length || hints.exactModels.length || hints.familyModels.length) {
       unknown = hints.unknownModels;
       const exact = hints.exactModels.length === 1 ? hints.exactModels[0] : undefined;
+      if (!unknown.length && !hints.exactModels.length && model && hints.familyModels.includes(model)) continue;
       if (exact !== model || family) first = index;
       family = !exact;
       model = exact;
@@ -41,7 +64,7 @@ export function resolveAssistantDevice(turns: readonly string[], current?: Devic
   if (unknown.length) return { question: `Catalog chưa có SKU ${unknown.join(', ').toUpperCase()}. Bạn kiểm tra lại mã trên thiết bị nhé.` };
   if (!model) return { question: family ? 'Bạn dùng SKU cụ thể nào? Hãy ghi nguyên mã model trên thiết bị.' : 'Bạn muốn tạo cấu hình cho model/SKU nào?' };
   const entries = devices.filter(entry => entry.model === model);
-  const source = turns.slice(first);
+  const source = targetTurns.slice(first);
   let matches = entries;
   // Resolve the most recent explicit release/build/revision independently.
   let version = '', build = '', revision = '';

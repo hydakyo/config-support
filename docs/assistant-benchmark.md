@@ -6,16 +6,16 @@ Chạy `node scripts/benchmark-assistant.mjs` từ thư mục gốc bằng Node 
 
 | Phép đo | Kết quả | Điều kiện để tính đạt |
 | --- | ---: | --- |
-| Nhận diện SKU và release | 1.037/1.037 | Khớp đồng thời vendor, SKU, firmware, build và revision của từng mục catalog |
-| Tạo baseline theo từng release | 996 xuất CLI, 41 chờ xác nhận, 0 lỗi khác | CLI chứa đúng hostname hoặc đúng cổng kiểm soát của 41 FortiSwitch standalone cần đối chiếu hiện trạng |
-| Trường thiết kế của adapter xuất hiện trong ngữ cảnh planner | 6.102/6.102 | So với định nghĩa biểu mẫu từng nền tảng và release. Bao gồm 55 tên trường phân biệt |
+| Nhận diện SKU và release | 1.038/1.038 | Khớp đồng thời vendor, SKU, firmware, build và revision của từng mục catalog |
+| Tạo baseline theo từng release | 997 xuất CLI, 41 chờ xác nhận, 0 lỗi khác | CLI chứa đúng hostname hoặc đúng cổng kiểm soát của 41 FortiSwitch standalone cần đối chiếu hiện trạng |
+| Trường thiết kế của adapter xuất hiện trong ngữ cảnh planner | 6.122/6.122 | So với định nghĩa biểu mẫu từng nền tảng và release. Bao gồm 69 tên trường phân biệt |
 | Trường baseline FortiOS xuất hiện trong ngữ cảnh planner | 4.720/4.720 | So 16 tên trường mong đợi trên 295 mục FortiOS |
-| Trường wizard dành cho người vận hành được giữ ngoài ngữ cảnh chỉnh sửa | 1.354/1.354 | So 13 tên trường dựa trên danh sách kiểm soát cố định độc lập với bộ lọc trong ứng dụng |
+| Trường wizard dành cho người vận hành được giữ ngoài ngữ cảnh chỉnh sửa | 1.355/1.355 | So 13 tên trường dựa trên danh sách kiểm soát cố định độc lập với bộ lọc trong ứng dụng |
 | Quy trình cục bộ | 20/20 | Kiểm tra đầu ra cụ thể của từng yêu cầu, gồm CLI, bản thiết kế chờ review hoặc báo cáo |
 | Tình huống cần chặn | 13/13 | Thiếu hoặc sai hiện trạng, SKU mơ hồ, yêu cầu ghép có phần chưa hỗ trợ, đường truyền sai hoặc giá trị nhạy cảm |
 | Phản hồi planner giả lập | 3/3 | Chuẩn hóa cách ghi cổng và netmask có căn cứ, chặn cổng hoặc IP do planner tự thêm |
 | Hoàn tất sau khi bổ sung đúng dữ kiện còn thiếu | 3/3 | OSPF, eBGP và một SD-WAN member được biên dịch sau lượt trả lời xác định phạm vi hoặc địa chỉ cục bộ |
-| Các yêu cầu mở rộng viết tự do ở lượt đầu | 0/4 | OSPF trên Catalyst và BGP trên FortiGate trả bản review khi thiếu phạm vi hoặc dữ liệu. Yêu cầu một SD-WAN member cần xác nhận greenfield và IP/CIDR cục bộ. Câu VXLAN VNI trên Nexus chưa có bộ sinh trong luồng chat này |
+| Các yêu cầu mở rộng viết tự do ở lượt đầu | 2/4 có CLI xem trước, 0/4 xuất CLI | OSPF trên Catalyst và VLAN–VNI trên Nexus hiện CLI ngay, chờ xác nhận để xuất. Các câu eBGP và SD-WAN trong bộ đo thiếu thông số cục bộ |
 
 Trong 20 ca quy trình cục bộ, ca access/trunk và LACP đối chiếu preview, ca VPN IKEv2 đối chiếu template, ca compliance đối chiếu báo cáo và ca idempotence xác nhận bộ sinh bỏ qua thay đổi khi giá trị đã khớp. Các ca còn lại kiểm tra baseline, route/firewall policy/SNAT, OSPFv2 trên SVI và phiên eBGP kết nối trực tiếp, SD-WAN có khai báo ưu tiên đầy đủ, rollback từ As-is, baseline dự án lưu theo phiên bản, di trú timeout console có ánh xạ dòng nguồn và đích, giao việc một câu có baseline lưu sẵn và hai đầu của trunk khác hãng. Dữ liệu mẫu số nhỏ và dùng cách diễn đạt đã biết. Kết quả riêng cho bốn câu mở rộng giúp theo dõi khoảng cách với giao việc bằng tiếng Việt tự do.
 
@@ -33,4 +33,6 @@ Tệp runner cố định danh sách kịch bản trước khi thực thi, tách
 
 [Đánh giá trên commit 98530d2](assistant-assessment-98530d2.md) bổ sung 19 ca kiểm tra từ hội thoại đến ZIP và từ snapshot đến delta/rollback, kèm đầu vào, kết quả và lệnh chạy lại.
 
-Bộ nghiệm thu hoạt động hiện tại có 22 ca. Nó chạy lại toàn bộ 19 ca của lần đánh giá, cộng thêm ba ca từ trình duyệt đến ZIP gồm tạo dịch vụ chi nhánh, bổ sung dữ kiện SD-WAN và sửa cổng ra policy sau xung đột route. Chạy `npm run build` rồi `npm run test:assessment` với Chromium cục bộ. Các test đều sử dụng assertion bắt buộc.
+Bộ nghiệm thu hiện tại có 27 ca. Các ca bổ sung kiểm tra preview FortiGate HA ở lượt đầu, tạo dịch vụ chi nhánh, bổ sung dữ kiện SD-WAN, sửa cổng ra policy, cấu hình Catalyst StackWise bằng một câu, giữ đúng cổng peer-link/keepalive trên hai node Nexus vPC và xem trước CLI OSPF hoặc VLAN–VNI khi ZIP đang chờ xác nhận. Chạy `npm run build` rồi `npm run test:assessment` với Chromium cục bộ.
+
+Kiểm thử `assistantTopology.test.ts` đối chiếu 1.038 release với hàm tra cứu catalog của Worker. Các kịch bản vPC, VSX, PAN-OS VM HA, StackWise, FortiLink và VLAN–VNI kiểm tra dữ liệu thiết kế đến CLI xem trước. Kiểm thử Worker mô phỏng nhiều vòng Responses API để đối chiếu cặp mã tra cứu và kết quả, giới hạn số vòng và xác nhận quyền truy cập.

@@ -220,6 +220,7 @@ const roadmap = [
  ['VXLAN VNI','N9K-C93180YC-FX3 10.4(3)F hostname LEAF-1, cấu hình VLAN 200 VNI 10200 cho VXLAN.',/vn-segment 10200/i],
 ];
 let roadmapCompleted=0;
+let roadmapPreviewed=0;
 const roadmapResults = [];
 const followups = {
   'OSPF adjacency': ['Xác nhận đây là thiết bị mới.', /router ospf 2[\s\S]*router-id 198\.51\.100\.1/],
@@ -239,23 +240,26 @@ for (const [name, text] of roadmap) {
   });
 }
 for(const [name,text,expected] of roadmap) {
-  let completed = false, review = false;
+  let completed = false, review = false, previewed = false;
   try {
     const orderResult = order(text);
     if (orderResult) {
       completed = expected.test(cli(orderResult.files));
       review = orderResult.files.some(f => /review/i.test(f.name) && expected.test(f.text));
+      previewed = expected.test(cli(orderResult.previewFiles ?? []));
     }
     else {
       const r = await design(text);
       completed = !r.progress.pendingFrom && expected.test(cli(evaluateWorkspace(r.workspace).result.files));
+      previewed = !r.progress.pendingFrom && expected.test(preview(r));
     }
   } catch { /* A clarification or unsupported intent does not fulfil this configuration request. */ }
-  roadmapResults.push({name,completed,review});
+  roadmapResults.push({name,completed,previewed,review});
   if (completed) roadmapCompleted++;
+  if (completed || previewed) roadmapPreviewed++;
 }
 console.log(JSON.stringify({metrics:Object.fromEntries(metrics),catalogBaselineExport:catalogExport,
   distinctAdapterPlatformFieldNames:fieldNames.size,excludedAdapterFieldNames:[...excluded].sort(),
-  roadmap:{completed:roadmapCompleted,total:roadmap.length,cases:roadmapResults},
+  roadmap:{completed:roadmapCompleted,cliAvailable:roadmapPreviewed,total:roadmap.length,cases:roadmapResults},
   provider:'fixture only; no live call',hardware:'none',failures},null,2));
 if(failures.length) process.exitCode=1;

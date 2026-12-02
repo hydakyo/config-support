@@ -29,7 +29,7 @@ await build({
 
 const js = result.outputFiles.find(({ path }) => path.endsWith(".js")).text;
 const css = result.outputFiles.find(({ path }) => path.endsWith(".css")).text;
-const csp = "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; worker-src blob:; connect-src 'self'; base-uri 'none'; form-action 'none'";
+const csp = "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src blob:; worker-src blob:; connect-src 'self'; base-uri 'none'; form-action 'none'";
 const html = `<!doctype html>
 <html lang="vi">
 <head>

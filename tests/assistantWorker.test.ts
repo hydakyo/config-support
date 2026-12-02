@@ -6,6 +6,7 @@ import { applyAssistantWorkspacePatch } from '../src/assistantPatch.ts';
 import { evaluateWorkspace } from '../src/evaluateWorkspace.ts';
 import { assistantResponseSchema, assistantTrafficResponseSchema } from '../src/assistantContract.ts';
 import { encodeAssistantTurn, assistantTurnLimits } from '../src/assistantTurn.ts';
+import { diagramImageBytes, diagramSchema, diagramUrl } from '../src/assistantDiagram.ts';
 
 function urlsafe(bytes: Uint8Array) {
   return btoa(Array.from(bytes, (value) => String.fromCharCode(value)).join(''))
@@ -122,7 +123,7 @@ test('only an authorized Access user receives a private, non-cacheable Pages ass
   assert.equal((await assistantWorker.fetch(request('config.test', token), { ...blocked, ACCESS_AUD: undefined })).status, 401);
 });
 
-test('authorized assistant turn validates Cloudflare Access JWT and uses stateless DeepSeek Flash structured output', async () => {
+test('authorized assistant turn validates Cloudflare Access JWT and uses stateless DeepSeek Flash structured output', async t => {
   const pair = await crypto.subtle.generateKey({ name: 'RSASSA-PKCS1-v1_5', modulusLength: 2048,
     publicExponent: new Uint8Array([1, 0, 1]), hash: 'SHA-256' }, true, ['sign', 'verify']);
   const kid = 'test-access-key';
@@ -339,6 +340,53 @@ test('authorized assistant turn validates Cloudflare Access JWT and uses statele
     assert.deepEqual(providerBody?.reasoning, { effort: 'high' });
     assert.equal((await send('Đổi hostname')).status, 200);
     assert.equal(providerBody?.model, 'deepseek-flash');
+
+    await t.test('read a diagram through Access with a bounded image-only DeepSeek request', async () => {
+      // A two-pixel JPEG generated for this request fixture.
+      const jpeg = '/9j/4AAQSkZJRgABAQEAYABgAAD/2wBDAAMCAgMCAgMDAwMEAwMEBQgFBQQEBQoHBwYIDAoMDAsKCwsNDhIQDQ4RDgsLEBYQERMUFRUVDA8XGBYUGBIUFRT/' +
+        '2wBDAQMEBAUEBQkFBQkUDQsNFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBT/wAARCAACAAIDASIAAhEBAxEB/8QAHwAAAQUBAQEBAQEAAAAAAAAAAAECAwQFBgcICQoL/' +
+        '8QAtRAAAgEDAwIEAwUFBAQAAAF9AQIDAAQRBRIhMUEGE1FhByJxFDKBkaEII0KxwRVS0fAkM2JyggkKFhcYGRolJicoKSo0NTY3ODk6Q0RFRkdISUpTVFVWV1hZWmNkZWZnaGlqc3R1dnd4eXqDhIWGh4iJipKTlJWWl5iZmqKjpKWmp6ipqrKztLW2t7i5usLDxMXGx8jJytLT1NXW19jZ2uHi4+Tl5ufo6erx8vP09fb3+Pn6/' +
+        '8QAHwEAAwEBAQEBAQEBAQAAAAAAAAECAwQFBgcICQoL/8QAtREAAgECBAQDBAcFBAQAAQJ3AAECAxEEBSExBhJBUQdhcRMiMoEIFEKRobHBCSMzUvAVYnLRChYkNOEl8RcYGRomJygpKjU2Nzg5OkNERUZHSElKU1RVVldYWVpjZGVmZ2hpanN0dXZ3eHl6goOEhYaHiImKkpOUlZaXmJmaoqOkpaanqKmqsrO0tba3uLm6wsPExcbHyMnK0tPU1dbX2Nna4uPk5ebn6Onq8vP09fb3+Pn6/9oADAMBAAIRAxEAPwD8qqKKKAP/2Q==';
+      const payload = Uint8Array.from(atob(jpeg), byte => byte.charCodeAt(0));
+      const reading = { records: [{ kind: 'Device', values: ['SW-A', 'C9300-24T', '', '', ''] }],
+        unclear: ['Chưa thấy số cổng đối diện.'] };
+      const requestImage = (body = payload, origin = 'https://config.test', assertion = token, type = 'image/jpeg',
+        bindings: Parameters<typeof assistantWorker.fetch>[1] = env) =>
+        assistantWorker.fetch(new Request('https://config.test' + diagramUrl, {
+          method: 'POST', headers: { origin, 'cf-access-jwt-assertion': assertion, 'content-type': type }, body,
+        }), bindings);
+      const before = providerCalls;
+      assert.equal((await requestImage(payload, 'https://elsewhere.test')).status, 403);
+      assert.equal((await requestImage(payload, 'https://config.test', '')).status, 401);
+      assert.equal((await requestImage(payload, undefined, undefined, 'image/svg+xml')).status, 415);
+      assert.equal((await requestImage(new Uint8Array(8))).status, 400);
+      assert.equal((await requestImage(new Uint8Array(diagramImageBytes + 1))).status, 413);
+      const limited = { ...env, ASSISTANT_LIMIT_DB: { prepare: () => ({ bind: () => ({ first: async () => null }) }) } };
+      assert.equal((await requestImage(payload, undefined, undefined, undefined, limited)).status, 429);
+      assert.equal(providerCalls, before);
+      providerResponse = { status: 'completed', output: [message(JSON.stringify(reading))] };
+      const response = await requestImage();
+      assert.equal(response.status, 200);
+      assert.match(response.headers.get('cache-control') ?? '', /no-store/);
+      assert.deepEqual(await response.json(), { reading });
+      assert.equal(providerCalls, before + 1);
+      assert.equal(providerBody?.model, 'deepseek-flash');
+      assert.equal(providerBody?.tool_choice, 'none');
+      assert.equal(providerBody?.tools, undefined);
+      assert.deepEqual(providerBody?.text, { format: { type: 'json_schema', name: 'network_diagram_reading', schema: diagramSchema } });
+      assert.deepEqual(providerBody?.input, [{ role: 'user', content: [
+        { type: 'input_text', text: 'Đọc các nhãn và dữ kiện đấu nối nhìn thấy trong ảnh.' },
+        { type: 'input_image', image_url: 'data:image/jpeg;base64,' + jpeg, detail: 'high' },
+      ] }]);
+      for (const output of [
+        [message(JSON.stringify({ ...reading, records: [{ kind: 'Device', values: ['SW-A\nset hostname HIDDEN', 'C9300-24T', '', '', ''] }] }))],
+        [message(JSON.stringify({ ...reading, unclear: ['api-key: test-diagram-secret'] }))],
+        [message(JSON.stringify(reading)), { type: 'function_call', name: 'lookup_device_catalog', call_id: 'unexpected' }],
+      ]) {
+        providerResponse = { status: 'completed', output };
+        assert.equal((await requestImage()).status, 502);
+      }
+    });
 
     providerResponse = { error: { message: 'private upstream diagnostics' } };
     for (const [status, description] of [

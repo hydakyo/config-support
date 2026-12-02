@@ -3,15 +3,21 @@ import { notifyAssistantLogout } from './assistantSession.ts';
 import { strToU8, zipSync, unzipSync } from 'fflate';
 import { parseAssistantBaselineInput } from './assistantBaselineInput';
 import { readAssistantAttachment, type AssistantAttachment } from './assistantAttachments';
+import { AssistantDiagramPreview, prepareAssistantDiagram, readDiagramWithDeepSeek, type DiagramDraft } from './AssistantDiagramPreview';
+import { diagramTopologyRequest } from './assistantDiagram';
+import { requestedNetworkChat } from './assistantNetworkChat';
+import { looksLikeConfiguration } from './assistantPlanValidation';
 import { runLocalWorkOrder, runLocalConversationTurn, deliverTopologyAmendment, holdTopologyAmendment, changeExample,
   type LocalWorkResult } from './assistantWorkOrder';
 import { assistantNetworkExample, assistantNetworkHaExample, networkHaConsoleRead } from './assistantNetwork';
 import { readEgressEditAnswer } from './assistantNetworkEgress';
 import { runAssistantTrafficTurn } from './assistantTrafficQuery';
 import { prepareNetworkVerification, type NetworkVerification } from './assistantNetworkVerification';
+import { ipsecVerificationSummary, prepareIpsecVerification, type IpsecVerification } from './assistantIpsecVerification';
 import type { NetworkRepairPackage } from './assistantNetworkRepair';
 import { assistantBranchExample, assistantNetworkHaLacpExample, readNetworkIntent } from './assistantNetworkInput';
 import { fortiSdwanExample, fortiVpnExample } from './assistantFortiWan';
+import { ipsecPairExample, ipsecPairSensitive, isIpsecPairFollowup, requestedIpsecPair } from './assistantIpsecPairIntent';
 import { routingExamples } from './assistantRoutingIntent';
 import { requestedRoutingProtocol } from './assistantRoutingPlanner';
 import { fortiServiceExample } from './assistantFortiServices';
@@ -77,6 +83,7 @@ function deliveryOrder(delivery?: LocalWorkResult) {
 }
 
 function topologyHostnames(progress?: AssistantProgress) {
+  if (progress?.ipsecPair?.draft.hosts) return progress.ipsecPair.draft.hosts;
   if (progress?.networkChat && progress.networkChat.anchor === progress.pendingFrom) return progress.networkChat.draft.nodes.map(node => node.hostname);
   const source = progress?.delivery?.topology;
   if (!source) return [];
@@ -142,8 +149,10 @@ export default function AssistantView({ fromEditor, workspace, setWorkspace, bat
   const [changingSession, setChangingSession] = useState(false);
   const [readingFiles, setReadingFiles] = useState(false);
   const [attachments, setAttachments] = useState<AssistantAttachment[]>([]);
+  const [diagram, setDiagram] = useState<DiagramDraft>();
   const [fileProblem, setFileProblem] = useState(false);
   const attachmentPicker = useRef<HTMLInputElement>(null);
+  const diagramPicker = useRef<HTMLInputElement>(null);
   const busy = pending || changingSession || readingFiles;
   const [storageReady, setStorageReady] = useState(false);
   const [storageError, setStorageError] = useState('');
@@ -152,7 +161,7 @@ export default function AssistantView({ fromEditor, workspace, setWorkspace, bat
   const [repair, setRepair] = useState<NetworkRepairPackage>();
   const [selectedBatchId, setSelectedBatchId] = useState('');
   const [review, setReview] = useState<{ revision: number; issue?: Issue }>();
-  const [observation, setObservation] = useState<AssistantObservation | TopologyObservation | NetworkVerification>();
+  const [observation, setObservation] = useState<AssistantObservation | TopologyObservation | NetworkVerification | IpsecVerification>();
   const topologyObservation = observation && 'host' in observation ? observation : undefined;
   const verificationObservation = observation && 'verify' in observation ? observation : undefined;
   const consolePreview = verificationObservation ? { title: verificationObservation.title, commands: verificationObservation.commands,
@@ -265,7 +274,7 @@ export default function AssistantView({ fromEditor, workspace, setWorkspace, bat
     : `${batch.devices.length} switch · ${batch.templates.length} mẫu`;
 
   async function changeSession(action: () => Promise<void>) {
-    setChangingSession(true); setAttachments([]); setFileProblem(false);
+    setChangingSession(true); setAttachments([]); setDiagram(undefined); setFileProblem(false);
     closeReview();
     try { await action(); }
     finally { setChangingSession(false); }
@@ -346,9 +355,39 @@ export default function AssistantView({ fromEditor, workspace, setWorkspace, bat
     } finally {setReadingFiles(false);}
   }
 
+  async function chooseDiagram(file?: File) {
+    if (!file || busy || !storageReady || attachments.length || location.protocol === 'file:') return;
+    setReadingFiles(true); setRequestError('');
+    try {
+      setDiagram(await prepareAssistantDiagram(file));
+      setFileProblem(false);
+    } catch (error) {
+      setRequestError(error instanceof Error ? error.message : 'Không đọc được ảnh sơ đồ.');
+    } finally { setReadingFiles(false); }
+  }
+
+  async function readDiagram(draft: DiagramDraft) {
+    setPending(true); setRequestError('');
+    try {
+      const reading = await readDiagramWithDeepSeek(draft.image);
+      const topology = diagramTopologyRequest(reading);
+      const note = input.trim();
+      const genericRequest = /^(?:(?:hay|giup toi)\s+)?(?:tao|gen|sinh|soan|cau hinh)\s+(?:topology|mang|cau hinh)?\s*(?:theo|tu)\s+(?:anh|hinh|so do)(?: nay)?[.!?]?$/.test(normalizeRequest(note));
+      const text = topology && [topology, genericRequest ? '' : note].filter(Boolean).join('\n');
+      setDiagram({ ...draft, reading, text });
+      requestAnimationFrame(() => {
+        const field = inputRef.current;
+        field?.focus();
+        if (field) { field.setSelectionRange(0, 0); field.scrollTop = 0; }
+      });
+    } catch (error) {
+      setRequestError(error instanceof Error ? error.message : 'Không đọc được ảnh sơ đồ.');
+    } finally { setPending(false); }
+  }
+
   function resetLocalJob() {
-    setAttachments([]); setFileProblem(false); setRequestError(''); setSelectedFile(''); setRepair(undefined);
-    setProgress(p=>({...p,delivery:undefined,pendingFrom:undefined,networkChat:undefined,localBaselinePending:false,trafficQuestion:undefined,
+    setAttachments([]); setDiagram(undefined); setFileProblem(false); setRequestError(''); setSelectedFile(''); setRepair(undefined);
+    setProgress(p=>({...p,delivery:undefined,pendingFrom:undefined,networkChat:undefined,ipsecPair:undefined,ipsecVerification:undefined,localBaselinePending:false,trafficQuestion:undefined,
       trafficQuery:undefined,repairSnapshot:undefined}));
   }
 
@@ -420,7 +459,7 @@ export default function AssistantView({ fromEditor, workspace, setWorkspace, bat
     setReview(current => ({ issue, revision: (current?.revision ?? 0) + 1 }));
   }
 
-  function startObservation(source: AssistantObservation | TopologyObservation | NetworkVerification) {
+  function startObservation(source: AssistantObservation | TopologyObservation | NetworkVerification | IpsecVerification) {
     if (busy) return;
     setRepair(undefined);
     setObservation(source);
@@ -472,6 +511,50 @@ export default function AssistantView({ fromEditor, workspace, setWorkspace, bat
       cancelObservation();
       await recordReadOnly(plan.label, report.summary, { ...progress, repairSnapshot: report.snapshot });
     } finally { setPending(false); requestAnimationFrame(() => inputRef.current?.focus()); }
+  }
+
+  async function readIpsecObservation(plan: IpsecVerification, text: string) {
+    setPending(true);
+    try {
+      const { summary, evidence } = await plan.verify(text, progress.ipsecVerification);
+      cancelObservation();
+      await recordReadOnly(plan.label, summary, { ...progress, ipsecVerification: evidence });
+    } catch (error) {
+      setConsoleStatus(error instanceof Error ? error.message : 'Chưa đọc được kết quả VPN.');
+    } finally { setPending(false); requestAnimationFrame(() => inputRef.current?.focus()); }
+  }
+
+  async function answerIpsecCheck(raw: string) {
+    const draft = progress.ipsecPair?.draft;
+    const hosts = draft?.hosts;
+    if (!draft || !hosts) return false;
+    const text = normalizeRequest(raw).replace(/[.!?]+$/, '').trim();
+    const result = /^(?:xem|cho toi xem) (?:bao cao|ket qua|trang thai) (?:vpn|ipsec)(?: ([a-z0-9_-]+))?$/.exec(text) ??
+      /^(?:vpn|ipsec)(?: ([a-z0-9_-]+))?? (?:da len chua|len chua|co len khong|dang o trang thai nao)$/.exec(text);
+    const check = /^(?:kiem tra|doi chieu|xac minh|doc) (?:vpn|ipsec)(?: (?:tren |cua )?(hai dau|[a-z0-9_-]+))?$/.exec(text) ??
+      /^(?:doi chieu|kiem tra|xac minh) (?:cau hinh )?sau (?:trien khai|khi nap) (?:tren )?([a-z0-9-]+)$/.exec(text);
+    if (!result && !check) return false;
+    setPending(true); setRequestError(''); setInput('');
+    try {
+      if (result?.[1] && ![draft.name, ...hosts].some(name => name?.toLowerCase() === result[1]))
+        throw Error('Mở đúng cuộc trò chuyện của tunnel cần xem kết quả.');
+      const target = check?.[1];
+      const chosen = target && target !== 'hai dau' && target !== draft.name?.toLowerCase() ? target : undefined;
+      const initial = prepareIpsecVerification(draft, delivery, chosen ?? hosts[0]);
+      if (!initial) throw Error('Cần bản thiết kế VPN đã có CLI của cả hai đầu.');
+      const revision = await initial.revision();
+      const stored = progress.ipsecVerification;
+      if (result) await recordReadOnly(raw, ipsecVerificationSummary(stored, revision, hosts));
+      else {
+        const next = chosen ?? (stored?.revision === revision ? hosts.find(host => !stored.sides.some(side => side.hostname === host)) : undefined);
+        const plan = next && next.toLowerCase() !== initial.hostname.toLowerCase() ? prepareIpsecVerification(draft, delivery, next) : initial;
+        if (!plan) throw Error('Chưa có nhóm lệnh đọc VPN của đầu được chọn.');
+        startObservation(plan);
+      }
+    } catch (error) {
+      setRequestError(error instanceof Error ? error.message : 'Chưa mở được hậu kiểm VPN.');
+    } finally { setPending(false); requestAnimationFrame(() => inputRef.current?.focus()); }
+    return true;
   }
 
   async function answerRepair(raw: string) {
@@ -549,6 +632,18 @@ export default function AssistantView({ fromEditor, workspace, setWorkspace, bat
 
   function showRequestedPreview(raw: string) {
     const command = normalizeRequest(raw).replace(/[.!?]+$/, '').trim();
+    const vpnFile = progress.ipsecPair && /^(?:xem|mo|show) (cli|vpn|phase ?1|interfaces|rollback) (?:cua )?([a-z0-9-]+)$/.exec(command);
+    if (vpnFile) {
+      const parts: Record<string, string> = {
+        cli: '04-vpn.cli', vpn: '04-vpn.cli', phase1: '03-phase1.md', 'phase 1': '03-phase1.md',
+        interfaces: '02-interfaces.cli', rollback: '06-rollback-vpn.cli',
+      };
+      const name = 'devices/' + vpnFile[2] + '/' + parts[vpnFile[1]];
+      const file = [...delivery?.previewFiles ?? [], ...delivery?.files ?? []].find(item => item.name.toLowerCase() === name);
+      if (file) { setRepair(undefined); setSelectedFile(file.name); setInput(''); setRequestError(''); }
+      else setRequestError('Chưa có phần cấu hình VPN này cho ' + vpnFile[2] + '.');
+      return true;
+    }
     const awaitingTopology = progress.networkChat && progress.networkChat.anchor === progress.pendingFrom;
     const amendment = delivery?.topologyAmendment;
     if ((awaitingTopology || amendment) && /^(?:con thieu gi|thieu gi|(?:mo|xem|show) (?:cli|interfaces?|cong|policy|route|sd[- ]?wan|wan|baseline)(?: (?:cua )?[a-z0-9-]+)?)$/.test(command)) {
@@ -681,6 +776,7 @@ export default function AssistantView({ fromEditor, workspace, setWorkspace, bat
     const order = deliveryOrder(progress.delivery);
     if (!unresolved.length && order) unresolved.push(order);
     if (!unresolved.length && progress.delivery?.topology) unresolved.push('Tạo topology thiết bị mới');
+    if (!unresolved.length && progress.ipsecPair) unresolved.push('Tạo VPN IKEv2 giữa hai FortiGate');
     const bound = progress.deviceIdentified ? workspace.project.device : undefined;
     if (!bound && !unresolved.length && !batch.templates.length) return current;
     const boundary = assistantJobBoundary([...unresolved, raw], bound, target, topologyHostnames(progress));
@@ -713,7 +809,8 @@ export default function AssistantView({ fromEditor, workspace, setWorkspace, bat
         return;
       }
       if ('verify' in observation) {
-        await readVerification(observation, consoleInput);
+        if (observation.kind === 'ipsec-verification') await readIpsecObservation(observation, consoleInput);
+        else await readVerification(observation, consoleInput);
         return;
       }
       const error = observation.read(consoleInput);
@@ -722,8 +819,22 @@ export default function AssistantView({ fromEditor, workspace, setWorkspace, bat
       setConsoleStatus('Đã đối chiếu kết quả console trên máy.');
       return;
     }
-    const raw = input.trim();
+    if (diagram && !diagram.reading) {
+      if (!busy && storageReady) await readDiagram(diagram);
+      return;
+    }
+    const fromDiagram = Boolean(diagram?.reading);
+    const raw = (diagram?.text ?? input).trim();
     if ((!raw && !attachments.length) || busy || fileProblem || !storageReady) return;
+    if ((requestedIpsecPair(raw) || progress.ipsecPair) && ipsecPairSensitive(raw)) {
+      setRequestError('Gửi thông số thiết kế VPN. Khóa chia sẻ được nhập trực tiếp trên console.');
+      return;
+    }
+    if (fromDiagram && (!requestedNetworkChat(raw) || raw.length > 8000 || looksLikeConfiguration(raw))) {
+      setRequestError('Giữ yêu cầu “Tạo topology” dưới 8.000 ký tự và dùng dữ kiện thiết kế trong ô chat.');
+      return;
+    }
+    if (await answerIpsecCheck(raw)) return;
     if (await answerRepair(raw)) return;
     if (await answerTraffic(raw)) return;
     if (await resumeConversation(raw)) return;
@@ -732,7 +843,9 @@ export default function AssistantView({ fromEditor, workspace, setWorkspace, bat
     const job = await conversationForOrder(raw);
     if (!job) return;
     const pendingTopology = !attachments.length && job.progress.networkChat && job.progress.networkChat.anchor === job.progress.pendingFrom;
-    const work = pendingTopology ? undefined : runLocalConversationTurn(raw, attachments, job.workspace,
+    const vpnTurn = !attachments.length && (requestedIpsecPair(raw) ||
+      Boolean(job.progress.ipsecPair && (job.progress.pendingFrom || isIpsecPairFollowup(raw))));
+    const work = pendingTopology || fromDiagram || vpnTurn ? undefined : runLocalConversationTurn(raw, attachments, job.workspace,
       job.target === 'device' && job.progress.deviceIdentified, job.progress.delivery);
     if (work?.topology && work.topologyNeedsInterpretation && location.protocol !== 'file:' && requestedTopologyAmendment(raw)) {
       setPending(true); setRequestError('');
@@ -758,7 +871,7 @@ export default function AssistantView({ fromEditor, workspace, setWorkspace, bat
     }
     const parsed = parseAssistantBaselineInput(raw);
     if (parsed.kind === 'error') { setRequestError(parsed.message); setPending(false); return; }
-    const localOnly = parsed.kind === 'baseline' || Boolean(job.progress.localBaselinePending);
+    const localOnly = fromDiagram || parsed.kind === 'baseline' || Boolean(job.progress.localBaselinePending);
     const text = parsed.kind === 'baseline' ? parsed.text : raw;
     const user: AssistantMessage = { id: localId(), role: 'user', content: text, localOnly, createdAt: Date.now() };
     const requestMessages = [...job.messages, user];
@@ -769,7 +882,7 @@ export default function AssistantView({ fromEditor, workspace, setWorkspace, bat
     let nextProgress: AssistantProgress = { ...job.progress, delivery:undefined, pendingFrom: hold, localBaselinePending: localOnly,
       trafficQuestion:undefined, trafficQuery:undefined, repairSnapshot:undefined };
     let content: string;
-    setInput(''); setRequestError(''); setExportState(''); setPending(true); setMessages(requestMessages);
+    setInput(''); setDiagram(undefined); setRequestError(''); setExportState(''); setPending(true); setMessages(requestMessages);
     try {
       const result = await runAssistantDesignTurn({ text, turns, requestMessages: activeMessages, lastQuestion: activeMessages.at(-2)?.content,
         workspace: job.workspace, batch: job.batch, target: job.target,
@@ -844,16 +957,17 @@ export default function AssistantView({ fromEditor, workspace, setWorkspace, bat
         <span className="app-mark" aria-hidden="true"><i /><i /></span>
         <span className="app-name">Network Config Assistant</span>
         <span className="app-section">Soạn bằng hội thoại</span>
-        <button type="button" className="mode-switch" disabled={busy || !storageReady} onClick={() => void openWizard()}>Trình soạn chi tiết</button>
-        <button type="button" className="mode-switch" disabled={busy || !storageReady} onClick={() => void openBatch()}>Bảng switch</button>
-        {location.protocol === 'file:'
-          ? <span className="offline assistant-access"><span aria-hidden="true" /> Bản offline</span>
-          : <a className="mode-switch" href="/cdn-cgi/access/logout" onClick={notifyAssistantLogout}>Đăng xuất</a>}
+        <nav className="assistant-topbar-actions" aria-label="Chế độ làm việc">
+          <button type="button" className="mode-switch" disabled={busy || !storageReady} onClick={() => void openWizard()}>Trình soạn chi tiết</button>
+          <button type="button" className="mode-switch" disabled={busy || !storageReady} onClick={() => void openBatch()}>Bảng switch</button>
+          {location.protocol !== 'file:' && <a className="mode-switch" href="/cdn-cgi/access/logout" onClick={notifyAssistantLogout}>Đăng xuất</a>}
+        </nav>
+        {location.protocol === 'file:' && <span className="offline assistant-access"><span aria-hidden="true" /> Bản offline</span>}
       </div>
     </header>
     <main className="assistant-workspace">
       <div className="assistant-heading">
-        <div><h1>Thiết kế mạng, nhận CLI ngay · ACE-INTENT-03</h1>
+        <div><h1>Thiết kế mạng, nhận CLI ngay</h1>
           <p>{delivery?.title ?? (hasDesign ? selectedTargetName : 'Nhập yêu cầu để bắt đầu một bản cấu hình')}</p></div>
         <div className="assistant-heading-actions">
           <label className="assistant-session-label" htmlFor="assistant-session">Cuộc trò chuyện</label>
@@ -884,7 +998,8 @@ export default function AssistantView({ fromEditor, workspace, setWorkspace, bat
                   ['Chi nhánh · VLAN và policy',assistantBranchExample], ['Cụm HA và Cisco Core',assistantNetworkHaExample],
                   ['FortiGate HA qua LACP',assistantNetworkHaLacpExample],
                   ['OSPF trên SVI',routingExamples.ospf], ['eBGP IPv4',routingExamples.bgp],
-                  ['SD-WAN chính/dự phòng',routingExamples.sdwan], ['SD-WAN theo luồng',fortiSdwanExample], ['VPN IKEv2',fortiVpnExample],
+                  ['SD-WAN chính/dự phòng',routingExamples.sdwan], ['SD-WAN theo luồng',fortiSdwanExample],
+                  ['VPN IKEv2 hai đầu',ipsecPairExample], ['VPN IKEv2 một đầu',fortiVpnExample],
                   ['Lưu baseline dự án','Lưu baseline BANK@1 [project]\nDự án BANK\nFG-201G FortiOS 7.6.7 hostname FW-HQ\nTimeout 10 phút\nKhóa idleMinutes'],
                   ['Dùng baseline đã lưu','Thiết bị mới FG-201G FortiOS 7.6.7 hostname FW-DR\nDự án BANK\nDùng baseline dự án']
                 ] as const).map(([label,example])=><button key={label} type="button" onClick={()=>{setInput(example);inputRef.current?.focus();}}>{label}</button>)}
@@ -896,14 +1011,23 @@ export default function AssistantView({ fromEditor, workspace, setWorkspace, bat
             {messages.map((message) => <article key={message.id} className={`assistant-message assistant-message--${message.role}`}>
               <span>{message.role === 'user' ? 'Bạn' : 'Trợ lý'}</span><p>{message.content}</p>
             </article>)}
-            {pending && <div className="assistant-thinking" role="status"><span /> Đang phân tích thiết kế và kiểm tra danh mục…</div>}
+            {pending && <div className="assistant-thinking" role="status"><span />
+              {diagram ? 'Đang đọc nhãn trên sơ đồ…' : 'Đang phân tích thiết kế và kiểm tra danh mục…'}</div>}
           </div>
           <form className="assistant-composer" onSubmit={(event) => void send(event)}>
             {!observation && <div className="assistant-evidence">
               <input type="file" hidden ref={attachmentPicker} multiple aria-label="Tệp cấu hình và planning" accept=".txt,.conf,.cfg,.log,.cli,.json,.md,.tsv,.xlsx,.docx" onChange={event=>{
                 const files=Array.from(event.currentTarget.files??[]);event.currentTarget.value='';void attachFiles(files);
               }}/>
-              <button type="button" disabled={busy || !storageReady} onClick={()=>attachmentPicker.current?.click()}>{readingFiles?'Đang đọc…':'Đính kèm tệp'}</button>
+              <button type="button" disabled={busy || !storageReady || Boolean(diagram)} onClick={()=>attachmentPicker.current?.click()}>{readingFiles?'Đang đọc…':'Đính kèm tệp'}</button>
+              {location.protocol !== 'file:' && <>
+                <input type="file" hidden ref={diagramPicker} aria-label="Ảnh sơ đồ PNG hoặc JPEG" accept="image/png,image/jpeg" onChange={event => {
+                  const file = event.currentTarget.files?.[0]; event.currentTarget.value = ''; void chooseDiagram(file);
+                }}/>
+                <button type="button" disabled={busy || !storageReady || attachments.length > 0} onClick={() => diagramPicker.current?.click()}>
+                  {diagram ? 'Đổi ảnh sơ đồ' : 'Thêm ảnh sơ đồ'}
+                </button>
+              </>}
               {attachments.map(file => <button type="button" key={file.name} disabled={busy}
                 aria-label={'Gỡ tệp ' + file.name} title={'Gỡ ' + file.name} onClick={() => {
                   setAttachments(items => items.filter(item => item.name !== file.name));
@@ -913,6 +1037,7 @@ export default function AssistantView({ fromEditor, workspace, setWorkspace, bat
                 }}>{file.name} ×</button>)}
               {(attachments.length>0 || fileProblem || delivery) && <button type="button" disabled={busy} onClick={resetLocalJob}>Kết thúc tác vụ cục bộ</button>}
             </div>}
+            {diagram && !observation && <AssistantDiagramPreview draft={diagram} busy={busy} onRemove={() => { setDiagram(undefined); setRequestError(''); }}/>}
             {requestError && !observation && <p className="assistant-error" role="alert">{requestError}</p>}
             {observation && <div className="assistant-capture-heading">
               <label htmlFor="assistant-message">{'host' in observation
@@ -921,17 +1046,31 @@ export default function AssistantView({ fromEditor, workspace, setWorkspace, bat
               <button type="button" className="text-button" onClick={cancelObservation}>Hủy dán console</button>
             </div>}
             {consoleStatus && <p className={observation ? 'assistant-error' : 'assistant-console-status'} role={observation ? 'alert' : 'status'}>{consoleStatus}</p>}
-            <textarea id="assistant-message" ref={inputRef} value={observation ? consoleInput : input}
-              onChange={(event) => observation ? setConsoleInput(event.target.value) : setInput(event.target.value)}
+            <textarea id="assistant-message" ref={inputRef} value={observation ? consoleInput : diagram?.text ?? input}
+              onChange={(event) => {
+                if (observation) setConsoleInput(event.target.value);
+                else if (diagram?.reading) setDiagram({ ...diagram, text: event.target.value });
+                else setInput(event.target.value);
+              }}
+              onPaste={(event) => {
+                if (observation || busy || !storageReady || attachments.length || location.protocol === 'file:') return;
+                const file = Array.from(event.clipboardData.files).find(item => /^image\/(png|jpeg)$/.test(item.type));
+                if (file) { event.preventDefault(); void chooseDiagram(file); }
+              }}
               onKeyDown={(event) => { if (!observation && event.key === 'Enter' && !event.shiftKey && !event.nativeEvent.isComposing) { event.preventDefault(); void send(); } }}
               placeholder={observation ? 'Dán đầy đủ kết quả từ console…' : hasDesign ? 'Mô tả thay đổi tiếp theo…' : 'Ví dụ: Tạo baseline FortiGate 201G, FortiOS 7.6.7, hostname FW-LAB, timeout 10 phút.'}
-              rows={3} maxLength={observation ? observation.maxLength + 1 : 8_000}
+              rows={diagram?.reading && !observation ? 6 : 3} maxLength={observation ? observation.maxLength + 1 : 8_000}
               autoComplete="off" spellCheck={!observation}
               aria-label={observation ? 'Dán kết quả console' : 'Mô tả thiết kế mạng'} disabled={!storageReady || busy} />
             <div className="assistant-composer-footer">
-              <span>{observation ? 'Kết quả console được đọc trên trình duyệt.' : location.protocol === 'file:' ? 'Xử lý trên trình duyệt. Dùng bản trực tuyến cho thiết kế tự do, HA và switch hàng loạt.' : 'Baseline cơ bản xử lý trên máy. Chat trực tuyến gửi mô tả và thông số thiết kế, gồm hostname và IP, đến DeepSeek. Chỉ nhập dữ liệu được phép chia sẻ.'}</span>
-              <button type="submit" className="button primary" disabled={busy || !storageReady || (observation ? !consoleInput.trim() : fileProblem || (!input.trim() && !attachments.length))}>
-                {pending ? 'Đang xử lý…' : observation ? 'Đọc kết quả' : 'Tạo / cập nhật CLI'}
+              <span>{observation ? 'Kết quả console được đọc trên trình duyệt.'
+                : diagram?.reading ? 'Assistant kiểm tra dữ kiện và sinh CLI trên trình duyệt.'
+                : diagram ? 'Ảnh PNG hoặc JPEG.'
+                : location.protocol === 'file:' ? 'Xử lý trên trình duyệt. Dùng bản trực tuyến cho thiết kế tự do, HA và switch hàng loạt.'
+                : 'Baseline cơ bản xử lý trên máy. Chat trực tuyến gửi mô tả và thông số thiết kế, gồm hostname và IP, đến DeepSeek. Chỉ nhập dữ liệu được phép chia sẻ.'}</span>
+              <button type="submit" className="button primary" disabled={busy || !storageReady ||
+                (observation ? !consoleInput.trim() : fileProblem || (diagram ? Boolean(diagram.reading && !diagram.text?.trim()) : !input.trim() && !attachments.length))}>
+                {pending ? 'Đang xử lý…' : observation ? 'Đọc kết quả' : diagram && !diagram.reading ? 'Đọc ảnh bằng DeepSeek' : 'Tạo / cập nhật CLI'}
               </button>
             </div>
           </form>
@@ -981,6 +1120,9 @@ export default function AssistantView({ fromEditor, workspace, setWorkspace, bat
               {Boolean(delivery.files.length) && <button type="button" className="button secondary" disabled={busy} onClick={exportDelivery}>Tải gói kỹ thuật ZIP</button>}
               {delivery.topology && Boolean(delivery.factoryReviewHosts?.length) && <button type="button" className="button secondary" disabled={busy || fileProblem}
                 onClick={confirmTopologyReview}>Xác nhận đã hoàn tất kiểm tra nêu trên</button>}
+              {progress.ipsecPair && [...delivery.files, ...delivery.previewFiles ?? []].some(file => file.name.endsWith('/04-vpn.cli')) &&
+                <button type="button" className="button secondary" style={{ marginInlineStart: 6 }}
+                  disabled={busy} onClick={() => void answerIpsecCheck('Kiểm tra VPN')}>Kiểm tra VPN</button>}
             </div>}
             {showDesign && target === 'device' && !previewBlocked && evaluation.result.files.length > 0 &&
               <div className="assistant-review-download"><button className="button secondary" type="button" onClick={exportSingle}>Tải gói review ZIP</button></div>}

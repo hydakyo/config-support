@@ -1,5 +1,7 @@
 .assistant-topbar .topbar-inner { min-height: 44px; }
 .assistant-topbar .app-name { white-space: nowrap; }
+.assistant-topbar-actions { display: flex; align-items: center; flex-wrap: wrap; gap: 12px; }
+.assistant-topbar-actions a { display: inline-flex; align-items: center; }
 .assistant-access { font-size: .76rem; white-space: nowrap; }
 .assistant-workspace {
   width: calc(100% - clamp(36px, 4.2vw, 88px));
@@ -40,6 +42,21 @@
 .assistant-composer { flex: 0 0 auto; padding: 10px 13px 11px; border-top: 1px solid var(--border); background: #fafbfd; }
 .assistant-composer textarea { display: block; width: 100%; min-height: 70px; max-height: 160px; resize: vertical; padding: 10px 12px; color: #17283f; background: white; border: 1px solid #c7d2e1; border-radius: 8px; font-size: .83rem; line-height: 1.45; }
 .assistant-composer textarea:focus { outline: 3px solid #9eb8ee; outline-offset: 1px; border-color: #4b73c8; }
+.assistant-diagram { margin-bottom: 8px; padding: 8px; border: 1px solid #cbd8eb; border-radius: 8px; background: #f1f5fc; }
+.assistant-diagram-heading { display: flex; align-items: center; gap: 10px; }
+.assistant-diagram-thumb { flex: 0 0 68px; width: 68px; padding: 0; border: 1px solid #cbd8eb; border-radius: 5px; background: #fff; overflow: hidden; cursor: zoom-in; }
+.assistant-diagram-thumb img { display: block; width: 100%; height: 46px; object-fit: contain; }
+.assistant-diagram-caption { flex: 1; min-width: 0; }
+.assistant-diagram-caption strong { display: block; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; color: #213550; font-size: .78rem; }
+.assistant-diagram-caption p, .assistant-diagram-notes { margin-top: 3px; color: #4d627d; font-size: .73rem; line-height: 1.4; }
+.assistant-diagram-heading .text-button { flex-shrink: 0; font-size: .75rem; }
+.assistant-diagram-notes { padding: 5px 2px 0; }
+.assistant-diagram-notes summary { color: #795324; cursor: pointer; }
+.assistant-diagram-notes ul { max-height: 4.5em; margin: 4px 0 0; padding-inline-start: 20px; overflow: auto; }
+.assistant-diagram-dialog { width: min(1040px, 94vw); max-height: 90dvh; margin: auto; padding: 12px; border: 1px solid #cbd8eb; border-radius: 10px; }
+.assistant-diagram-dialog::backdrop { background: #0f1b2eb8; }
+.assistant-diagram-dialog > div { display: flex; justify-content: space-between; align-items: center; gap: 12px; margin-bottom: 8px; overflow-wrap: anywhere; }
+.assistant-diagram-dialog img { display: block; width: 100%; max-height: 72dvh; object-fit: contain; }
 .assistant-composer-footer { display: flex; align-items: center; justify-content: space-between; gap: 8px 16px; margin-top: 8px; }
 .assistant-composer-footer > span { color: #66768c; font-size: .7rem; line-height: 1.4; }
 .assistant-composer-footer .button { min-height: 35px; padding: 6px 12px; white-space: nowrap; font-size: .79rem; }
@@ -76,6 +93,8 @@
 }
 @media (max-width: 760px) {
   .assistant-topbar .topbar-inner, .assistant-workspace { width: calc(100% - 24px); }
+  .assistant-topbar .topbar-inner { flex-wrap: wrap; gap: 6px 10px; padding-block: 6px; }
+  .assistant-topbar-actions { flex-basis: 100%; gap: 6px; }
   .assistant-topbar .app-section { display: none; }
   .assistant-topbar .mode-switch { padding-inline: 8px; font-size: .7rem; }
   .assistant-access { display: none; }
@@ -86,6 +105,7 @@
   .assistant-workspace > .layout { display: grid; min-height: auto; gap: 12px; }
   .assistant-chat-panel { min-height: 70dvh; height: 70dvh; }
   .assistant-chat-scroll { min-height: 220px; }
+  .assistant-chat-panel:has(.assistant-diagram) .assistant-chat-scroll { min-height: 90px; }
   .assistant-panel-heading { align-items: flex-start; flex-direction: column; }
   .assistant-panel-heading p { max-width: none; }
   .assistant-message { max-width: 100%; }

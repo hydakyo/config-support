@@ -8,6 +8,8 @@ import { chromium } from 'playwright-core';
 import { strFromU8, unzipSync } from 'fflate';
 import { branchVerificationTranscript } from '../tests/fixtures/fortiBranchVerification.ts';
 import { catalystBranchTopology, catalystBranchTranscript } from '../tests/fixtures/catalystBranchVerification.ts';
+import { ipsecPairExample } from '../src/assistantIpsecPairIntent.ts';
+import { ipsecTranscript } from '../tests/fixtures/fortiIpsecVerification.ts';
 
 let browser, server, url;
 
@@ -106,6 +108,173 @@ async function session(t, planner) {
 
 const cliFiles = files => Object.entries(files).filter(([name]) => name.endsWith('.cli'));
 const changeCli = files => cliFiles(files).map(([, content]) => content).join('\n');
+
+test('C20 | VPN postcheck | Both console captures report route and policy drift against the current design', async t => {
+  const app = await session(t);
+  await app.send(ipsecPairExample);
+  await app.send('Tôi đã đối chiếu cổng WAN/LAN của hai FortiGate');
+  const design = await app.currentZip();
+  const chat = app.page.locator('.assistant-message--assistant');
+  const openRead = async host => {
+    await app.page.getByLabel('Mô tả thiết kế mạng').fill('Kiểm tra VPN');
+    await app.page.getByRole('button', { name: 'Tạo / cập nhật CLI', exact: true }).click();
+    await app.page.getByText('Lệnh đọc VPN HQ-BR · ' + host, { exact: true }).waitFor();
+    const commands = (await app.page.locator('[data-cli-file="console-readonly.txt"] pre').innerText()).trim().split('\n');
+    assert.doesNotMatch(commands.join('\n'), /phase1-interface|diagnose vpn tunnel list/);
+    return commands;
+  };
+  const paste = async text => {
+    await app.page.getByLabel('Dán kết quả console').fill(text);
+    await app.page.getByRole('button', { name: 'Đọc kết quả', exact: true }).click();
+  };
+  const hq = ipsecTranscript(await openRead('FW-HQ'), 'FW-HQ');
+  await paste(hq.replaceAll('FW-HQ #', 'FW-BR #'));
+  await app.page.getByRole('alert').filter({ hasText: 'cùng console FW-HQ' }).waitFor();
+  await paste(hq);
+  await chat.getByText(/Đã đọc 1\/2 đầu của VPN/).waitFor();
+  const id = await app.page.locator('#assistant-session').inputValue();
+  await app.page.reload();
+  await app.page.waitForFunction(value => document.querySelector('#assistant-session')?.value === value, id);
+  await app.page.getByRole('button', { name: 'Tạo / cập nhật CLI', exact: true }).waitFor();
+  const br = ipsecTranscript(await openRead('FW-BR'), 'FW-BR')
+    .replace('* via HQ-BR tunnel 203.0.113.2 vrf 0, tun_id', '* directly connected, Null')
+    .replace('distance 10, metric 0, best\n  * directly connected, Null', 'distance 254, metric 0, best\n  * directly connected, Null')
+    .replace('set service "HTTPS"', 'set service "SSH"');
+  await paste(br);
+  await chat.getByText(/Hậu kiểm ghi nhận.*RIB chọn Null/s).waitFor();
+  const report = await app.send('VPN đã lên chưa?');
+  assert.match(report, /FW-BR.*Child SA 1\/1/s);
+  assert.match(report, /RIB chọn Null cho 10\.20\.120\.0\/24/);
+  assert.match(report, /firewall policy \/ 100.*cần "HTTPS"/);
+  assert.match(await app.send('VPN HQ-BR đã lên chưa?'), /Hậu kiểm ghi nhận/);
+  assert.doesNotMatch(await chat.allTextContents().then(messages => messages.join('\n')), /LOCAL-IPSEC-CAPTURE-MARKER|FG(?:200|100)FLAB/);
+  assert.deepEqual(await app.currentZip(), design);
+  await app.send('Chỉ cho phép DNS từ FW-BR tới FW-HQ');
+  assert.match(await app.send('Xem kết quả VPN'), /Đã đọc 0\/2/);
+  assert.equal(app.calls(), 0, 'postcheck transcripts and summaries stay local');
+});
+
+test('C19 | IKEv2 pair | A hosted request generates mirrored peers after gateway and port review', async t => {
+  const evidence = ipsecPairExample.split('\n').map(clause => clause.replace(/\.$/, ''))
+    .map(clause => clause.replace(' gateway 198.51.100.1', ''));
+  const app = await session(t, { message: 'Đã đọc cặp VPN.', clarifications: [], assumptions: [],
+    workspacePatch: {}, topologyPlan: { kind: 'ipsec-pair', evidence } });
+  const providerRequests = [];
+  app.page.on('request', request => {
+    if (request.url().endsWith('/api/assistant/turn')) providerRequests.push(request.postDataJSON());
+  });
+  const request = 'Nhờ bạn ' + evidence.join(', ');
+  assert.match(await app.send(request), /Gateway WAN của FW-BR wan1/);
+  assert.equal(cliFiles(await app.currentZip()).length, 0);
+  const id = await app.page.locator('#assistant-session').inputValue();
+  await app.page.reload();
+  await app.page.waitForFunction(value => document.querySelector('#assistant-session')?.value === value, id);
+  assert.match(await app.send('198.51.100.1'), /Đã có CLI xem trước.*cổng WAN và LAN/);
+  const box = app.page.getByLabel('Mô tả thiết kế mạng');
+  const submit = app.page.getByRole('button', { name: 'Tạo / cập nhật CLI', exact: true });
+  await box.fill('Xem Phase 1 FW-BR');
+  await submit.click();
+  const preview = app.page.locator('[data-cli-file="devices/FW-BR/03-phase1.md"] pre');
+  assert.match(await preview.innerText(), /set remote-gw 203\.0\.113\.2/);
+  assert.equal(cliFiles(await app.currentZip()).length, 0);
+  await box.fill('PSK: fixture-only-ipsec-key');
+  await submit.click();
+  await app.page.getByRole('alert').filter({ hasText: 'Khóa chia sẻ được nhập trực tiếp trên console.' }).waitFor();
+  assert.doesNotMatch(await app.page.locator('.assistant-chat-scroll').innerText(), /fixture-only-ipsec-key/);
+  assert.match(await app.send('Tôi đã đối chiếu cổng WAN/LAN của hai FortiGate'), /Đã tạo gói VPN HQ-BR cho FW-HQ và FW-BR/);
+  const files = await app.currentZip();
+  assert.match(files['devices/FW-BR/03-underlay.cli'], /set gateway 198\.51\.100\.1\s+set device "wan1"/);
+  assert.match(files['devices/FW-BR/04-vpn.cli'], /set src-subnet 10\.30\.20\.0 255\.255\.255\.0[\s\S]*set dstintf "HQ-BR"[\s\S]*set service "HTTPS"\s+set nat disable/);
+  assert.match(files['devices/FW-HQ/04-vpn.cli'], /set dst-subnet 10\.30\.20\.0 255\.255\.255\.0[\s\S]*set srcintf "HQ-BR"\s+set dstintf "APPS"/);
+  assert.match(files['devices/FW-HQ/06-rollback-vpn.cli'], /delete "HQ-BR-P2"[\s\S]*delete "HQ-BR"[\s\S]*delete 21/);
+  assert.doesNotMatch(JSON.stringify(files), /fixture-only-ipsec-key/);
+  await app.send('Chỉ cho phép DNS từ FW-BR tới FW-HQ');
+  const amended = await app.currentZip();
+  assert.match(amended['devices/FW-HQ/04-vpn.cli'], /set service "DNS"/);
+  assert.doesNotMatch(amended['devices/FW-HQ/04-vpn.cli'], /set service "HTTPS"/);
+  assert.equal(app.calls(), 1);
+  assert.equal(providerRequests[0].context.vpnPair, true);
+  assert.deepEqual(providerRequests[0].messages, [{ role: 'user', content: request }]);
+});
+
+test('C18 | Diagram | Paste an image, review its reading and generate a topology ZIP through chat', async t => {
+  const app = await session(t);
+  const reading = { records: [
+    { kind: 'Device', values: ['CORE-A', 'C9300-24T', '', '', ''] },
+    { kind: 'Device', values: ['ACCESS-A', 'C1000-24T-4G-L', '15.2(7)E14', '', ''] },
+    { kind: 'Link', values: ['LINK1', 'CORE-A', 'Po1', 'Gi1/0/1+Gi1/0/2', 'ACCESS-A', 'Port-channel5', 'Gi1/0/23+Gi1/0/24', 'trunk', '20,90,99', '90'] },
+    { kind: 'VLAN', values: ['20', 'USERS'] }, { kind: 'VLAN', values: ['90', 'NATIVE'] },
+    { kind: 'VLAN', values: ['99', 'MGMT'] }, { kind: 'Gateway', values: ['ACCESS-A', '99', '192.0.2.8/24'] },
+    { kind: 'Access', values: ['ACCESS-A', 'Gi1/0/1-4', '20'] },
+  ], unclear: ['Kiểm tra địa chỉ quản trị của ACCESS-A do nhãn nhỏ.'] };
+  let imageRequests = 0;
+  await app.page.route('**/api/assistant/diagram', route => {
+    imageRequests++;
+    const request = route.request();
+    assert.equal(request.method(), 'POST');
+    assert.equal(request.headers()['content-type'], 'image/jpeg');
+    assert.equal(request.headers()['x-assistant-session'], 'a'.repeat(64));
+    assert.equal(request.postDataBuffer().readUInt16BE(0), 0xffd8);
+    return route.fulfill({ json: { reading } });
+  });
+  const box = app.page.getByLabel('Mô tả thiết kế mạng');
+  await box.fill('Tạo topology từ ảnh');
+  await box.evaluate(async textarea => {
+    const canvas = document.createElement('canvas');
+    canvas.width = 960; canvas.height = 360;
+    const context = canvas.getContext('2d');
+    context.fillStyle = '#f8fafc';
+    context.fillRect(0, 0, canvas.width, canvas.height);
+    context.fillStyle = '#17283f';
+    context.font = 'bold 24px Arial';
+    context.fillText('CORE-A  C9300-24T', 56, 76);
+    context.fillText('ACCESS-A  C1000-24T-4G-L', 552, 76);
+    context.font = '20px Arial';
+    context.fillText('Po1  Gi1/0/1 + Gi1/0/2', 56, 112);
+    context.fillText('Po5  Gi1/0/23 + Gi1/0/24', 552, 112);
+    context.fillRect(245, 150, 440, 2);
+    context.fillText('LINK1   Trunk 20,90,99   Native 90', 320, 185);
+    context.fillText('VLAN 20 USERS · 90 NATIVE · 99 MGMT', 56, 270);
+    context.fillText('ACCESS-A Vlan99 192.0.2.3/24 · Gi1/0/1-4 access 20', 56, 310);
+    const png = await new Promise(resolve => canvas.toBlob(resolve, 'image/png'));
+    const data = new DataTransfer();
+    data.items.add(new File([png], 'chi-nhanh.png', { type: 'image/png' }));
+    textarea.dispatchEvent(new ClipboardEvent('paste', { clipboardData: data, bubbles: true, cancelable: true }));
+  });
+  const read = app.page.getByRole('button', { name: 'Đọc ảnh bằng DeepSeek' });
+  await read.waitFor();
+  assert.equal(imageRequests, 0, 'a pasted image must wait for the user to send it');
+  await app.page.getByRole('button', { name: 'Xem ảnh sơ đồ' }).click();
+  const fullImage = app.page.getByRole('dialog', { name: 'Ảnh sơ đồ đầy đủ' });
+  await fullImage.waitFor();
+  assert.equal(await fullImage.getByRole('img').evaluate(image => image.naturalWidth), 960);
+  await app.page.keyboard.press('Escape');
+  await read.click();
+  await app.page.getByText('1 mục cần đối chiếu').waitFor();
+  await app.page.setViewportSize({ width: 390, height: 844 });
+  assert.equal(await app.page.evaluate(() => document.documentElement.scrollWidth), 390);
+  assert.ok(await app.page.getByRole('button', { name: 'Tạo / cập nhật CLI', exact: true }).isVisible());
+  await app.page.setViewportSize({ width: 1280, height: 800 });
+  const source = await box.inputValue();
+  assert.match(source, /192\.0\.2\.8\/24/);
+  assert.doesNotMatch(source, /Tạo topology từ ảnh/);
+  assert.equal(cliFiles(await app.currentZip()).length, 0);
+  assert.match(await app.send(source.replace('192.0.2.8/24', '192.0.2.3/24')), /CORE-A.*phiên bản nào/);
+  const id = await app.page.locator('#assistant-session').inputValue();
+  await app.page.reload();
+  await app.page.waitForFunction(value => document.querySelector('#assistant-session')?.value === value, id);
+  assert.equal(await app.page.locator('.assistant-diagram').count(), 0);
+  await app.send('17.15.6');
+  await app.send('Tôi đã đối chiếu điều kiện topology');
+  const files = await app.currentZip();
+  assert.match(files['devices/CORE-A/02-interfaces.cli'], /interface Port-channel1[\s\S]*switchport trunk allowed vlan 20,90,99/);
+  assert.match(files['devices/ACCESS-A/02-interfaces.cli'], /interface Port-channel5[\s\S]*switchport trunk native vlan 90/);
+  assert.match(files['devices/ACCESS-A/02-interfaces.cli'], /ip address 192\.0\.2\.3 255\.255\.255\.0/);
+  assert.doesNotMatch(files['devices/ACCESS-A/02-interfaces.cli'], /192\.0\.2\.8/);
+  assert.match(files['02-Cabling.md'], /LINK1[\s\S]*Gi1\/0\/1[\s\S]*Gi1\/0\/23/);
+  assert.equal(imageRequests, 1);
+  assert.equal(app.calls(), 0, 'the reviewed topology and answers are processed locally');
+});
 
 test('Switch fleet | One chat order, named preview, group review and a 100-device ZIP', async t => {
   const app = await session(t);

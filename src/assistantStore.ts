@@ -4,6 +4,8 @@ import type { NetworkChatCheckpoint } from './assistantNetworkChat.ts';
 import { assistantStorageName } from './assistantSession.ts';
 import type { TrafficQuery, TrafficQuestion } from './assistantTrafficQuery.ts';
 import type { NetworkPostcheckSnapshot } from './assistantNetworkVerification.ts';
+import type { IpsecPairCheckpoint } from './assistantIpsecPairIntent.ts';
+import type { IpsecVerificationEvidence } from './assistantIpsecVerification.ts';
 
 export interface AssistantProgress {
   deviceIdentified: boolean;
@@ -12,6 +14,8 @@ export interface AssistantProgress {
   trace?: { requestIds:string[]; steps:string[]; sections:string[] }[];
   pendingFrom?: string;
   networkChat?: NetworkChatCheckpoint;
+  ipsecPair?: IpsecPairCheckpoint;
+  ipsecVerification?: IpsecVerificationEvidence;
   localBaselinePending?: boolean;
   trafficQuestion?: TrafficQuestion;
   trafficQuery?: TrafficQuery;

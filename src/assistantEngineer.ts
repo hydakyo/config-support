@@ -19,6 +19,8 @@ import { compileRoutingPlan, requestedRoutingProtocol, routingFeatureLabels, rou
 import { routingAdapterIssue } from './assistantRoutingIntent.ts';
 import { sameDeviceTarget } from './deviceIdentity.ts';
 import { readAssistantPlan, readAssistantTrafficPlan, containsConfigurationText, looksLikeConfiguration } from './assistantPlanValidation.ts';
+import { ipsecPairExample, ipsecPairSensitive, isIpsecPairFollowup, readIpsecPairTurn, requestedIpsecPair } from './assistantIpsecPairIntent.ts';
+import { compileIpsecPair } from './assistantIpsecPair.ts';
 import { checkAssistantDesignFacts, checkAssistantNetworkIntent, checkCompiledVlanCoverage, checkFortiRowAssignments } from './assistantDesignFacts.ts';
 import { buildAssistantContext, applyAssistantWorkspacePatch, applyAssistantSwitchBatchPatch, assistantHasBlockingErrors } from './assistantPatch.ts';
 import { encodeAssistantTurn } from './assistantTurn.ts';
@@ -135,7 +137,7 @@ function normalizeNetworkPatch(input: AssistantWorkspacePatch, portNames: readon
 
 export async function runAssistantDesignTurn(input: DesignTurn, requestPlan: RequestPlan = hostedPlan): Promise<AssistantTurnResult> {
   const { text, localOnly } = input;
-  const networkHosts = input.progress.networkChat?.draft.nodes.map(({ hostname }) => hostname);
+  const networkHosts = input.progress.networkChat?.draft.nodes.map(({ hostname }) => hostname) ?? input.progress.ipsecPair?.draft.hosts;
   const boundary = assistantJobBoundary(input.turns, input.progress.deviceIdentified ? input.workspace.project.device : undefined, input.target, networkHosts);
   const separateJob = boundary !== undefined;
   const workspace: WorkspaceDraft = separateJob ? {
@@ -168,9 +170,46 @@ export async function runAssistantDesignTurn(input: DesignTurn, requestPlan: Req
   const scopedMessages = assistantMessagesForTurns(input.requestMessages, requestedTurns);
   const steps: AssistantToolStep[] = ['identify_device', 'get_capabilities'];
   const result: AssistantTurnResult = { workspace: input.workspace, batch: input.batch, target: input.target, message: '', steps,
-    progress: { ...input.progress, networkChat: undefined, pendingFrom: boundary ? assistantMessagesForTurns(input.requestMessages, scopedTurns)[0]?.id ?? input.hold : input.hold,
+    progress: { ...input.progress, networkChat: undefined, ipsecPair: undefined,
+      pendingFrom: boundary ? assistantMessagesForTurns(input.requestMessages, scopedTurns)[0]?.id ?? input.hold : input.hold,
       localBaselinePending: localOnly } };
   const stop = (message: string) => ({ ...result, message });
+  const startsIpsec = requestedIpsecPair(text);
+  const ipsec = !startsIpsec && progress.ipsecPair &&
+    (isIpsecPairFollowup(text) || (narrowing < 0 && progress.pendingFrom)) ? progress.ipsecPair : undefined;
+  if (startsIpsec || ipsec) {
+    steps.push('plan_intent');
+    result.progress.ipsecPair = ipsec ?? { draft: { sites: [], flows: [] } };
+    if (ipsecPairSensitive(text)) return stop('Chỉ gửi dữ kiện WAN, LAN và chiều policy. Nhập khóa chia sẻ trên console theo từng Phase 1.');
+    try {
+      let draft = ipsec && /^(?:kiem tra|doi chieu) (?:cau hinh|thiet ke) (?:nay|vpn)[.!?]?$/.test(normalizeRequest(text.trim()))
+        ? ipsec.draft : readIpsecPairTurn(text, ipsec);
+      if (!draft && !localOnly && !input.offline) {
+        const user = input.requestMessages.at(-1);
+        if (user?.role === 'user' && user.content === text) {
+          const context = { ...buildAssistantContext(workspace, emptySwitchBatch(), 'device', text, { hasDeviceTarget: false }), vpnPair: true };
+          const plan = await requestPlan([user], context);
+          if (plan.topologyPlan?.kind !== 'ipsec-pair' || plan.topologyPlan.links?.length || plan.topologyPlan.edits?.length ||
+              plan.topologyPlan.egress?.length || plan.routingPlan || plan.switchBatchPatch || Object.keys(plan.workspacePatch).length) {
+            return stop(plan.clarifications.join('\n') || 'Chưa gắn được yêu cầu VPN với dữ kiện của hai đầu.');
+          }
+          if (!plan.topologyPlan.evidence.length) return stop(plan.clarifications.join('\n') || 'Cần tên tunnel và hai hostname.');
+          draft = readIpsecPairTurn(text, ipsec, plan.topologyPlan.evidence);
+          if (!draft && plan.clarifications.length) return stop(plan.clarifications.join('\n'));
+        }
+      }
+      if (!draft) return stop('Chưa đọc được hết yêu cầu VPN. Nêu hai đầu, WAN, LAN và chiều dịch vụ theo mẫu.\n' + ipsecPairExample);
+      result.progress.ipsecPair = { draft };
+      steps.push('validate_design');
+      const { ready, question, ...delivery } = compileIpsecPair(draft);
+      if (ready || delivery.previewFiles?.length) steps.push('generate_configuration');
+      return { ...result, message: delivery.summary,
+        progress: { ...result.progress, ipsecPair: { draft, question }, delivery,
+          pendingFrom: ready ? undefined : result.progress.pendingFrom } };
+    } catch (error) {
+      return stop(error instanceof Error ? error.message : 'Chưa biên dịch được gói VPN hai đầu.');
+    }
+  }
   const current = progress.deviceIdentified ? workspace.project.device : undefined;
   const resolved = resolveAssistantDevice(turns, current);
   if (capabilityQuestion(turns[0])) {
@@ -195,6 +234,7 @@ export async function runAssistantDesignTurn(input: DesignTurn, requestPlan: Req
     if (delivery.files.some(({ name }) => name.endsWith('.cli')) || delivery.previewFiles?.length) steps.push('generate_configuration');
     return { ...result, message: delivery.summary,
       progress: { ...result.progress, networkChat: delivery.topology ? undefined : result.progress.networkChat,
+        ...(delivery.topology && { localBaselinePending: false }),
         delivery, pendingFrom: delivery.topology ? undefined : result.progress.pendingFrom } };
   };
   const receiveNetworkPlan = async (plan: AssistantPlan, { messages, context, publicTurns, resume }: {

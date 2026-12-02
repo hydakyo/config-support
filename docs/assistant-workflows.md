@@ -81,6 +81,14 @@ Với mạng mới có nhiều thiết bị, có thể giao việc ngay trong ch
 
 Nếu còn thiếu dữ kiện, Assistant giữ bản nháp và hỏi theo đúng thiết bị hoặc link. Có thể trả lời `7.6.7` khi đang được hỏi firmware của FW-A, hoặc ghi **“FW-A dùng FortiOS 7.6.7”** khi bổ sung theo thứ tự khác. Tên VLAN, native VLAN và gateway cũng nhận câu trả lời ngắn theo câu hỏi đang mở. Nếu phát hiện cổng sai, dùng **“Đổi cổng của FW-A trên link L1 thành port9”** để sửa đầu cáp trên bản nháp. Nhắn **“Quay lại FW-A”** để tiếp tục topology đã lưu khi đang làm thiết bị khác hoặc sau khi tải lại trang.
 
+### Đọc sơ đồ hoặc bảng cổng từ ảnh
+
+Trong chat trực tuyến, dán ảnh vào ô nhập hoặc chọn **Thêm ảnh sơ đồ**. Khi bấm **Đọc ảnh bằng DeepSeek**, ứng dụng gửi phần ảnh đã chuẩn bị cho `deepseek-flash`. Ứng dụng chuyển ảnh PNG hoặc JPEG thành JPEG, bỏ metadata của tệp gốc. Hình gốc, nội dung chat và các tệp cấu hình nằm ở phía trình duyệt trong bước đọc ảnh. Chỉ dùng sơ đồ được phép chia sẻ. [DeepSeek · Image input trong Responses API](https://api-docs.deepseek.com/guides/responses_api/#image-input)
+
+Mở ảnh ngay trong chat để đối chiếu hostname, model, VLAN, IP/CIDR, cổng access và hai đầu link. Với LACP, ảnh cần ghi rõ nhóm và cổng thành viên ở từng đầu. Các nhãn chưa rõ hiện cạnh ô nhập. Chỉnh dữ kiện trực tiếp trong ô chat rồi chọn **Tạo / cập nhật CLI**. Assistant dùng catalog để kiểm tra cổng, hỏi thông số còn thiếu và tiếp tục theo luồng topology. Ảnh chỉ giữ trong phiên đang nhập. Bản thiết kế đã gửi và câu hỏi còn chờ có thể mở lại trong cuộc trò chuyện.
+
+### Dùng bảng planning
+
 Có thể dán bảng sau vào chat hoặc đính kèm TSV, Excel và LLD Word chứa các hàng dữ liệu. Nút **Topology nhiều thiết bị** có ví dụ hoàn chỉnh.
 
 ```text
@@ -225,7 +233,23 @@ Nếu thiếu IP, nhắn **“Member 2 IP local 198.51.100.2/30”**. CLI xem tr
 
 Theo ví dụ, Assistant đặt tên health-check `WAN-PING`, dùng rule `WAN-FAILOVER` theo thứ tự chính trước và đặt rule tổng quát sau các rule theo luồng. Đối chiếu policy đi ra zone và đường quản trị trước khi nạp. Kiểm tra các health-check áp vào cùng member, vì FortiOS xét kết quả của tất cả health-check ở đường đó. Hậu kiểm bằng phiên mới khi cả hai đường hoạt động, khi đường chính mất ping và sau khi phục hồi. [Fortinet · Manual và health-check](https://community.fortinet.com/fortigate-3/technical-tip-sd-wan-rule-in-manual-mode-and-performance-sla-114333) · [Fortinet · Route qua SD-WAN zone](https://docs.fortinet.com/document/fortigate/7.6.7/administration-guide/87794)
 
-Mẫu **SD-WAN theo luồng** nhận zone, thành viên, gateway, address và rule chọn thứ tự đường truyền cho từng nguồn/đích. Mẫu **VPN IKEv2** tạo hồ sơ Phase 1/2 với peer, proposal, nhóm DH/PFS và traffic selector. PSK được nhập trên console theo quy trình quản lý bí mật. Gói VPN xuất bản review Markdown.
+Mẫu **SD-WAN theo luồng** nhận zone, thành viên, gateway, address và rule chọn thứ tự đường truyền cho từng nguồn/đích. Mẫu **VPN IKEv2 một đầu** tạo hồ sơ review Phase 1/2 với peer, proposal, nhóm DH/PFS và traffic selector.
+
+### VPN IKEv2 cho hai FortiGate
+
+Chọn **VPN IKEv2 hai đầu** trong nhóm mẫu chat. Nêu hai hostname, SKU, release, IP trên WAN, gateway nếu peer nằm ngoài subnet WAN, một LAN hoặc VLAN ở mỗi đầu và chiều dịch vụ cần mở.
+
+> Tạo VPN IKEv2 HQ-BR giữa FW-HQ và FW-BR. Thiết bị mới. FW-HQ là FG-200F FortiOS 7.6.7. FW-BR là FG-100F FortiOS 7.6.7. WAN FW-HQ port19 IP 203.0.113.2/29 gateway 203.0.113.1. WAN FW-BR wan1 IP 198.51.100.2/29 gateway 198.51.100.1. LAN FW-HQ VLAN 120 tên APPS trên port9 IP 10.20.120.1/24. LAN FW-BR port9 IP 10.30.20.1/24. Cho phép HTTPS từ FW-BR tới FW-HQ.
+
+Assistant lập tunnel route-based với peer tĩnh cho hai FortiGate vật lý standalone chạy FortiOS 7.6.7 build 3704. Proposal mặc định của hai đầu là AES-256/SHA-256, DH/PFS nhóm 19. Mỗi đầu nhận baseline, interfaces, route tới peer nếu cần, Phase 1/2, route qua tunnel, route blackhole và policy theo đúng chiều dịch vụ. Policy giữ nguyên IP nguồn. Gói có trình tự, nhóm lệnh chỉ đọc và rollback theo hostname. [Fortinet · Site-to-site IKEv2](https://docs.fortinet.com/document/fortigate/7.6.7/administration-guide/913287/basic-site-to-site-vpn-with-pre-shared-key) · [Fortinet · Route blackhole](https://docs.fortinet.com/document/fortigate/7.6.0/administration-guide/139692/routing-concepts)
+
+Nếu Assistant hỏi gateway của một đầu, trả lời bằng địa chỉ IPv4 của gateway đó. Nhắn **“Xem VPN FW-BR”** hoặc **“Xem Phase 1 FW-HQ”** để chọn đúng tệp. Sau khi đối chiếu các cổng đang độc lập, nhắn **“Tôi đã đối chiếu cổng WAN/LAN của hai FortiGate”** nếu wizard yêu cầu. Nhập khóa chia sẻ trên từng console theo tệp Phase 1 trước khi nạp Phase 2. Dùng **“Chỉ cho phép DNS từ FW-BR tới FW-HQ”** để thay nhóm policy của bản thiết kế đang mở.
+
+#### Hậu kiểm tunnel trên hai FortiGate
+
+Trong cuộc trò chuyện chứa bản thiết kế, nhắn **“Kiểm tra VPN”** hoặc chỉ định **“Kiểm tra VPN FW-HQ”**. Sao chép nhóm lệnh trong khung CLI, chạy trên console tương ứng và dán kết quả gồm cả prompt đầu và cuối. Assistant kiểm tra hostname, model, build và scope, rồi đối chiếu Child SA, bộ đếm RX/TX, peer, Phase 2, route blackhole và policy. Hai tra cứu RIB dùng IP WAN và IP gateway LAN của đầu bên kia. Nhắn lại **“Kiểm tra VPN”** để lấy nhóm lệnh của đầu chưa đọc.
+
+Nhắn **“VPN HQ-BR đã lên chưa?”** để xem hai bản đọc gần nhất của thiết kế. Nếu summary ghi Child SA 1/1 nhưng route tới LAN chọn Null, Assistant báo cả hai dữ kiện để khoanh vùng. Kết quả hiển thị thời điểm đọc và trạng thái TBD cho đầu còn thiếu bằng chứng. Trình duyệt xử lý dữ liệu console tại chỗ và lưu phần tóm tắt theo bản CLI đang mở. Sau khi sửa cấu hình, đọc lại cả hai đầu để có kết quả theo bản mới. Dùng traffic nghiệp vụ theo đúng chiều policy để xác nhận phiên thực tế. [Fortinet · Ví dụ bộ đếm tunnel](https://docs.fortinet.com/document/fortigate/7.6.7/administration-guide/50631/sla-link-monitoring-for-dynamic-ipsec-and-ssl-vpn-tunnels) · [Fortinet · Route blackhole trong VPN](https://community.fortinet.com/fortigate-3/using-blackhole-routes-in-site-to-site-ipsec-vpn-94855)
 
 ## Di trú một số trường đã xác định
 

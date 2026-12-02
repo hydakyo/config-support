@@ -10,7 +10,7 @@ export async function networkVerificationRevision(host: string, topology: string
 
 type Section = { prompt: string; command: string; body: string[] };
 
-export function readVerificationCapture(text: string, host: string, commands: readonly string[]) {
+export function readVerificationCapture(text: string, host: string, commands: readonly string[], allowEmpty: readonly string[] = []) {
   if (text.length > networkVerificationMaxLength || /[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f\u2028\u2029]|\p{Cf}|--\s*more\s*--/iu.test(text.trimStart())) {
     throw Error('Dán nhóm lệnh trong giới hạn, bỏ lọc phân trang và ký tự điều khiển của terminal.');
   }
@@ -45,7 +45,7 @@ export function readVerificationCapture(text: string, host: string, commands: re
       current.body.push(statement);
     }
   }
-  if (sections.length !== commands.length || !closingPrompt || sections.some(section => !section.body.length)) {
+  if (sections.length !== commands.length || !closingPrompt || sections.some(section => !section.body.length && !allowEmpty.includes(section.command))) {
     throw Error('Cần đủ kết quả từng lệnh và prompt cuối để xác nhận transcript đã kết thúc.');
   }
   return { sections, closingPrompt };

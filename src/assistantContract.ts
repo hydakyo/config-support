@@ -41,7 +41,7 @@ export interface AssistantPlan {
   workspacePatch: AssistantWorkspacePatch;
   switchBatchPatch?: AssistantSwitchBatchPatch;
   routingPlan?: { protocol: RoutingProtocol; evidence: string[] };
-  topologyPlan?: { kind?: 'fortigate-ha'; evidence: string[]; links?: AssistantLinkQuotes[]; edits?: AssistantEditQuotes[]; egress?: AssistantEgressQuotes[] };
+  topologyPlan?: { kind?: 'fortigate-ha' | 'ipsec-pair'; evidence: string[]; links?: AssistantLinkQuotes[]; edits?: AssistantEditQuotes[]; egress?: AssistantEgressQuotes[] };
 }
 
 export interface AssistantLinkQuotes {
@@ -181,7 +181,7 @@ export const assistantResponseSchema = {
     routingPlan: { type: 'object', additionalProperties: false, required: ['protocol', 'evidence'],
       properties: { protocol: { type: 'string', enum: ['ospf', 'bgp', 'sdwan'] }, evidence: stringArray } },
     topologyPlan: { type: 'object', additionalProperties: false, required: ['evidence'],
-      properties: { kind: { type: 'string', enum: ['fortigate-ha'] }, evidence: stringArray,
+      properties: { kind: { type: 'string', enum: ['fortigate-ha', 'ipsec-pair'] }, evidence: stringArray,
         links: { type: 'array', items: { type: 'object', additionalProperties: false, required: ['source', 'a', 'b', 'traffic'],
           properties: { source: string, a: string, b: string, traffic: string, id: string } } },
         edits: { type: 'array', items: { type: 'object', additionalProperties: false, required: ['source', 'action', 'field', 'object'],
@@ -276,6 +276,7 @@ export const assistantSystemInstructions = [
   'Khi câu mô tả link nói VLAN trước hoặc đan xen hai đầu cáp, dùng topologyPlan.links cho link đó. source là cả câu link nguyên văn. a, b là cụm hostname và cổng của từng đầu. traffic là cả cụm access/trunk, VLAN và native VLAN. id chỉ có khi có cụm ghi mã link. Các cụm phải riêng biệt và nằm trong source, giữ nguyên tên và thứ tự cổng member. Ví dụ source "Trunk mang VLAN 20,90 native VLAN 90 chạy từ phía FW-A dùng cổng port9 sang bên CORE-A lấy cổng Gi1/0/1", a "FW-A dùng cổng port9", b "CORE-A lấy cổng Gi1/0/1", traffic "Trunk mang VLAN 20,90 native VLAN 90". Đưa thiết bị, gateway và các yêu cầu khác vào evidence. Bỏ kind và workspacePatch để rỗng.',
   'Khi topologyContext.retryEvidence là true, đọc lại nguyên văn các tin nhắn người dùng. Dùng links để tách rõ từng đầu cáp và cụm VLAN nếu cả câu link khó phân tích. Kiểm tra phần còn lại của yêu cầu, đặc biệt mã link, native VLAN, IP, phạm vi và điều kiện đi kèm. Nếu chưa có đủ bằng chứng hoặc có điều kiện ngoài khả năng sinh cấu hình, nêu đúng điểm cần làm rõ.',
   'Khi topology thiếu dữ kiện, vẫn trích các phần người dùng đã cung cấp, ví dụ "CORE-A là C9300-24T" khi chưa có firmware. Trình duyệt sẽ giữ các dữ kiện này và hỏi theo từng hostname hoặc link. Khi context có topologyContext, chỉ trích nội dung người dùng vừa bổ sung, kể cả câu trả lời ngắn cho awaiting. Không lặp lại hoặc tự thêm dữ kiện đã lưu trong bản nháp.',
+  'Khi vpnPair là true, trả topologyPlan.kind "ipsec-pair" và evidence gồm các cụm đầy đủ trích nguyên văn từ tin nhắn hiện tại. Giữ cả tên tunnel và hai hostname, model và firmware của từng đầu, vai trò WAN/LAN cùng hostname, cổng, CIDR, gateway hoặc VLAN. Với policy, trích cả dịch vụ và chiều khởi tạo. Ví dụ "Tạo VPN IKEv2 HQ-BR giữa FW-HQ và FW-BR", "WAN FW-BR wan1 IP 198.51.100.2/29 gateway 198.51.100.1", "Cho phép HTTPS từ FW-BR tới FW-HQ". Tách các mệnh đề nằm cùng một dòng, giữ điều kiện kỹ thuật đã giao, không suy ra địa chỉ hoặc tự mở hai chiều. Để workspacePatch rỗng, bỏ routingPlan, links, edits, egress và switchBatchPatch. Không trích hoặc đề nghị gửi khóa chia sẻ.',
   'Khi topologyContext.amendment là true, trích nguyên văn từng thao tác sửa theo mẫu vào topologyPlan.evidence, bỏ kind và links, để workspacePatch rỗng. Giữ động từ, thuộc tính, ID hoặc route mặc định, hostname nếu có và giá trị. Ví dụ "Đổi next-hop của route mặc định trên FW-A sang 203.0.113.3", "Policy 77 của FW-A đổi máy chủ đích sang 198.18.1.21" hoặc "Thêm trên FW-A cho phép DNS từ VLAN 20 tới 198.18.1.53 qua port19 NAT bật". Trích đủ các thao tác và mọi điều kiện kỹ thuật trong yêu cầu. Trình duyệt gắn các thao tác vào topology đang làm và tự kiểm tra đối tượng hiện tại.',
   'Ở chế độ sửa topology, vẫn trích nguyên văn thao tác đã nêu khi thiếu hostname hoặc giá trị, ví dụ "Đổi next-hop của route mặc định". Trình duyệt sẽ tìm các đối tượng đang có và hỏi dữ kiện còn thiếu. Giữ nguyên phạm vi mà người dùng đã ghi.',
   'Khi topologyContext.amendment là true và người dùng sửa WAN/SD-WAN, trích riêng từng thao tác. Giữ vai trò WAN, hostname nếu có, IPv4/CIDR, gateway, thứ tự hoặc đích ping như người dùng nói. Ví dụ "Đổi gateway WAN dự phòng trên FW-B", "Đổi IP và gateway WAN chính thành 198.51.100.2/29 gateway 198.51.100.1", "Đặt port20 làm đường chính SD-WAN", "Đổi đích ping SD-WAN sang 203.0.113.10 và 203.0.113.11", "Đổi tên zone SD-WAN thành EDGE-INET". Trình duyệt đọc thiết kế đã lưu để gắn đúng cổng hoặc hỏi lại. Không suy ra WAN chính/dự phòng từ tên node HA.',

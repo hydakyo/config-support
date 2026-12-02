@@ -4,6 +4,8 @@ import { containsConfigurationText, looksLikeConfiguration, readAssistantPlan, r
 import { assistantTurnLimits } from './assistantTurn.ts';
 import { reserveAssistantTurn, type AssistantLimitDatabase } from './assistantRateLimit.ts';
 import { assistantCatalogTool, lookupAssistantCatalog } from './assistantCatalogTool.ts';
+import { diagramEdge, diagramImageBytes, diagramImageSize, diagramInstructions, diagramSchema, diagramUrl,
+  readAssistantDiagram } from './assistantDiagram.ts';
 
 interface AssistantEnv {
   ASSETS: { fetch(request: Request): Promise<Response> };
@@ -123,7 +125,7 @@ async function storageScope(identity: { issuer: string; subject: string }) {
   return Array.from(new Uint8Array(hash), byte => byte.toString(16).padStart(2, '0')).join('');
 }
 
-async function readLimitedBody(request: Request | Response, bodyLimit: number) {
+async function readLimitedBytes(request: Request | Response, bodyLimit: number) {
   const declared = Number(request.headers.get('content-length') ?? 0);
   if (declared > bodyLimit) throw new Error('request-too-large');
   if (!request.body) throw new Error('request-body-missing');
@@ -143,7 +145,11 @@ async function readLimitedBody(request: Request | Response, bodyLimit: number) {
   const all = new Uint8Array(size);
   let offset = 0;
   for (const chunk of chunks) { all.set(chunk, offset); offset += chunk.byteLength; }
-  return JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(all)) as unknown;
+  return all;
+}
+
+async function readLimitedBody(request: Request | Response, bodyLimit: number) {
+  return JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(await readLimitedBytes(request, bodyLimit))) as unknown;
 }
 
 function validateTurn(value: unknown): TurnRequest | undefined {
@@ -215,7 +221,7 @@ function catalogContinuation(output: Record<string, unknown>[], ids: Set<string>
   return [...items, ...replies];
 }
 
-async function handleTurn(request: Request, env: AssistantEnv) {
+async function authorizeAssistantPost(request: Request, env: AssistantEnv) {
   if (request.method !== 'POST') return json({ error: 'Chỉ nhận yêu cầu POST.' }, 405);
   const origin = request.headers.get('origin');
   const canonicalOrigin = appOrigin(env.ASSISTANT_APP_ORIGIN);
@@ -237,6 +243,61 @@ async function handleTurn(request: Request, env: AssistantEnv) {
   }
   const apiKey = configText(env.DEEPSEEK_API_KEY);
   if (!apiKey) return json({ error: 'Trợ lý chưa được cấu hình khóa DeepSeek trên máy chủ.' }, 503);
+  return { apiKey };
+}
+
+function requestDeepSeek(apiKey: string, signal: AbortSignal, payload: Record<string, unknown>) {
+  return fetch('https://api.deepseek.com/responses', {
+    method: 'POST', signal, redirect: 'error',
+    headers: { authorization: `Bearer ${apiKey}`, 'content-type': 'application/json', accept: 'application/json' },
+    body: JSON.stringify(payload),
+  });
+}
+
+async function handleDiagram(request: Request, env: AssistantEnv) {
+  const authorization = await authorizeAssistantPost(request, env);
+  if (authorization instanceof Response) return authorization;
+  if (request.headers.get('content-type') !== 'image/jpeg') return json({ error: 'Vui lòng gửi ảnh đã chuẩn bị từ ô chat.' }, 415);
+  let bytes: Uint8Array;
+  try { bytes = await readLimitedBytes(request, diagramImageBytes); }
+  catch (error) {
+    return error instanceof Error && error.message === 'request-too-large'
+      ? json({ error: 'Ảnh đã chuẩn bị vượt 2 MiB.' }, 413)
+      : json({ error: 'Không đọc được ảnh sơ đồ.' }, 400);
+  }
+  const image = diagramImageSize(bytes);
+  if (image?.type !== 'image/jpeg' || !image.width || !image.height || Math.max(image.width, image.height) > diagramEdge) {
+    return json({ error: 'Ảnh sơ đồ chưa được chuẩn bị đúng định dạng.' }, 400);
+  }
+  let binary = '';
+  for (let offset = 0; offset < bytes.length; offset += 8192) {
+    binary += String.fromCharCode(...bytes.subarray(offset, offset + 8192));
+  }
+  const signal = AbortSignal.any([request.signal, AbortSignal.timeout(45_000)]);
+  try {
+    const response = await requestDeepSeek(authorization.apiKey, signal, {
+      model: 'deepseek-flash', store: false, reasoning: { effort: 'none' }, temperature: 0,
+      max_output_tokens: 5_000, instructions: diagramInstructions, tool_choice: 'none',
+      input: [{ role: 'user', content: [
+        { type: 'input_text', text: 'Đọc các nhãn và dữ kiện đấu nối nhìn thấy trong ảnh.' },
+        { type: 'input_image', image_url: 'data:image/jpeg;base64,' + btoa(binary), detail: 'high' },
+      ] }],
+      text: { format: { type: 'json_schema', name: 'network_diagram_reading', schema: diagramSchema } },
+    });
+    if (!response.ok) return upstreamFailure(response);
+    const output = providerOutput(await readLimitedBody(response, providerBodyLimit));
+    const reading = output?.every(({ type }) => type === 'message') && planFromOutput(output, readAssistantDiagram);
+    return reading ? json({ reading }) : json({ error: 'DeepSeek chưa đọc được dữ kiện theo mẫu topology. Thử vùng ảnh có nhãn rõ hơn.' }, 502);
+  } catch {
+    return signal.aborted
+      ? json({ error: 'Đã hết thời gian đọc ảnh. Thử một vùng sơ đồ nhỏ hơn.' }, 504)
+      : json({ error: 'Không nhận được bản đọc ảnh hợp lệ từ DeepSeek. Hãy thử lại.' }, 502);
+  }
+}
+
+async function handleTurn(request: Request, env: AssistantEnv) {
+  const authorization = await authorizeAssistantPost(request, env);
+  if (authorization instanceof Response) return authorization;
   let body: unknown;
   try { body = await readLimitedBody(request, assistantTurnLimits.bodyBytes); }
   catch (error) { return json({ error: error instanceof Error && error.message === 'request-too-large' ? 'Nội dung gửi quá lớn.' : 'Không đọc được nội dung yêu cầu.' }, 400); }
@@ -275,15 +336,13 @@ async function handleTurn(request: Request, env: AssistantEnv) {
   try {
     for (let round = 0; round <= maxCatalogRounds; round++) {
       const toolsAvailable = !singleTurn && round < maxCatalogRounds && callIds.size < maxCatalogCalls;
-      const upstream = await fetch('https://api.deepseek.com/responses', {
-        method: 'POST', signal, redirect: 'error',
-        headers: { authorization: `Bearer ${apiKey}`, 'content-type': 'application/json', accept: 'application/json' },
-        body: JSON.stringify({ model: reasoningModel ?? 'deepseek-flash', store: false, reasoning: { effort: reasoningModel ? 'high' : 'none' }, temperature: 0.2,
+      const upstream = await requestDeepSeek(authorization.apiKey, signal, {
+          model: reasoningModel ?? 'deepseek-flash', store: false, reasoning: { effort: reasoningModel ? 'high' : 'none' }, temperature: 0.2,
           max_output_tokens: traffic ? 1_000 : reasoningModel ? 10_000 : 6_000,
           instructions: traffic ? assistantTrafficInstructions : assistantSystemInstructions, input,
           tools: singleTurn ? [] : [assistantCatalogTool], tool_choice: toolsAvailable ? 'auto' : 'none',
           text: { format: { type: 'json_schema', name: traffic ? 'network_traffic_query' : 'network_config_assistant_plan',
-            schema: traffic ? assistantTrafficResponseSchema : assistantResponseSchema } } }),
+            schema: traffic ? assistantTrafficResponseSchema : assistantResponseSchema } },
       });
       if (!upstream.ok) return upstreamFailure(upstream);
       let response: unknown;
@@ -338,6 +397,7 @@ export default {
       return json({ error: 'Không tìm thấy ứng dụng.' }, 404);
     }
     if (url.pathname === '/api/assistant/turn') return handleTurn(request, env);
+    if (url.pathname === diagramUrl) return handleDiagram(request, env);
     if (url.pathname === '/api/assistant/session' && canonicalOrigin) {
       if (request.method !== 'GET') return json({ error: 'Chỉ nhận yêu cầu GET.' }, 405);
       const identity = await validateAccessToken(request, env);

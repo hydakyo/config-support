@@ -245,6 +245,8 @@ function appendClause(intent: TopologyDraft, excerpt: string, seen: Map<string, 
       ...(pair[10] && { lacpSecondary: ['disable', 'tat'].includes(pair[10]) ? 'disable' : 'enable' }) });
     return true;
   }
+  const namedDevice = /^thiet bi\s+([a-z0-9-]+)$/d.exec(words);
+  if (namedDevice) { nodeDraft(intent, literal(namedDevice, 1)); return true; }
   const node = readTopologyNode(source, new Set(intent.nodes.map(item => item.hostname.toLowerCase())));
   if (node) {
     applyIdentity(nodeDraft(intent, node.hostname), node.update, seen);

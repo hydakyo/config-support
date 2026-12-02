@@ -2,7 +2,7 @@ import { applyNetworkBaseline } from './assistantNetworkBaseline.ts';
 import { appendNetworkEgress, assignNetworkEgressIds, EgressEditNeedsAnswer, reopenWanAddressAnswer, reviseNetworkEgress,
   type EgressEditAnswer, type EgressEditContext, type EgressEditQuestion } from './assistantNetworkEgress.ts';
 import { normalizeRequest } from './assistantIntent.ts';
-import { compileNetworkServices } from './assistantNetworkService.ts';
+import { compileNetworkServices, type NetworkTrafficDesign } from './assistantNetworkService.ts';
 import { supportsFortiServiceDesign } from './assistantFortiServices.ts';
 import type { ChangeBaseline } from './assistantChangeRegistry.ts';
 import { devices } from './catalog.ts';
@@ -338,7 +338,8 @@ function cablingTable(intent: NetworkIntent): ExportFile {
   ]) };
 }
 
-function compile(intent: NetworkIntent, review: NetworkFactoryReview | undefined, captures: readonly NetworkHaCapture[], baselines?: readonly ChangeBaseline[]): NetworkResult {
+function compile(intent: NetworkIntent, review: NetworkFactoryReview | undefined, captures: readonly NetworkHaCapture[], baselines?: readonly ChangeBaseline[],
+  observeTraffic?: (design: NetworkTrafficDesign) => void): NetworkResult {
   const nodes = identifyNodes(intent);
   const serviceHosts = new Set([...intent.uplinks ?? [], ...intent.sdwan ?? [], ...intent.staticRoutes ?? [], ...intent.egressPolicies ?? []].map(({ host }) => host));
   for (const flow of intent.services ?? []) serviceHosts.add(flow.firewall);
@@ -369,6 +370,7 @@ function compile(intent: NetworkIntent, review: NetworkFactoryReview | undefined
   let reviewOnly = true;
   function addServices(services: ReturnType<typeof compileNetworkServices>, exportable: boolean) {
     if (!services) return;
+    if (services.traffic) observeTraffic?.(services.traffic);
     if (exportable) files.push(...services.files);
     previewFiles.push(...services.files.filter(file => file.name.endsWith('.cli')));
     serviceChecks.push(...services.checks);
@@ -376,6 +378,7 @@ function compile(intent: NetworkIntent, review: NetworkFactoryReview | undefined
   for (const target of nodes.values()) {
     const { node } = target;
     if (intent.ha.some(pair => pair.b === node.hostname)) continue;
+    const inspectTraffic = Boolean(observeTraffic && supportsFortiServiceDesign(target.device));
     const pair = intent.ha.find(pair => pair.a === node.hostname);
     const project = configureNode(target, intent, Boolean(review?.hosts.includes(node.hostname)));
     if (node.baseline) baselineSources[node.hostname] = applyNetworkBaseline(project, node, target.device, intent.project, baselines);
@@ -385,7 +388,8 @@ function compile(intent: NetworkIntent, review: NetworkFactoryReview | undefined
       previewFiles.push(...cluster.previewFiles);
       haPending.push(...cluster.pending); haReviews.push(...cluster.reviews);
       if (cluster.deliveryPrimary) verifiedPrimaries.set(node.hostname, cluster.deliveryPrimary);
-      if (cluster.interfaces) addServices(compileNetworkServices(intent, target.device, project, cluster.interfaces, cluster.deliveryPrimary), Boolean(cluster.deliveryPrimary));
+      if (cluster.interfaces) addServices(compileNetworkServices(intent, target.device, project, cluster.interfaces,
+        cluster.deliveryPrimary, inspectTraffic), Boolean(cluster.deliveryPrimary));
       continue;
     }
     const result = generate(project);
@@ -411,7 +415,7 @@ function compile(intent: NetworkIntent, review: NetworkFactoryReview | undefined
     }
     const interfaces = devicePreviews.get('02-interfaces.cli') ?? '';
     if (!blocking.length || (interfaces && blocking.every(issue => issue.path === 'platform.factoryReviewed'))) {
-      addServices(compileNetworkServices(intent, target.device, project, interfaces), !blocking.length);
+      addServices(compileNetworkServices(intent, target.device, project, interfaces, undefined, inspectTraffic), !blocking.length);
     }
   }
   if (blockers.length) return { ready: false, summary: [...blockers, ...haPending].join('\n'), files: [],
@@ -495,6 +499,13 @@ function compile(intent: NetworkIntent, review: NetworkFactoryReview | undefined
 export function runAssistantNetwork(input: string, review?: NetworkFactoryReview, captures: readonly NetworkHaCapture[] = [], baselines?: readonly ChangeBaseline[]): NetworkResult {
   try { return compile(readNetworkIntent(input), review?.input === input ? review : undefined, captures, baselines); }
   catch (error) { return { ready: false, files: [], factoryReviewHosts: [], summary: error instanceof Error ? error.message : 'Thiết kế topology chưa hợp lệ.' }; }
+}
+
+export function inspectNetworkTraffic(input: string, baselines?: readonly ChangeBaseline[]) {
+  const designs: NetworkTrafficDesign[] = [];
+  const result = compile(readNetworkIntent(input), undefined, [], baselines, design => designs.push(design));
+  if (!result.ready && !result.stage && !result.previewFiles?.length) throw Error(result.summary);
+  return designs;
 }
 
 function addNetworkVlan(intent: NetworkIntent, instruction: string) {

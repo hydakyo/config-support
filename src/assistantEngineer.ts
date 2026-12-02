@@ -18,7 +18,7 @@ import { checkAssistantVniPlan, localNexusVniPlan, readAssistantVniRequest, requ
 import { compileRoutingPlan, requestedRoutingProtocol, routingFeatureLabels, routingLanguageHold } from './assistantRoutingPlanner.ts';
 import { routingAdapterIssue } from './assistantRoutingIntent.ts';
 import { sameDeviceTarget } from './deviceIdentity.ts';
-import { readAssistantPlan, containsConfigurationText, looksLikeConfiguration } from './assistantPlanValidation.ts';
+import { readAssistantPlan, readAssistantTrafficPlan, containsConfigurationText, looksLikeConfiguration } from './assistantPlanValidation.ts';
 import { checkAssistantDesignFacts, checkAssistantNetworkIntent, checkCompiledVlanCoverage, checkFortiRowAssignments } from './assistantDesignFacts.ts';
 import { buildAssistantContext, applyAssistantWorkspacePatch, applyAssistantSwitchBatchPatch, assistantHasBlockingErrors } from './assistantPatch.ts';
 import { encodeAssistantTurn } from './assistantTurn.ts';
@@ -45,15 +45,26 @@ export type AssistantTurnResult = {
 type RequestPlan = (messages: AssistantMessage[], context: ReturnType<typeof buildAssistantContext>) => Promise<AssistantPlan>;
 type RequestAmendment = (messages: AssistantMessage[], context: { topologyContext: { amendment: true; retryEvidence?: true } }) => Promise<AssistantPlan>;
 
-async function hostedPlan(messages: AssistantMessage[], context: unknown) {
+async function hostedProposal(messages: readonly Pick<AssistantMessage, 'role' | 'content'>[], context: unknown): Promise<unknown> {
   const response = await fetchAssistantApi('/api/assistant/turn', {
     method: 'POST', headers: { 'content-type': 'application/json', accept: 'application/json' },
     body: encodeAssistantTurn(messages, context),
   });
   if (!response.headers.get('content-type')?.includes('application/json')) throw new Error('Endpoint trợ lý chưa sẵn sàng. Kiểm tra phiên Cloudflare Access và cấu hình Worker.');
   const payload = await response.json().catch(() => null);
-  const plan = readAssistantPlan(payload?.plan);
+  return payload?.plan;
+}
+
+async function hostedPlan(messages: AssistantMessage[], context: unknown) {
+  const plan = readAssistantPlan(await hostedProposal(messages, context));
   if (!plan) throw new Error('Dịch vụ trả về thiết kế không hợp lệ. Bản nháp trước vẫn được giữ.');
+  return plan;
+}
+
+export async function interpretAssistantTrafficRequest(content: string) {
+  if (looksLikeConfiguration(content, 1)) throw Error('Gửi câu hỏi luồng dưới dạng mô tả.');
+  const plan = readAssistantTrafficPlan(await hostedProposal([{ role: 'user', content }], { trafficQuery: true }));
+  if (!plan) throw Error('Chưa đọc được các dữ kiện của luồng.');
   return plan;
 }
 

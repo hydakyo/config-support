@@ -2,6 +2,8 @@ import type { LocalWorkResult } from './assistantWorkOrder.ts';
 import type { AssistantMessage } from './assistantContract.ts';
 import type { NetworkChatCheckpoint } from './assistantNetworkChat.ts';
 import { assistantStorageName } from './assistantSession.ts';
+import type { TrafficQuery, TrafficQuestion } from './assistantTrafficQuery.ts';
+import type { NetworkPostcheckSnapshot } from './assistantNetworkVerification.ts';
 
 export interface AssistantProgress {
   deviceIdentified: boolean;
@@ -11,6 +13,9 @@ export interface AssistantProgress {
   pendingFrom?: string;
   networkChat?: NetworkChatCheckpoint;
   localBaselinePending?: boolean;
+  trafficQuestion?: TrafficQuestion;
+  trafficQuery?: TrafficQuery;
+  repairSnapshot?: NetworkPostcheckSnapshot;
 }
 export interface AssistantSessionRecord {
   progress?: AssistantProgress;

@@ -1,4 +1,4 @@
-import { assistantResponseSchema, type AssistantPlan } from './assistantContract.ts';
+import { assistantResponseSchema, assistantTrafficResponseSchema, type AssistantPlan, type AssistantTrafficPlan } from './assistantContract.ts';
 import { readAssistantSwitchRows, readInterfaceEntries } from './interfaceEntryDraft.ts';
 
 const commandLine = /^\s*(?:config(?:ure)?\s|show\s|set\s|unset\s|edit\s|delete\s|next\s*$|end\s*$|interface\s+[\w/.-]+\s*$|router\s|vlan\s+[\d,-]+\s*$|system-view\s*$|undo\s|commit\s*$|ip address\s)/i;
@@ -62,6 +62,16 @@ function matchesSchema(value: unknown, schema: PlanSchema): boolean {
 }
 
 const structuredRows = new Set(['fortigate-rows', 'switch-rows', 'panos-rows', 'routed-rows', 'gaia-cluster-rows', 'srx-cluster-rows', 'san-aliases', 'san-zone']);
+
+export function readAssistantTrafficPlan(value: unknown): AssistantTrafficPlan | undefined {
+  if (!matchesSchema(value, assistantTrafficResponseSchema) || containsConfigurationText(value)) return;
+  const plan = value as AssistantTrafficPlan;
+  const { kind, ...fields } = plan;
+  const quotes = Object.values(fields);
+  if (kind === 'unsupported') return quotes.length ? undefined : plan;
+  if (!quotes.length || quotes.some(quote => !quote.trim() || quote.length > 192 || /[\r\n]/.test(quote))) return;
+  return plan;
+}
 
 export function readAssistantPlan(value: unknown): AssistantPlan | undefined {
   if (!matchesSchema(value, assistantResponseSchema)) return;

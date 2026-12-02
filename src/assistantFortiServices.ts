@@ -2,7 +2,7 @@ import { isUnicastIpv4, integerInRange, parseCidr, validHostname } from './valid
 import { normalizeRequest } from './assistantIntent.ts';
 import { forwardingSegments, verifyForwardingPath } from './assistantForwarding.ts';
 import type { DeviceCatalogEntry } from './model.ts';
-import type { NetworkSdwanFailover } from './assistantNetworkInput.ts';
+import type { NetworkSdwanFailover, NetworkService } from './assistantNetworkInput.ts';
 
 export const fortiServiceExample = [
   'Thiết bị mới FG-201G FortiOS 7.6.7 hostname FW-HQ',
@@ -34,7 +34,7 @@ export function network(value: string) {
 }
 type Evidence = { line: number; body: string };
 type Address = { cidr: NonNullable<ReturnType<typeof network>>; source: Evidence };
-type Policy = { id: string; name: string; src: string; dst: string; from: string; to: string; service: string; action: string; nat: string; source: Evidence };
+type Policy = { id: string; name: string; src: string; dst: string; from: string; to: string; service: NetworkService['service']; action: 'accept' | 'deny'; nat: 'enable' | 'disable'; source: Evidence };
 type Route = { id: string; cidr: NonNullable<ReturnType<typeof network>>; gateway: string; port: string; source: Evidence };
 const validName = (value: string) => /^[a-z0-9][a-z0-9_-]{0,30}$/i.test(value);
 const quoted = (value: string) => '"' + value + '"';
@@ -102,10 +102,10 @@ export function compileFortiServices(entry: DeviceCatalogEntry, hostname: string
       const action = /^(cho phép|accept)$/iu.test(decision) ? 'accept' : 'deny';
       const nat = /^(bật|enable)$/iu.test(translation) ? 'enable' : 'disable';
       if (!integerInRange(id, 1, 65535) || !validName(name) || policies.some(p => p.id === id || p.name.toLowerCase() === name.toLowerCase()) || (action === 'deny' && nat === 'enable')) fail(line, 'ID, tên, action hoặc NAT của policy không hợp lệ.');
-      policies.push({ id, name, from, to, src, dst, service: service.toUpperCase(), action, nat, source });
+      policies.push({ id, name, from, to, src, dst, service: service.toUpperCase() as Policy['service'], action, nat, source });
     } else fail(line, 'Yêu cầu chưa được ánh xạ. Dùng mẫu Route và policy, mỗi dòng một đối tượng. Toàn bộ gói đang chờ.');
   }
-  if (!sdwan && !routes.length && !addresses.size && !policies.length) throw new Error('Chưa có route, address hoặc policy trong yêu cầu.');
+  if (!topologyInterfaces && !sdwan && !routes.length && !addresses.size && !policies.length) throw new Error('Chưa có route, address hoặc policy trong yêu cầu.');
   if (topologyInterfaces && links.size !== topologyInterfaces.size) throw new Error('Cần toàn bộ interface có CIDR trong topology để đối chiếu đường đi.');
   for (const r of routes) {
     if (sdwan && (Number(r.id) === sdwan.routeId || r.cidr.first === 0 && r.cidr.last === 2 ** 32 - 1)) {
@@ -117,7 +117,7 @@ export function compileFortiServices(entry: DeviceCatalogEntry, hostname: string
   }
   const table = forwardingSegments([
     ...[...links].map(([port, { ip }]) => ({ first: ip.first, last: ip.last, port, kind: 'connected' as const, label: 'connected ' + port })),
-    ...routes.map(r => ({ ...r.cidr, port: r.port, kind: 'static' as const, label: 'route ' + r.id })),
+    ...routes.map(r => ({ ...r.cidr, port: r.port, gateway: r.gateway, kind: 'static' as const, label: 'route ' + r.id })),
     // The topology compiler has already rendered and validated the two real WAN next hops.
     ...(sdwan ? [{ first: 0, last: 2 ** 32 - 1, port: sdwan.zone, kind: 'static' as const, label: 'default route ' + sdwan.routeId }] : []),
   ]);
@@ -156,6 +156,12 @@ export function compileFortiServices(entry: DeviceCatalogEntry, hostname: string
   return {
     title: 'Route và firewall policy · ' + hostname,
     summary: 'Đã kiểm tra ' + routes.length + ' static route, ' + addresses.size + ' address và ' + policies.length + ' policy. Các dòng Interface là điều kiện hiện trạng cần đối chiếu trước khi áp dụng.',
+    forwarding: {
+      table,
+      interfaces: new Map([...links].map(([port, { ip }]) => [port, ip])),
+      policies: policies.map(({ id, name, from, to, service, action, nat, src, dst }) => ({ id, name, from, to, service, action, nat,
+        source: addresses.get(src)!.cidr, destination: addresses.get(dst)!.cidr })),
+    },
     files: [
       { name: '00-Precheck.md', text: ['# ' + hostname + ' · FortiOS ' + entry.version + ' build ' + entry.build, deployment, ...primaryCheck,
         'Xác nhận VDOM root, VRF 0, chế độ NAT/route và central NAT tắt. Đối chiếu connected route sau khi nạp interfaces và xác nhận các route hiện hữu. Dừng nếu có PBR, SD-WAN hay route hiện hữu tác động tới luồng. Sao lưu cấu hình.',

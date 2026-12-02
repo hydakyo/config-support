@@ -382,8 +382,8 @@ export function runLocalWorkOrder(input: string, attachments: readonly Assistant
     if (!['greenfield', 'thiet bi moi'].includes(order.mode) || baselines.length) throw Error('Dùng dòng đầu “Thiết bị mới MODEL FortiOS VERSION hostname NAME” để tạo riêng gói route và policy.');
     const serviceOrder = ['Thiết bị mới ' + entry.model + ' ' + entry.version + ' build ' + entry.build + (entry.hardwareRevision ? ' ' + entry.hardwareRevision : '') + ' hostname ' + device.hostname, target].join('\n');
     try {
-      const result = isFortiWanIntent(target) ? compileFortiWan(entry, device.hostname, target) : compileFortiServices(entry, device.hostname, target);
-      return { ...result, serviceOrder };
+      const { title, summary, files } = isFortiWanIntent(target) ? compileFortiWan(entry, device.hostname, target) : compileFortiServices(entry, device.hostname, target);
+      return { title, summary, files, serviceOrder };
     } catch (error) {
       if (!(error instanceof ForwardingConflict)) throw error;
       return { title: 'Đối chiếu route và policy · ' + device.hostname, summary: error.message, files: [], serviceOrder };

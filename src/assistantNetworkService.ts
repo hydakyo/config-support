@@ -6,9 +6,17 @@ import { portNameMap } from './portRange.ts';
 import { parseCidr } from './validator.ts';
 import { readBranchCli, requireBranchFields } from './assistantServiceReadback.ts';
 
+export interface NetworkTrafficDesign {
+  hosts: string[];
+  vlans: { id: number; label: string; port: string; parent?: string }[];
+  forwarding: ReturnType<typeof compileFortiServices>['forwarding'];
+  sdwan?: { zone: string; probes: string[]; members: { port: string; cidr: string; gateway: string }[] };
+}
+
 // Work only with gateway addresses in the validated topology. A switch SVI or a
 // second router in the same subnet does not prove the actual gateway of an endpoint.
-export function compileNetworkServices(intent: NetworkIntent, device: DeviceCatalogEntry, project: ProjectInput, interfaceCli: string, primaryHost?: string) {
+export function compileNetworkServices(intent: NetworkIntent, device: DeviceCatalogEntry, project: ProjectInput, interfaceCli: string,
+  primaryHost?: string, inspectTraffic = false) {
   const host = project.device.hostname;
   const requests = intent.services?.filter(item => item.firewall === host) ?? [];
   const routes = intent.staticRoutes?.filter(item => item.host === host) ?? [];
@@ -16,7 +24,8 @@ export function compileNetworkServices(intent: NetworkIntent, device: DeviceCata
   const uplinks = intent.uplinks?.filter(item => item.host === host) ?? [];
   const [sdwan, duplicate] = intent.sdwan?.filter(item => item.host === host) ?? [];
   if (duplicate) throw Error(`Khai báo một zone SD-WAN chính/dự phòng trên ${host}.`);
-  if (!requests.length && !routes.length && !egress.length && !sdwan && !uplinks.some(item => item.gateway)) return;
+  const hasServices = Boolean(requests.length || routes.length || egress.length || sdwan || uplinks.some(item => item.gateway));
+  if (!hasServices && !inspectTraffic) return;
   const exportedInterfaces = readBranchCli(interfaceCli);
   const interfaces = new Map<string, string>();
   for (const row of project.physical) if (row.cidr) interfaces.set(row.port, row.cidr);
@@ -37,7 +46,7 @@ export function compileNetworkServices(intent: NetworkIntent, device: DeviceCata
       ip: ip.address + ' ' + ip.mask, mode: 'static',
       ...(tagged && { type: 'vlan', interface: '"' + tagged.parent + '"', vlanid: String(a.vlan) }),
     });
-    return { ...a, name, ip };
+    return { ...a, name, ip, parent: tagged?.parent };
   });
   const lines = [...interfaces].map(([name, cidr]) => 'Interface ' + name + ' ' + cidr);
   const checks: string[] = [];
@@ -154,6 +163,15 @@ export function compileNetworkServices(intent: NetworkIntent, device: DeviceCata
   if ((exported.get('firewall policy')?.size ?? 0) !== requests.length + egress.length || (exported.get('router static')?.size ?? 0) !== routes.length)
     throw Error('Danh sách route hoặc policy trong CLI xuất khác thiết kế.');
   for (const fact of expected) requireBranchFields(exported, fact.table, fact.object, fact.fields);
+  const traffic: NetworkTrafficDesign | undefined = inspectTraffic ? {
+    hosts: cluster ? [cluster.a, cluster.b] : [host],
+    vlans: gateways.map(gateway => ({ id: gateway.vlan, label: intent.vlans.find(vlan => vlan.id === gateway.vlan)!.name,
+      port: gateway.name, parent: gateway.parent })),
+    forwarding: result.forwarding,
+    ...(sdwan && { sdwan: { zone: sdwan.zone, probes: sdwan.probes,
+      members: sdwanUplinks.map(wan => ({ port: wan!.port, cidr: wan!.cidr, gateway: wan!.gateway! })) } }),
+  } : undefined;
+  if (!hasServices) return { files: [], checks, traffic };
   const directory = cluster ? `clusters/${cluster.a}--${cluster.b}/${primaryHost ? 'primary-' + primaryHost + '/' : ''}service/`
     : 'devices/' + host + '/service/';
   const files: ExportFile[] = result.files.map(f => {
@@ -166,5 +184,5 @@ export function compileNetworkServices(intent: NetworkIntent, device: DeviceCata
       ...(cluster && cli && { detail: primaryHost ? `Dùng một lần trên Primary ${primaryHost} sau khi nạp interfaces và hoàn tất precheck.`
         : `Cấu hình dịch vụ dùng chung của ${cluster.a}/${cluster.b}. Nạp trên Primary sau khi xác minh và áp dụng interfaces.` }) };
   });
-  return { files, checks };
+  return { files, checks, traffic };
 }

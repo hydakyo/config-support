@@ -6,6 +6,8 @@ import { createServer } from 'node:http';
 import { access, readFile } from 'node:fs/promises';
 import { chromium } from 'playwright-core';
 import { strFromU8, unzipSync } from 'fflate';
+import { branchVerificationTranscript } from '../tests/fixtures/fortiBranchVerification.ts';
+import { catalystBranchTopology, catalystBranchTranscript } from '../tests/fixtures/catalystBranchVerification.ts';
 
 let browser, server, url;
 
@@ -683,6 +685,10 @@ async function checkFgcpBranch(t, useSdwan) {
     assert.match(policyPreview, /edit 70[\s\S]*set sdwan-zone "INTERNET"[\s\S]*set subnet 198\.18\.2\.21 255\.255\.255\.255[\s\S]*edit 77[\s\S]*set dstintf "INTERNET"[\s\S]*set nat enable/);
     await serviceBlock.getByRole('button', { name: 'Sao chép CLI', exact: true }).click();
     assert.equal((await page.evaluate(() => navigator.clipboard.readText())).replace(/\r\n/g, '\n').trim(), policyPreview.trim());
+    const flow = await app.send('Kiểm tra HTTPS từ VLAN USERS tới 198.18.2.21 qua FW-B');
+    assert.match(flow, /qua FW-A\/FW-B[\s\S]*tagged trên FABRIC[\s\S]*default route 70[\s\S]*Cho phép theo policy 77/);
+    assert.match(flow, /port19 qua 203\.0\.113\.1 · SNAT 203\.0\.113\.2[\s\S]*port20 qua 198\.18\.1\.1 · SNAT 198\.18\.1\.2/);
+    assert.equal(await serviceBlock.locator('pre').innerText(), policyPreview);
   } else {
     assert.match(policyPreview, /set gateway 203\.0\.113\.3/);
     assert.match(policyPreview, /edit 77[\s\S]*set dstintf "port19"[\s\S]*set nat enable/);
@@ -747,6 +753,41 @@ async function checkFgcpBranch(t, useSdwan) {
   assert.match(finished[cluster + 'primary-FW-B/service/06-Rollback.md'], useSdwan ? /delete 77[\s\S]*delete 70[\s\S]*delete "WAN-PING"[\s\S]*delete "INTERNET"/ : /delete 77[\s\S]*delete 1/);
   assert.match(finished['devices/CORE-A/02-interfaces.cli'], /switchport trunk native vlan 90/);
   assert.deepEqual(Object.keys(finished).filter(name => name.endsWith('-services.cli')), [cluster + 'primary-FW-B/service/FW-B-services.cli']);
+  if (useSdwan) {
+    await command('Đối chiếu sau triển khai FW-B');
+    const commands = (await page.locator('[data-cli-file="console-readonly.txt"] pre').innerText()).trim().split('\n');
+    assert.deepEqual(commands.slice(0, 2), ['get system status', 'get system ha status']);
+    const services = finished[cluster + 'primary-FW-B/service/FW-B-services.cli'];
+    const fullTable = (table, status, extra = '') => {
+      const body = services.match(new RegExp(`^config ${table}\\n[\\s\\S]*?^end$`, 'm'))[0];
+      return status ? body.replace(/^(    edit [^\r\n]+)$/gm, `$1\n        set status ${status}${extra}`) : body;
+    };
+    const prefix = transcript.split('\n' + prompt + ' show system interface')[0];
+    const capture = prefix + '\n' + branchVerificationTranscript(commands.slice(2), {
+      'show full-configuration system interface': finished[cluster + 'primary-FW-B/02-interfaces.cli']
+        .replace(/^(    edit [^\r\n]+)$/gm, '$1\n        set status up\n        set vrf 0'),
+      'show full-configuration system sdwan': fullTable('system sdwan'),
+      'show full-configuration router static': fullTable('router static', 'enable'),
+      'show full-configuration firewall address': fullTable('firewall address'),
+      'show full-configuration firewall policy': fullTable('firewall policy', 'enable', '\n        set ippool disable'),
+    }, 'FW-B');
+    const field = page.getByLabel('Dán kết quả console');
+    await field.fill(capture.replaceAll('in-sync', 'out-of-sync'));
+    await page.getByRole('button', { name: 'Đọc kết quả', exact: true }).click();
+    assert.match(await page.locator('.assistant-capture-heading + [role="alert"]').innerText(), /đồng bộ|sync/i);
+    await field.fill(capture);
+    await page.getByRole('button', { name: 'Đọc kết quả', exact: true }).click();
+    await page.locator('.assistant-message--assistant').last().filter({ hasText: /Đối chiếu sau triển khai · FW-B/ }).waitFor();
+    assert.match(await page.locator('.assistant-message--assistant').last().innerText(), /Thiết kế [a-f\d]{12} · \d+ trường khớp\.[\s\S]*port19 alive, port20 alive/);
+    assert.deepEqual(await app.currentZip(), finished);
+    await command('Đối chiếu sau triển khai FW-B');
+    await field.fill(capture.replace('set nat enable', 'set nat disable'));
+    await page.getByRole('button', { name: 'Đọc kết quả', exact: true }).click();
+    await page.locator('.assistant-message--assistant').last().filter({ hasText: /1 trường đủ dữ liệu/ }).waitFor();
+    assert.match(await app.send('Tạo CLI sửa phần lệch trên FW-B'), /Gói sửa FW-B · 1 trường/);
+    assert.equal((await page.locator('[data-cli-file="01-sua-lech.cli"] pre').innerText()).trim(), 'config firewall policy\n    edit 77\n        set nat enable\n    next\nend');
+    await page.getByRole('button', { name: 'Xem gói thiết kế' }).click();
+  }
   await paste('FW-B', transcript.replaceAll('in-sync', 'out-of-sync'));
   assert.deepEqual(await app.currentZip(), {});
   await command('Xuất ZIP');
@@ -769,6 +810,147 @@ const sdwanEditingPlanning = project => [
   'SD-WAN FW-A INTERNET port19,port20 203.0.113.10,203.0.113.11 70',
   'Egress FW-A 77 20 HTTPS 198.18.3.20/32 INTERNET accept on',
 ].join('\n');
+
+test('C13 | Traffic inquiry | Ask about a live preview, resume clarification and retain export and editing', async t => {
+  const app = await session(t);
+  await app.send(sdwanEditingPlanning('LOCAL-TRAFFIC-C13'));
+  const original = await app.currentZip();
+  const name = 'devices/FW-A/service/FW-A-services.cli';
+  assert.match(original[name], /set dstintf "INTERNET"/);
+  assert.match(await app.send('HTTPS từ VLAN USERS đến 198.18.3.20 đi qua đâu?'), /zone INTERNET[\s\S]*Cho phép theo policy 77/);
+  assert.match(await app.send('Kiểm tra đường đi từ VLAN 20 tới 198.18.3.20'), /dùng dịch vụ nào/);
+  await app.page.reload();
+  assert.match(await app.send('HTTP'), /implicit deny/);
+  assert.deepEqual(await app.currentZip(), original);
+  await app.send('Đổi đích policy 77 trên FW-A thành 198.18.3.21');
+  assert.match(await app.send('Kiểm tra HTTPS từ VLAN 20 tới 198.18.3.20'), /implicit deny/);
+  assert.match(await app.send('Kiểm tra HTTPS từ VLAN 20 tới 198.18.3.21'), /Cho phép theo policy 77/);
+  assert.match((await app.currentZip())[name], /set subnet 198\.18\.3\.21 255\.255\.255\.255/);
+  assert.equal(app.calls(), 0);
+});
+
+test('C14 | Conversational traffic | Interpret reordered wording, remember the flow and compare a failed WAN', async t => {
+  const question = '198.18.3.20 có nhận HTTPS từ VLAN USERS qua FW-A được không?';
+  const proposal = { kind: 'flow', source: 'từ VLAN USERS', destination: '198.18.3.20', service: 'HTTPS', firewall: 'qua FW-A' };
+  const app = await session(t, [proposal, { ...proposal, destination: '198.18.3.29' }]);
+  const requests = [];
+  app.page.on('request', request => {
+    if (request.url().endsWith('/api/assistant/turn')) requests.push(JSON.parse(request.postData()));
+  });
+  await app.send(sdwanEditingPlanning('LOCAL-CONVERSATIONAL-TRAFFIC'));
+  const original = await app.currentZip();
+  assert.match(await app.send(question), /zone INTERNET[\s\S]*Cho phép theo policy 77/);
+  await app.page.reload();
+  assert.match(await app.send('Nếu đường chính mất thì sao?'), /port19 mất khả dụng[\s\S]*Phiên mới · port20 qua 198\.18\.1\.1 · SNAT 198\.18\.1\.2/);
+  assert.match(await app.send('DNS thì sao?'), /DNS · VLAN 20 USERS[\s\S]*port19 mất khả dụng[\s\S]*implicit deny/);
+  assert.match(await app.send(question), /chưa khớp/);
+  assert.deepEqual(await app.currentZip(), original);
+  assert.deepEqual(requests, Array.from({ length: 2 }, () => ({ messages: [{ role: 'user', content: question }], context: { trafficQuery: true } })));
+});
+
+test('C15 | Branch postcheck | Read the correct console, retain evidence summary and keep the design ZIP intact', async t => {
+  const app = await session(t);
+  await app.send(sdwanEditingPlanning('LOCAL-POSTCHECK-C15'));
+  const original = await app.currentZip();
+  const page = app.page;
+  await page.getByLabel('Mô tả thiết kế mạng').fill('Đối chiếu sau triển khai FW-A');
+  await page.getByRole('button', { name: 'Tạo / cập nhật CLI', exact: true }).click();
+  const preview = page.locator('[data-cli-file="console-readonly.txt"] pre');
+  const commands = (await preview.innerText()).trim().split('\n');
+  assert.equal(commands[0], 'get system status');
+  assert.ok(commands.includes('show full-configuration firewall policy'));
+  const consoleInput = page.getByLabel('Dán kết quả console');
+  await consoleInput.fill(branchVerificationTranscript(commands, {}, 'FW-B'));
+  await page.getByRole('button', { name: 'Đọc kết quả', exact: true }).click();
+  assert.match(await page.locator('.assistant-capture-heading + [role="alert"]').innerText(), /cùng console FW-A/);
+  const evidence = branchVerificationTranscript(commands).replace('set nat enable', 'set nat disable')
+    .replace('Seq(1 port19): state(alive)', 'Seq(1 port19): state(dead)');
+  await consoleInput.fill(evidence);
+  await page.getByRole('button', { name: 'Đọc kết quả', exact: true }).click();
+  const latest = page.locator('.assistant-message--assistant').last();
+  await latest.filter({ hasText: /Đối chiếu sau triển khai · FW-A/ }).waitFor();
+  assert.match(await latest.innerText(), /firewall policy \/ 77 · nat · Thiết kế enable · Đọc được disable[\s\S]*port19 dead, port20 alive/);
+  assert.doesNotMatch(await page.locator('.assistant-chat-scroll').innerText(), /FG201GLAB|Temporary fixture comment|Seq\(1 port19\)/);
+  assert.deepEqual(await app.currentZip(), original);
+  await page.reload();
+  await page.locator('.assistant-message--assistant').last().filter({ hasText: /port19 dead, port20 alive/ }).waitFor();
+  assert.deepEqual(await app.currentZip(), original);
+  assert.equal(app.calls(), 0);
+});
+
+test('C16 | Branch repair | Generate, preview and export the exact changes and inverse from a saved postcheck', async t => {
+  const app = await session(t);
+  await app.send(sdwanEditingPlanning('LOCAL-REPAIR-C16'));
+  const original = await app.currentZip();
+  const page = app.page;
+  await page.getByLabel('Mô tả thiết kế mạng').fill('Đối chiếu sau triển khai FW-A');
+  await page.getByRole('button', { name: 'Tạo / cập nhật CLI', exact: true }).click();
+  const commands = (await page.locator('[data-cli-file="console-readonly.txt"] pre').innerText()).trim().split('\n');
+  const captured = branchVerificationTranscript(commands).replace('set gateway 203.0.113.1', 'set gateway 203.0.113.3')
+    .replace('set nat enable', 'set nat disable').replace('set priority-members 1 2', 'set priority-members 2 1');
+  await page.getByLabel('Dán kết quả console').fill(captured);
+  await page.getByRole('button', { name: 'Đọc kết quả', exact: true }).click();
+  await page.locator('.assistant-message--assistant').last().filter({ hasText: /3 trường đủ dữ liệu/ }).waitFor();
+  await page.reload();
+  assert.match(await app.send('Tạo CLI sửa phần lệch vừa đọc'), /Gói sửa FW-A · 3 trường/);
+  const apply = await page.locator('[data-cli-file="01-sua-lech.cli"] pre').innerText();
+  assert.match(apply, /set gateway 203\.0\.113\.1[\s\S]*set priority-members 1 2[\s\S]*set nat enable/);
+  await page.getByLabel('Phần cấu hình', { exact: true }).selectOption('02-rollback.cli');
+  const rollback = await page.locator('[data-cli-file="02-rollback.cli"] pre').innerText();
+  assert.match(rollback, /set nat disable[\s\S]*set priority-members 2 1[\s\S]*set gateway 203\.0\.113\.3/);
+  const download = page.waitForEvent('download');
+  await page.getByRole('button', { name: 'Tải gói sửa ZIP', exact: true }).click();
+  const received = await download;
+  assert.equal(received.suggestedFilename(), 'FW-A-repair.zip');
+  const zip = unzipSync(await readFile(await received.path()));
+  assert.equal(strFromU8(zip['01-sua-lech.cli']).trim(), apply.trim());
+  assert.equal(strFromU8(zip['02-rollback.cli']).trim(), rollback.trim());
+  assert.equal(strFromU8(zip['00-doi-chieu-truoc-khi-nap.txt']).trim(), commands.join('\n'));
+  assert.match(strFromU8(zip['review.md']), /serial FG201GLAB0000001/);
+  await page.getByRole('button', { name: 'Xem gói thiết kế' }).click();
+  assert.deepEqual(await app.currentZip(), original);
+  await app.send('Đổi đích policy 77 trên FW-A thành 198.18.3.21');
+  assert.match(await app.send('Tạo CLI sửa phần lệch vừa đọc'), /Đọc hậu kiểm/);
+  assert.equal(await page.getByRole('button', { name: 'Tải gói sửa ZIP' }).count(), 0);
+  assert.equal(app.calls(), 0);
+});
+
+test('C17 | Catalyst postcheck | Verify a C1000 branch and repair access and allowed VLANs on the correct logical port', async t => {
+  const app = await session(t);
+  await app.send(catalystBranchTopology);
+  await app.send('Tôi đã đối chiếu điều kiện topology');
+  const original = await app.currentZip();
+  assert.match(original['devices/ACCESS-A/02-interfaces.cli'], /interface Port-channel5[\s\S]*switchport trunk allowed vlan 20,90,99/);
+  const page = app.page;
+  await page.getByLabel('Mô tả thiết kế mạng').fill('Đối chiếu sau triển khai ACCESS-A');
+  await page.getByRole('button', { name: 'Tạo / cập nhật CLI', exact: true }).click();
+  const commands = (await page.locator('[data-cli-file="console-readonly.txt"] pre').innerText()).trim().split('\n');
+  assert.ok(commands.includes('show interfaces switchport'));
+  assert.ok(commands.includes('show lacp internal'));
+  const consoleInput = page.getByLabel('Dán kết quả console');
+  const captured = catalystBranchTranscript(commands, 'ACCESS-A', { access: '30', allowed: '20,90' });
+  await consoleInput.fill(captured.replaceAll('ACCESS-A#', 'OTHER-A#'));
+  await page.getByRole('button', { name: 'Đọc kết quả', exact: true }).click();
+  assert.match(await page.locator('.assistant-capture-heading + [role="alert"]').innerText(), /đúng console ACCESS-A/);
+  await consoleInput.fill(captured);
+  await page.getByRole('button', { name: 'Đọc kết quả', exact: true }).click();
+  const report = page.locator('.assistant-message--assistant').last().filter({ hasText: /2 trường đủ dữ liệu/ });
+  assert.match(await report.innerText(), /Port-channel5 · in use · 2\/2 member bundled/);
+  await page.reload();
+  assert.match(await app.send('Tạo CLI sửa phần lệch vừa đọc'), /Gói sửa ACCESS-A · 2 trường/);
+  const expected = 'configure terminal\ninterface Gi1/0/1\n switchport access vlan 20\n exit\ninterface Port-channel5\n switchport trunk allowed vlan 20,90,99\n exit\nend';
+  assert.equal((await page.locator('[data-cli-file="01-sua-lech.cli"] pre').innerText()).trim(), expected);
+  const download = page.waitForEvent('download');
+  await page.getByRole('button', { name: 'Tải gói sửa ZIP', exact: true }).click();
+  const received = await download;
+  assert.equal(received.suggestedFilename(), 'ACCESS-A-repair.zip');
+  const zip = unzipSync(await readFile(await received.path()));
+  assert.equal(strFromU8(zip['01-sua-lech.cli']).trim(), expected);
+  assert.match(strFromU8(zip['02-rollback.cli']), /interface Port-channel5\n switchport trunk allowed vlan 20,90\n[\s\S]*interface Gi1\/0\/1\n switchport access vlan 30/);
+  await page.getByRole('button', { name: 'Xem gói thiết kế' }).click();
+  assert.deepEqual(await app.currentZip(), original);
+  assert.equal(app.calls(), 0);
+});
 
 test('C10 | SD-WAN edits | Hosted interpretation and short replies update the selected WAN, probes and zone after reload', async t => {
   const evidence = ['Đổi gateway WAN dự phòng', 'Đổi đích ping SD-WAN', 'Đặt port20 làm đường chính SD-WAN', 'Đổi tên zone SD-WAN thành EDGE-INET'];

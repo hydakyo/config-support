@@ -4,7 +4,7 @@ import assistantWorker from '../src/assistantWorker.ts';
 import { readAssistantPlan } from '../src/assistantPlanValidation.ts';
 import { applyAssistantWorkspacePatch } from '../src/assistantPatch.ts';
 import { evaluateWorkspace } from '../src/evaluateWorkspace.ts';
-import { assistantResponseSchema } from '../src/assistantContract.ts';
+import { assistantResponseSchema, assistantTrafficResponseSchema } from '../src/assistantContract.ts';
 import { encodeAssistantTurn, assistantTurnLimits } from '../src/assistantTurn.ts';
 
 function urlsafe(bytes: Uint8Array) {
@@ -232,6 +232,25 @@ test('authorized assistant turn validates Cloudflare Access JWT and uses statele
     assert.deepEqual(retryInput.slice(1), [{ role: 'user', content: edit.source }]);
     providerSequence = [editOutput];
     assert.equal((await send(edit.source)).status, 502, 'edit quotes require an existing topology amendment');
+
+    const trafficQuestion = '198.18.3.20 có nhận HTTPS từ VLAN USERS qua FW-B được không?';
+    const trafficPlan = { kind: 'flow', source: 'từ VLAN USERS', destination: '198.18.3.20', service: 'HTTPS', firewall: 'qua FW-B' };
+    const trafficContext = { trafficQuery: true, topologyContext: { draft: 'LOCAL-TRAFFIC-DRAFT' }, currentCli: 'LOCAL-CLI' };
+    providerSequence = [{ status: 'completed', output: [message(JSON.stringify(trafficPlan))] }];
+    const traffic = await send(trafficQuestion, trafficContext, [{ role: 'user', content: 'LOCAL-TRAFFIC-HISTORY' }]);
+    assert.equal(traffic.status, 200);
+    assert.deepEqual(await traffic.json(), { plan: trafficPlan });
+    assert.deepEqual(providerBody?.input, [{ role: 'user', content: trafficQuestion }]);
+    assert.equal(providerBody?.model, 'deepseek-flash');
+    assert.equal(providerBody?.store, false);
+    assert.deepEqual(providerBody?.tools, []);
+    assert.equal(providerBody?.tool_choice, 'none');
+    assert.deepEqual(providerBody?.text, { format: { type: 'json_schema', name: 'network_traffic_query', schema: assistantTrafficResponseSchema } });
+    providerSequence = [{ status: 'completed', output: [message(JSON.stringify({ ...trafficPlan, workspacePatch: {} }))] }];
+    assert.equal((await send(trafficQuestion, trafficContext)).status, 502);
+    const beforePrivateTraffic = providerCalls;
+    assert.equal((await send('Kiểm tra luồng, api-key: test-traffic-secret', trafficContext)).status, 400);
+    assert.equal(providerCalls, beforePrivateTraffic);
 
     const catalogCall = (call_id: string, name = 'lookup_device_catalog') => ({ type: 'function_call', status: 'completed', call_id, name,
       arguments: { model: 'N9K-C93180YC-FX3', version: '10.4(8)M', topology: 'nexus-vpc', port: 'Ethernet1/49' } });

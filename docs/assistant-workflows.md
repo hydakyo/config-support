@@ -167,6 +167,34 @@ Nếu còn thiếu gateway, trả lời bằng IPv4 của đúng cổng được
 
 Trong bảng Topology, các bản ghi tương ứng có dạng `WAN FW-A port19 203.0.113.2/29 gateway 203.0.113.1`, `SD-WAN FW-A INTERNET port19,port20 203.0.113.10,203.0.113.11 70` và `Egress FW-A 77 20 HTTPS 198.18.2.20/32 INTERNET accept on`.
 
+### Hỏi đường đi của lưu lượng
+
+Trong cuộc trò chuyện có topology FortiGate hoặc gói route và policy, nhắn **“Kiểm tra HTTPS từ VLAN USERS tới 198.18.2.20 qua FW-B”**. Dùng ID, tên VLAN hoặc IPv4 nguồn. Với gói standalone khai báo interface bằng CIDR, dùng IPv4 nguồn. Nếu một nguồn khớp nhiều firewall hoặc còn thiếu dịch vụ, trả lời ngắn bằng hostname hoặc `HTTPS`, `HTTP`, `DNS`, `PING`, `SSH`.
+
+Assistant đối chiếu interface, prefix cụ thể nhất và policy khớp đầu tiên theo thứ tự CLI đã sinh. Kết quả phân biệt chặn theo policy, implicit deny, thiếu route, lưu lượng cùng subnet và đích là IP của firewall. Khi chọn zone SD-WAN, câu trả lời ghi thứ tự WAN, next-hop và IP SNAT dự kiến của từng member. [Fortinet · Route lookup](https://docs.fortinet.com/document/fortigate/7.6.6/administration-guide/139692/routing-concepts) · [Fortinet · Firewall policy](https://docs.fortinet.com/document/fortigate/7.6.6/administration-guide/656084/firewall-policy) · [Fortinet · SD-WAN routing logic](https://docs.fortinet.com/document/fortigate/7.6.0/sd-wan-deployment-for-mssps/511005/sd-wan-routing-logic)
+
+Luồng phân tích chạy tại trình duyệt trên thiết kế IPv4 của FortiGate vật lý chạy 7.6.7 build 3704. Với HA, dùng hostname bất kỳ trong cặp để xem cấu hình dùng chung ngay từ preview. Điều kiện xuất ZIP vẫn theo bằng chứng Primary đã ghi trong cuộc trò chuyện.
+
+Trên bản trực tuyến, có thể đưa đích lên đầu câu, ví dụ **“198.18.2.20 có nhận HTTPS từ VLAN USERS qua FW-B được không?”**. Khi cần DeepSeek diễn giải, máy chủ chỉ gửi câu vừa nhập để trích cụm nguồn, đích, dịch vụ và hostname. Trình duyệt tra thiết kế đã mở và đối chiếu các cụm với câu gốc trước khi trả kết quả. [DeepSeek · Responses API](https://api-docs.deepseek.com/api/create-response/)
+
+Sau khi kiểm tra một luồng, nhắn **“Nếu đường chính mất thì sao?”**, **“Nếu port20 down thì sao?”** hoặc **“DNS thì sao?”** để so sánh trên cùng luồng. Kịch bản SD-WAN tính đường đi và SNAT cho phiên mới khi member còn lại có route và vượt health-check. Dùng **“Nếu hệ thống trở lại bình thường thì sao?”** để xem lại thiết kế ở trạng thái hai đường khả dụng. Câu hỏi nối tiếp dùng lại luồng đã xem khi mở lại cuộc trò chuyện. [Fortinet · Manual và health-check](https://community.fortinet.com/fortigate-3/technical-tip-sd-wan-rule-in-manual-mode-and-performance-sla-114333)
+
+### Đối chiếu FortiGate sau triển khai
+
+Trong cuộc trò chuyện có topology, nhắn **“Đối chiếu sau triển khai FW-A”**. Sao chép nhóm lệnh chỉ đọc ở khung CLI. Dán kết quả từ prompt đầu đến prompt cuối trong cùng console và bấm **Đọc kết quả**. Với FGCP, dùng hostname của Primary hiện tại. Assistant đối chiếu model, build, VDOM, định danh cụm và trạng thái đồng bộ trước khi đọc cấu hình dùng chung.
+
+Báo cáo gắn mã nhận diện với CLI interfaces và dịch vụ của gói đang mở. Assistant so các trường đã thiết kế, thứ tự policy, SNAT và các mục route, policy hoặc PBR phát sinh. Khi gói có SD-WAN, báo cáo ghi trạng thái `alive`, `dead` hoặc `TBD` theo output health-check của từng member. Kết quả thiết bị được xử lý trong trình duyệt và chỉ lưu phần tóm tắt trong chat. [Fortinet · Show full-configuration](https://community.fortinet.com/fortigate-3/technical-tip-explaining-the-difference-between-show-and-show-full-configuration-in-fortigate-178510) · [Fortinet · SD-WAN diagnose](https://docs.fortinet.com/document/fortigate/7.6.7/administration-guide/818746/sd-wan-related-diagnose-commands)
+
+Sau khi có kết quả, nhắn **“Tạo CLI sửa phần lệch vừa đọc”** để xem CLI và rollback của đúng firewall. Gói sửa áp dụng cho next-hop cùng subnet, thứ tự của hai member đã có, đích ping, NAT của policy đã đối chiếu chế độ IP pool và chế độ log. Khi còn lệch interface, phạm vi policy, thứ tự policy hoặc có route hay PBR ngoài thiết kế, Assistant yêu cầu rà các mục đó trước khi tạo gói sửa.
+
+Chọn **Tải gói sửa ZIP** để lấy CLI, rollback, nhóm lệnh đọc lại và bảng giá trị trước, sau. Rollback lấy đúng giá trị đã đọc từ console. Chọn **Xem gói thiết kế** để quay lại cấu hình đầy đủ. Khi sửa thiết kế hoặc đọc console mới, dùng kết quả hậu kiểm tương ứng với phiên bản đang mở. [Fortinet · Firewall policy](https://docs.fortinet.com/document/fortigate/7.6.1/cli-reference/333889629) · [Fortinet · SD-WAN](https://docs.fortinet.com/document/fortigate/7.6.6/cli-reference/838040159/config-system-sdwan)
+
+### Đối chiếu Catalyst sau triển khai
+
+Với Catalyst C1000, C9200 hoặc C9300 standalone trong topology, nhắn **“Đối chiếu sau triển khai ACCESS-A”**. Sao chép nhóm lệnh chỉ đọc và dán nguyên kết quả từ console của switch. Assistant đối chiếu model, firmware, VLAN active, chế độ access/trunk, native VLAN, địa chỉ IPv4 SVI và thành viên EtherChannel. Với LACP, báo cáo ghi chế độ active/passive và số member đang bundled. [Cisco · C1000 switchport](https://www.cisco.com/c/en/us/td/docs/switches/lan/catalyst1000/software/releases/15_2_7_e/command_reference/b_1527e_1000_cr/interface_and_hardware_commands.html) · [Cisco · C9300 show lacp](https://www.cisco.com/c/en/us/td/docs/switches/lan/catalyst9300/software/release/17-15/command_reference/b_1715_9300_cr/layer_2_3_commands.html)
+
+**“Tạo CLI sửa phần lệch vừa đọc”** sinh lệnh và rollback cho Access VLAN và Allowed VLAN đủ dữ kiện. Với EtherChannel, gói sửa đặt cấu hình trên Port-channel sau khi đã đối chiếu hai giá trị ở các member. Sai mode, native VLAN, sai thành viên hoặc thay đổi có thể bỏ VLAN đang có SVI IPv4 khỏi trunk cần được rà trước khi sinh CLI. [Cisco · C1000 VLAN trunks](https://www.cisco.com/c/en/us/td/docs/switches/lan/catalyst1000/software/releases/15_2_7_e/configuration_guides/vlan/b_1527e_vlan_c1000_cg/configuring_vlan_trunks.html) · [Cisco · C9200 EtherChannels](https://www.cisco.com/c/en/us/td/docs/switches/lan/catalyst9200/software/release/17-15/configuration_guide/lyr2/b_1715_lyr2_9200_cg/configuring_etherchannels.html)
+
 ### Sửa nhiều mục của topology trong một lượt
 
 Khi thiết kế đang có policy 77 trên FW-A, có thể nhắn các thao tác trong cùng một tin nhắn.

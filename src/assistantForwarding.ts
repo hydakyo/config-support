@@ -9,6 +9,7 @@ export interface ForwardingRoute extends Ipv4Range {
   kind: 'connected' | 'static';
   port: string;
   label: string;
+  gateway?: string;
 }
 
 interface ForwardingSegment extends Ipv4Range {
@@ -18,7 +19,7 @@ interface ForwardingSegment extends Ipv4Range {
 // Only fully parsed work orders may be retained for a scoped conversational repair.
 export class ForwardingConflict extends Error {}
 
-function ipv4Text(ip: number) {
+export function ipv4Text(ip: number) {
   return [24, 16, 8, 0].map(shift => (ip >>> shift) & 255).join('.');
 }
 

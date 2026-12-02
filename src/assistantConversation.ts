@@ -78,7 +78,7 @@ export function assistantJobBoundary(turns: readonly string[], current?: DeviceI
 
 export function pendingAssistantMessages(messages: readonly AssistantMessage[], pendingFrom?: string) {
   const index = pendingFrom ? messages.findIndex(message => message.id === pendingFrom && message.role === 'user') : -1;
-  return index < 0 ? [] : messages.slice(index);
+  return index < 0 ? [] : messages.slice(index).filter(message => !message.readOnly);
 }
 
 export function assistantMessagesForTurns(messages: readonly AssistantMessage[], turns: readonly string[]) {

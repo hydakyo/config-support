@@ -10,6 +10,7 @@ export interface AssistantMessage {
   content: string;
   createdAt: number;
   localOnly?: boolean;
+  readOnly?: boolean;
 }
 
 type AssistantDeploymentKind = DeploymentInput['kind'];
@@ -50,6 +51,32 @@ export interface AssistantLinkQuotes {
   traffic: string;
   id?: string;
 }
+
+export interface AssistantTrafficPlan {
+  kind: 'flow' | 'unsupported';
+  source?: string;
+  destination?: string;
+  service?: string;
+  firewall?: string;
+}
+
+export const assistantTrafficQuestionLimit = 800;
+
+export const assistantTrafficResponseSchema = {
+  type: 'object', additionalProperties: false, required: ['kind'],
+  properties: {
+    kind: { type: 'string', enum: ['flow', 'unsupported'] },
+    source: { type: 'string' }, destination: { type: 'string' },
+    service: { type: 'string' }, firewall: { type: 'string' },
+  },
+} as const;
+
+export const assistantTrafficInstructions = [
+  'Trích dữ kiện cho câu hỏi kiểm tra một luồng IPv4 trên bản thiết kế. Chỉ trả đối tượng JSON theo schema.',
+  'Dùng kind flow và trích các cụm nguyên văn có thật trong câu vừa nhập. source là VLAN hoặc IP nguồn, destination là IPv4 máy đích, service là HTTPS, HTTP, SSH, DNS hoặc PING, firewall là hostname được hỏi nếu có.',
+  'Giữ nhãn vai trò nằm cạnh giá trị trong cùng cụm. Tách riêng các cụm, không chồng lấn. Ví dụ với “Máy chủ 198.18.3.20 có nhận HTTPS từ VLAN USERS qua FW-B được không?” dùng destination “Máy chủ 198.18.3.20”, service “HTTPS”, source “từ VLAN USERS”, firewall “qua FW-B”.',
+  'Bỏ trường còn thiếu. Nếu là câu sửa cấu hình, nhiều luồng, nhiều đích, điều kiện chưa rõ hoặc không phải câu hỏi luồng, chỉ trả kind unsupported. Không sinh CLI, không tự chọn giá trị và không kết luận lưu lượng có đi được.',
+].join('\n');
 
 export interface AssistantEditQuotes {
   source: string;

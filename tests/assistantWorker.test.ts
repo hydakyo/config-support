@@ -216,7 +216,54 @@ test('authorized assistant turn validates Cloudflare Access JWT and uses statele
     assert.doesNotMatch(JSON.stringify(amendmentInput), /LOCAL-DRAFT-ONLY|LOCAL-HISTORY-ONLY/);
     assert.deepEqual(amendmentInput.slice(1), [{ role: 'user', content: amendment }]);
     assert.deepEqual(providerBody?.tools, []);
+
+    const sanRequest = 'Tạo zoning SAN cho Brocade G610 9.2.2c1';
+    const sanContext = { sanZoning: true, currentDesign: { hostname: 'LOCAL-SAN-DRAFT' } };
+    const beforeSan = providerCalls;
+    assert.equal((await send(sanRequest + '\nSAN-A:admin> cfgactvshow', sanContext)).status, 400);
+    assert.equal(providerCalls, beforeSan);
+    const sanPlan = { ...validPlan, workspacePatch: {}, topologyPlan: { kind: 'san-zoning', evidence: [sanRequest] } };
+    providerSequence = [{ status: 'completed', output: [message(JSON.stringify(sanPlan))] }];
+    const sanResponse = await send(sanRequest, sanContext, [{ role: 'user', content: 'LOCAL-SAN-HISTORY' }]);
+    assert.equal(sanResponse.status, 200);
+    assert.deepEqual(await sanResponse.json(), { plan: sanPlan });
+    const sanInput = providerBody?.input as { role: string; content: string }[];
+    assert.deepEqual(JSON.parse(sanInput[0].content.split('\n')[1]), { sanZoning: true });
+    assert.deepEqual(sanInput.slice(1), [{ role: 'user', content: sanRequest }]);
+    assert.deepEqual(providerBody?.tools, []);
+    providerSequence = [{ status: 'completed', output: [message(JSON.stringify(validPlan))] }];
+    assert.equal((await send(sanRequest, sanContext)).status, 502, 'SAN mode only accepts literal extraction');
+
+    const panosRequest = 'Cấu hình HA Palo Alto PA-440 PAN-OS 11.2.16-h2';
+    const panosContext = { panosHa: true, currentDesign: { hostname: 'PRIVATE-PANOS-DRAFT' } };
+    const beforePanos = providerCalls;
+    assert.equal((await send(panosRequest + '\nadmin@PA-A(active)> show high-availability all', panosContext)).status, 400);
+    assert.equal(providerCalls, beforePanos);
+    const panosPlan = { ...validPlan, workspacePatch: {}, topologyPlan: { kind: 'panos-ha', evidence: [panosRequest] } };
+    providerSequence = [{ status: 'completed', output: [message(JSON.stringify(panosPlan))] }];
+    const panosResponse = await send(panosRequest, panosContext, [{ role: 'user', content: 'LOCAL-PANOS-HISTORY' }]);
+    assert.equal(panosResponse.status, 200);
+    assert.deepEqual(await panosResponse.json(), { plan: panosPlan });
+    const panosInput = providerBody?.input as { role: string; content: string }[];
+    assert.deepEqual(JSON.parse(panosInput[0].content.split('\n')[1]), { panosHa: true });
+    assert.deepEqual(panosInput.slice(1), [{ role: 'user', content: panosRequest }]);
+    assert.deepEqual(providerBody?.tools, []);
     assert.equal(providerBody?.tool_choice, 'none');
+
+    const pairRequest = 'Dựng cặp vPC N9K-C93180YC-FX3 NX-OS 10.4(8)M';
+    const pairContext = { switchPair: 'nexus-vpc', currentDesign: { hostname: 'PRIVATE-SWITCH-DRAFT' } };
+    const beforePair = providerCalls;
+    assert.equal((await send(pairRequest + '\nNX-A# show vpc brief', pairContext)).status, 400);
+    assert.equal(providerCalls, beforePair);
+    const pairPlan = { ...validPlan, workspacePatch: {}, topologyPlan: { kind: 'switch-pair', evidence: [pairRequest] } };
+    providerSequence = [{ status: 'completed', output: [message(JSON.stringify(pairPlan))] }];
+    const pairResponse = await send(pairRequest, pairContext, [{ role: 'user', content: 'LOCAL-SWITCH-HISTORY' }]);
+    assert.equal(pairResponse.status, 200);
+    assert.deepEqual(await pairResponse.json(), { plan: pairPlan });
+    const pairInput = providerBody?.input as { role: string; content: string }[];
+    assert.deepEqual(JSON.parse(pairInput[0].content.split('\n')[1]), { switchPair: 'nexus-vpc' });
+    assert.deepEqual(pairInput.slice(1), [{ role: 'user', content: pairRequest }]);
+    assert.deepEqual(providerBody?.tools, []);
 
     const edit = { source: 'Trên FW-B, gateway của WAN dự phòng đổi sang 198.18.1.3', device: 'Trên FW-B',
       field: 'gateway', object: 'WAN dự phòng', action: 'đổi', value: '198.18.1.3' };

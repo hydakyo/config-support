@@ -3,6 +3,8 @@ import type { DeploymentInput } from './deployment.ts';
 import { normalizeRequest } from './assistantIntent.ts';
 import type { DeviceCatalogEntry } from './model.ts';
 import { findAdapter } from './platforms/index.ts';
+import { isSanDevice } from './platforms/san.ts';
+import { supportsPanosHa } from './panosHa.ts';
 import { isAssistantPlatformField } from './assistantPatch.ts';
 import { routingProtocolPatterns } from './assistantRoutingFields.ts';
 import { routingAdapterIssue } from './assistantRoutingIntent.ts';
@@ -35,6 +37,10 @@ export function assistantCapabilities(entry: DeviceCatalogEntry) {
     interfaces: entry.fortios ? ['Cổng Layer 3', ...(!entry.cloudProvider ? ['VLAN', 'LACP'] : [])] :
       fields.filter(field => field.section === 'interfaces').map(field => field.label),
     workOrders: [
+      ...(topologies.some(kind => kind === 'nexus-vpc' || kind === 'aruba-vsx' || kind === 'arista-mlag')
+        ? ['Dựng cặp switch, khai báo VLAN và LACP theo node, xác minh online và xuất ZIP'] : []),
+      ...(supportsPanosHa(entry) ? ['Palo Alto HA Active/Passive, preview A/B, đối chiếu cặp và baseline theo Active'] : []),
+      ...(isSanDevice(entry) ? ['Zoning SAN mới cho một hoặc hai fabric độc lập, CLI theo fabric và hậu kiểm tại chỗ'] : []),
       ...(entry.fortios && !entry.cloudProvider && !entry.hypervisor && entry.version==='7.6.7' ? ['Chi nhánh greenfield: cổng access, trunk và policy liên VLAN theo planning', 'Static route IPv4, address, firewall policy/SNAT, SD-WAN manual, bản review IKEv2'] : []),
       ...(!routingAdapterIssue('ospf', entry) ? ['OSPFv2 cho một SVI'] : []),
       ...(!routingAdapterIssue('bgp', entry) ? ['eBGP IPv4 với một neighbor trực tiếp'] : []),

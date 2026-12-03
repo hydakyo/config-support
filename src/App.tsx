@@ -95,9 +95,10 @@ import { fortilinkSwitchPorts } from './managedFortiLink';
 import type { BaselineOverrides, DeviceCatalogEntry, DeviceInput, ExportFile, FortiEvidence, Port, ProjectInput } from './model';
 import { vpcKeepaliveCable, vpcLinkCommands, vpcSetupFiles } from './nexusVpc';
 import { panosBranchHaPorts, panosHaDefaultPriorities, panosHaLinkPair, panosHaPortLabel, panosHaProfile, panosHaSetupFiles, panosWebHaRows, usesPanosWebHa,
-  panosHaVersions, panosPlannedDataPorts, panosVmHaPreparedPorts, readPanosVmHaPair, supportsPanosHa, usesPanosVmHa } from './panosHa';
-import { panosHaObservationMaxLength, panosHaStateCommand, readPanosHaObservation } from './panosHaObservation';
-import { panosVmHaCommands, panosVmHaObservationMaxLength, panosVmHaPairError, readPanosVmHaObservation } from './panosVmHaObservation';
+  panosHaVersions, panosPlannedDataPorts, panosVmHaPreparedPorts, readPanosPhysicalHaPair, readPanosVmHaPair, readPanosVmHaPreparation,
+  supportsPanosHa, updatePanosHaEvidence, usesPanosVmHa } from './panosHa';
+import { panosHaObservationMaxLength, panosHaStateCommand } from './panosHaObservation';
+import { panosVmHaCommands, panosVmHaObservationMaxLength } from './panosVmHaObservation';
 import PairedSwitchBatchPlanner from './PairedSwitchBatchPlanner';
 import PanosNetworkPlanner from './PanosNetworkPlanner';
 import RoutedNetworkPlanner from './RoutedNetworkPlanner';
@@ -115,7 +116,8 @@ import { formatPortRange, numberedPortExample, portNameMap, resolvePortSelection
 import ReadonlyCommands from './ReadonlyCommands';
 import SanPlanner from './SanPlanner';
 import SanPortControls from './SanPortControls';
-import { conflictingMdsLicenseChassis, invalidateMds9132tExpansion, mergeSanPortLicenseObservation, type SanPortLicenseObservation } from './sanPortLicense';
+import { conflictingMdsLicenseChassis, invalidateMds9132tExpansion, type SanPortLicenseObservation } from './sanPortLicense';
+import { applySanLicenseObservation, applySanZoningObservation } from './sanReview';
 import SanZoningCheck from './SanZoningCheck';
 import { sanActiveZoningCommands, type SanZoningObservation } from './sanZoningObservation';
 import { stackwiseModelProfile, stackwiseProfile, supportsStackwise } from './stackwiseCatalog';
@@ -3786,16 +3788,9 @@ function PanosVmCapture({ device, hostname, settings, issues, save, beforeJoin =
       (side === 'b' ? bField : aField).current?.focus();
     }
     if (beforeJoin) {
-      const first = readPanosVmHaObservation(captures.a, device);
-      if ('error' in first) return rejected(first.error, 'a');
-      const second = readPanosVmHaObservation(captures.b, device);
-      if ('error' in second) return rejected(second.error, 'b');
-      const problem = panosVmHaPairError(first.observation, second.observation);
-      if (problem) return rejected(problem, 'b');
-      if (first.observation.role || second.observation.role) {
-        return rejected('Hai node đã có vai trò HA. Dùng phần xác minh cặp sau khi ghép.', first.observation.role ? 'a' : 'b');
-      }
-      save({ ...settings, vmPreparation: { a: first.observation, b: second.observation },
+      const prepared = readPanosVmHaPreparation(captures, device);
+      if ('error' in prepared) return rejected(prepared.error, prepared.side);
+      save({ ...settings, vmPreparation: prepared.preparation,
         prepReviewed: undefined, observation: undefined, reviewed: undefined });
     } else {
       const observed = readPanosVmHaPair(captures, device, settings, hostname);
@@ -3890,15 +3885,7 @@ function PanosHaEvidence({ device, hostname, settings, issues, save }: {
           if (observation) save({ ...settings, observation: undefined, prepReviewed: undefined, reviewed: undefined });
         }}
         read={(text) => {
-          const ha1 = mgtBackup ? panosHaLinkPair(settings.ha1A) : undefined;
-          if (mgtBackup && !ha1) return 'Nhập đúng IPv4/30 cho HA1 trước khi đọc hai console.';
-          const result = readPanosHaObservation(text, {
-            groupId: settings.groupId, model: device.model, version: device.version,
-            a: { hostname, management: settings.managementA }, b: { hostname: settings.peerHostname, management: settings.managementB },
-            ...(useManagement ? { branchPorts: { backup: links[1].port, data: links[2].port } } : {}),
-            ...(ha1 ? { pa800Links: { ha1: { a: ha1.address, b: ha1.peer } } } : {}),
-            ha2Transport: transport,
-          });
+          const result = readPanosPhysicalHaPair(text, device, settings, hostname);
           if ('error' in result) return result.error;
           save({ ...settings, observation: result, prepReviewed: undefined, reviewed: undefined });
         }}>
@@ -6118,38 +6105,11 @@ export default function App({ workspace: suppliedWorkspace, onWorkspaceChange, o
   }
 
   function saveSanZoning(side: 'A' | 'B', observation?: SanZoningObservation) {
-    setProject((current) => {
-      const saved = { ...current.sanZoningObservations };
-      if (JSON.stringify(saved[side]) === JSON.stringify(observation)) return current;
-      if (observation) saved[side] = observation;
-      else delete saved[side];
-      return { ...current, sanZoningObservations: saved,
-        platform: { ...current.platform, [`sanActive${side}`]: '' } };
-    });
+    setProject(current => applySanZoningObservation(current, side, observation));
   }
 
   function saveSanPortLicense(side: 'A' | 'B', observation?: SanPortLicenseObservation) {
-    setProject((current) => {
-      const saved = { ...current.sanPortLicenseObservations };
-      const previousSerial = saved[side]?.chassisSerial;
-      if (observation) saved[side] = mergeSanPortLicenseObservation(saved[side], observation);
-      else delete saved[side];
-      const platform = { ...current.platform, [`sanActive${side}`]: '' };
-      const device = findDevice(current.device);
-      if (device && platform.sanMode === 'dual' && conflictingMdsLicenseChassis(saved, device,
-        current.device.hostname, platform.sanHostnameB ?? '')) {
-        platform.sanActiveA = '';
-        platform.sanActiveB = '';
-      }
-      const chassisChanged = previousSerial && observation?.chassisSerial && previousSerial !== observation.chassisSerial;
-      if (chassisChanged || (!observation && previousSerial)) {
-        delete platform[`sanIsolated${side}`];
-        const zoning = { ...current.sanZoningObservations };
-        delete zoning[side];
-        return { ...current, platform, sanPortLicenseObservations: saved, sanZoningObservations: zoning };
-      }
-      return { ...current, platform, sanPortLicenseObservations: saved };
-    });
+    setProject(current => applySanLicenseObservation(current, findDevice(current.device), side, observation));
   }
 
   function chooseDeployment(kind: DeploymentKind) {
@@ -6243,13 +6203,7 @@ export default function App({ workspace: suppliedWorkspace, onWorkspaceChange, o
   }
 
   function savePanosHa(deployment: PanosHaInput) {
-    setProject((current) => {
-      const platform = { ...current.platform };
-      if (deployment.observation !== (current.deployment?.kind === 'panos-ha' ? current.deployment.observation : undefined)) {
-        delete platform.vwireConfirmed;
-      }
-      return { ...current, deployment, platform };
-    });
+    setProject(current => updatePanosHaEvidence(current, deployment));
   }
 
   function saveAsaHa(deployment: AsaHaInput) {

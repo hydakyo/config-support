@@ -251,6 +251,63 @@ Trong cuộc trò chuyện chứa bản thiết kế, nhắn **“Kiểm tra VPN
 
 Nhắn **“VPN HQ-BR đã lên chưa?”** để xem hai bản đọc gần nhất của thiết kế. Nếu summary ghi Child SA 1/1 nhưng route tới LAN chọn Null, Assistant báo cả hai dữ kiện để khoanh vùng. Kết quả hiển thị thời điểm đọc và trạng thái TBD cho đầu còn thiếu bằng chứng. Trình duyệt xử lý dữ liệu console tại chỗ và lưu phần tóm tắt theo bản CLI đang mở. Sau khi sửa cấu hình, đọc lại cả hai đầu để có kết quả theo bản mới. Dùng traffic nghiệp vụ theo đúng chiều policy để xác nhận phiên thực tế. [Fortinet · Ví dụ bộ đếm tunnel](https://docs.fortinet.com/document/fortigate/7.6.7/administration-guide/50631/sla-link-monitoring-for-dynamic-ipsec-and-ssl-vpn-tunnels) · [Fortinet · Route blackhole trong VPN](https://community.fortinet.com/fortigate-3/using-blackhole-routes-in-site-to-site-ipsec-vpn-94855)
 
+## Palo Alto HA Active/Passive qua chat
+
+Chọn mẫu **Palo Alto HA**. Nhập cùng SKU và release cho hai firewall mới, hostname và IPv4/CIDR MGT từng node, gateway và HA Group ID. Assistant tra cổng và transport theo model. Khi hai MGT cùng subnet, có thể ghi gateway một lần. Với đường HA dùng `/30` nối trực tiếp, nhập IP của node A để tính đầu B. Nếu đã ghi cả hai đầu, Assistant đối chiếu hai IP trước khi sinh CLI. [Palo Alto Networks · HA Links and Backup Links](https://docs.paloaltonetworks.com/ngfw/administration/high-availability/ha-links-and-backup-links)
+
+```text
+Cấu hình HA Active/Passive cho hai Palo Alto PA-440 mới PAN-OS 11.2.16-h2. Group ID 7.
+Node A PA-A MGT 192.0.2.11/24 gateway 192.0.2.1 priority 100.
+Node B PA-B MGT 192.0.2.12/24 priority 110.
+HA1 qua MGT. HA1 Backup cổng ethernet1/7 IP 198.51.100.5/30. HA2 cổng ethernet1/8 Ethernet.
+DNS 192.0.2.53. NTP 192.0.2.123.
+Ethernet1/3 IP 10.20.0.1/24 zone TRUST.
+```
+
+1. Nhắn **“Xem đấu nối Palo Alto”** để đối chiếu cổng và địa chỉ HA. Xem trước candidate A/B, baseline và mạng ngay khi thiết kế hợp lệ. Trên các release PAN-OS 12.1 dùng Web UI, nhắn **“Xem bảng HA Web UI”** để lấy các thông số của từng node cùng CLI quản trị.
+2. Với **VM-Series ESXi/KVM**, nhắn **“Kiểm tra vNIC HA”**. Dán kết quả của hai console theo thứ tự Assistant hỏi. Assistant kiểm tra đúng profile, hai serial riêng và các vNIC đã chọn. Sau khi đối chiếu mapping trên hypervisor, nhắn **“Xác nhận chuẩn bị HA Palo Alto”**. Với firewall vật lý, dùng câu xác nhận này sau khi đối chiếu model, release, MGT và đấu nối.
+3. Sau khi validate, commit hai candidate và chờ đồng bộ, nhắn **“Kiểm tra HA Palo Alto”**. Dán kết quả `show high-availability all` trên hai firewall vật lý. Với VM-Series, đưa nhóm lệnh Assistant cung cấp từ từng console. Assistant xác định Active từ bản đọc của cả cặp. [Palo Alto Networks · Configure Active/Passive HA](https://docs.paloaltonetworks.com/ngfw/administration/high-availability/set-up-activepassive-ha/configure-activepassive-ha/configure-activepassive-ha-pan-os)
+4. Đối chiếu đường HA, snapshot và candidate rồi nhắn **“Xác nhận Active PA-B”** nếu bản đọc xác định PA-B đang Active. Với candidate mạng trên firewall vật lý, kiểm tra cổng, zone, virtual wire và phụ thuộc trên Active, rồi nhắn **“Xác nhận cổng dữ liệu PA-B đã sẵn sàng”**. Nhắn **“Xuất ZIP”** để lấy các tệp của giai đoạn đã đủ điều kiện. Đọc lại vai trò sau khi failover hoặc mở lại bản nháp.
+
+## Zoning SAN Fibre Channel qua chat
+
+Chọn mẫu **Zoning SAN** trong Assistant hoặc mô tả một switch mới cho Fabric A, hai switch mới cho Fabric A/B độc lập. Với hai switch, khai báo cùng model và firmware theo danh mục, hostname riêng và WWPN của từng đầu nối trên mỗi fabric. Danh mục SAN dùng chung với wizard gồm Cisco MDS, Brocade, Dell Connectrix B-Series, HPE B-series và IBM b-type.
+
+```text
+Tạo zoning SAN mới cho hai fabric. Cisco MDS 9148T 9.4(5a).
+Fabric A hostname MDS-A VSAN 10 mode Enhanced zoneset PROD_A cổng fc1/1-4.
+Fabric B hostname MDS-B VSAN 20 zoneset PROD_B cổng fc1/1-4.
+Initiator HBA01 WWPN A 10:00:00:00:00:00:00:01 B 10:00:00:00:00:00:00:02.
+Target ARRAY01 WWPN A 50:00:00:00:00:00:00:11 B 50:00:00:00:00:00:00:12.
+Zone HBA01 tới ARRAY01 trên cả hai fabric.
+```
+
+Với Brocade G610 Fabric OS `9.2.2c1`, dùng dòng như `Fabric A hostname SAN-A cfg PROD_A cổng 0-3`. Nếu cần nhiều cặp, nhắn `Zone HBA01+HBA02 tới ARRAY01+ARRAY02 trên cả hai fabric`. Mặc định Assistant tạo một zone cho mỗi cặp. Báo rõ `theo initiator` khi muốn gom nhiều target trong cùng zone. Khi Assistant hỏi riêng một giá trị, có thể trả lời bằng đúng giá trị đó, ví dụ `20` cho VSAN của Fabric B. [Cisco · Zoning](https://www.cisco.com/c/en/us/td/docs/dcn/mds9000/sw/9x/configuration/fabric/cisco-mds-9000-nx-os-fabric-configuration-guide-9x/configuring_and_managing_zones.html) · [Broadcom · SAN Design and Best Practices](https://docs.broadcom.com/doc/53-1004781#page=57)
+
+1. Chọn **Fabric xem trước** hoặc nhắn **“Xem zoning fabric B”** để xem và sao chép CLI. Khối khai báo xuất hiện khi thông số hợp lệ. Gói ZIP theo từng giai đoạn có checklist và lệnh chỉ đọc.
+2. Nhắn **“Kiểm tra fabric A”** để lấy nhóm lệnh preflight. Đối chiếu đúng switch mới, console, mode, firmware và cáp FC/ISL đang rời. Sau đó nhắn **“Xác nhận fabric A đã cô lập”** để phát hành các bước chuẩn bị cổng và zoning theo điều kiện của fabric đó.
+3. Sau khi kích hoạt zoneset hoặc cfg, và sau commit nếu dùng Enhanced, nhắn **“Kiểm tra zoning fabric A”**. Dán nhóm kết quả có dòng lệnh và dấu nhắc cuối vào ô đọc console. Assistant đối chiếu zoning active, WWPN và default deny tại chỗ. Nhắn **“Kiểm tra giấy phép fabric A”** để đối chiếu license của các cổng đã chọn.
+4. Dùng **“Kiểm tra cổng fabric A”** rồi đối chiếu cổng FC đang tắt, cấu hình F-port và phạm vi fabric. Nhắn **“Xác nhận fabric A đã đối chiếu cổng FC”** để lấy khối mở cổng khi zoning và license đã khớp. Thực hiện tương tự trên Fabric B rồi nhắn **“Xuất ZIP”**. Khi mở lại bản nháp, đối chiếu các bước kiểm tra trên console. [Cisco · Enhanced Zoning](https://www.cisco.com/c/en/us/td/docs/dcn/mds9000/sw/9x/configuration/fabric/cisco-mds-9000-nx-os-fabric-configuration-guide-9x/configuring_and_managing_zones.html) · [Broadcom · Fabric OS Command Reference](https://techdocs.broadcom.com/content/dam/broadcom/techdocs/us/en/pdf/fc-networking/software-fabric-os/fos-92x-command.pdf)
+
+## vPC, VSX và MLAG qua chat
+
+Chọn mẫu **Nexus vPC**, **Aruba VSX** hoặc **Arista MLAG** để dựng hai switch mới cùng SKU và release có trong danh mục. Ghi cổng hai đầu riêng theo node hoặc ghi **“hai đầu”** nếu dùng cùng số cổng. Assistant kiểm tra từng cổng theo model trước khi sinh setup, baseline và cấu hình mạng A/B.
+
+```text
+Dựng cặp vPC N9K-C93180YC-FX3 NX-OS 10.4(8)M.
+Node A NX-A. Node B NX-B. Domain ID 42.
+Peer-link 100 cổng Ethernet1/51-52 hai đầu. Keepalive Ethernet1/47 hai đầu IP A 198.51.100.1/31.
+VLAN 20 USERS. VLAN 30 VOICE. Cổng A Ethernet1/1-2 access VLAN 20.
+LACP 10 A Ethernet1/11 B Ethernet1/12 trunk native 20 allowed 20+30.
+HSRP VLAN 20 A 10.20.0.2/24 B 10.20.0.3/24 VIP 10.20.0.1.
+```
+
+Với VSX, khai báo ISL, System MAC và keepalive trực tiếp hoặc OOB. Nếu dùng Active Gateway, khai báo IP hai SVI cùng VIP và MAC ảo. Với MLAG, khai báo peer-link, VLAN điều khiển, địa chỉ `/30` và IP heartbeat OOB từng node. Trên CX6300, đối chiếu profile phần cứng bằng nhóm lệnh chỉ đọc trong checklist.
+
+1. Nhắn **“Xem CLI node B”**, **“Xem baseline node A”** hoặc **“Xem mạng node B”** để xem và sao chép theo node. Dùng **“Xem đấu nối cặp switch”** và **“Xem lệnh đối chiếu cặp switch”** để lấy bảng đấu dây và lệnh kiểm tra.
+2. Sau khi đối chiếu thiết bị, cổng và đường dự phòng, nhắn **“Xác nhận chuẩn bị cặp switch”** và **“Xuất ZIP”** để lấy setup từng node.
+3. Sau khi ghép cặp, nhắn **“Kiểm tra cặp switch”** rồi dán đúng nhóm kết quả console theo hướng dẫn. Việc đọc console diễn ra trên trình duyệt. Sau khi kiểm tra cặp và các cổng dữ liệu, nhắn **“Xác nhận đã đối chiếu cặp switch”** rồi **“Xuất ZIP”** để lấy baseline và CLI mạng của cả hai node.
+
 ## Di trú một số trường đã xác định
 
 Đính kèm `source.cfg` và `destination.cfg`, ghi rõ trường cần chuyển.

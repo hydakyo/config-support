@@ -3,7 +3,7 @@ import type { Generation } from "./generate.ts";
 import type { PanosEntryRow } from "./livePanosDesign.ts";
 import type { Block, DeviceCatalogEntry, Issue, ProjectInput } from "./model.ts";
 import { panosHaStateCommand, readPanosHaObservation } from "./panosHaObservation.ts";
-import { matchedPanosVmHaPorts, panosVmHaCommands, panosVmHaPairError, readPanosVmHaJoinedCapture,
+import { matchedPanosVmHaPorts, panosVmHaCommands, panosVmHaPairError, readPanosVmHaJoinedCapture, readPanosVmHaObservation,
   type PanosVmHaObservation,
 } from "./panosVmHaObservation.ts";
 import { paloalto, panosCandidate, panosFactoryVirtualWireCommands, renderPanosBaseline, renderPanosInterfaces } from "./platforms/paloalto.ts";
@@ -193,6 +193,42 @@ function panosVmPairKey(device: DeviceCatalogEntry, settings: PanosHaInput, host
     settings.priorityA ?? panosHaDefaultPriorities[0], settings.priorityB ?? panosHaDefaultPriorities[1],
     links[1].port, links[2].port, [a, b].map(({ serial, phase, ports, cpuCount, pluginVersion }) =>
       [serial, phase, cpuCount, pluginVersion, ports.map(({ name, mac, pciId }) => [name, mac, pciId])])]);
+}
+
+export function readPanosPhysicalHaPair(text: string, device: DeviceCatalogEntry, settings: PanosHaInput, hostname: string) {
+  const { useManagement, links, transport } = panosHaProfile(device, settings);
+  const mgtBackup = links[1].addressing === "mgt";
+  const ha1 = mgtBackup ? panosHaLinkPair(settings.ha1A) : undefined;
+  if (mgtBackup && !ha1) return { error: "Nhập đúng IPv4/30 cho HA1 trước khi đọc hai console." };
+  return readPanosHaObservation(text, {
+    groupId: settings.groupId, model: device.model, version: device.version,
+    a: { hostname, management: settings.managementA }, b: { hostname: settings.peerHostname, management: settings.managementB },
+    ...(useManagement ? { branchPorts: { backup: links[1].port, data: links[2].port } } : {}),
+    ...(ha1 ? { pa800Links: { ha1: { a: ha1.address, b: ha1.peer } } } : {}),
+    ha2Transport: transport,
+  });
+}
+
+export function readPanosVmHaPreparation(text: { a: string; b: string }, device: DeviceCatalogEntry):
+  { preparation: Record<"a" | "b", PanosVmHaObservation> } | { error: string; side?: "a" | "b" } {
+  const a = readPanosVmHaObservation(text.a, device);
+  if ("error" in a) return { error: a.error, side: "a" };
+  const b = readPanosVmHaObservation(text.b, device);
+  if ("error" in b) return { error: b.error, side: "b" };
+  const problem = panosVmHaPairError(a.observation, b.observation);
+  if (problem) return { error: problem, side: "b" };
+  if (a.observation.role || b.observation.role) return {
+    error: "Hai node đã có vai trò HA. Dùng phần xác minh cặp sau khi ghép.", side: a.observation.role ? "a" : "b",
+  };
+  return { preparation: { a: a.observation, b: b.observation } };
+}
+
+export function updatePanosHaEvidence(project: ProjectInput, deployment: PanosHaInput): ProjectInput {
+  const previous = project.deployment?.kind === "panos-ha" ? project.deployment.observation : undefined;
+  const platform = { ...project.platform };
+  if (deployment.observation !== previous) delete platform.vwireConfirmed;
+  if (previous && deployment.observation?.active !== previous.active && platform.defaults === "reviewed") delete platform.defaults;
+  return { ...project, deployment, platform };
 }
 
 // Re-read from each console so a reopened draft can resume directly after the pair is already formed.
@@ -434,11 +470,11 @@ export function generatePanosHa(input: ProjectInput, settings: PanosHaInput, res
   function report(field: string, message: string, pending?: true) {
     issues.push({ path: `deployment.${field}`, section: "interfaces", severity: "error", message, ...(pending ? { pending } : {}) });
   }
-  function platformIssue(section: Issue["section"], key: string, message: string, line?: number, severity: Issue["severity"] = "error") {
+  function platformIssue(section: Issue["section"], key: string, message: string, line?: number, severity: Issue["severity"] = "error", pending = false) {
     // The outer generator reports the device hostname before invoking this renderer.
     if (key === "hostname") return;
     issues.push({ path: `platform.${key}`, section, severity,
-      message: line === undefined ? message : `Dòng ${line}: ${message}`, line });
+      message: line === undefined ? message : `Dòng ${line}: ${message}`, line, ...(pending ? { pending } : {}) });
   }
   function addConfiguration(name: NonNullable<Block["file"]>, title: string, commands: readonly string[], detail: string, ready: boolean) {
     const cli = panosCandidate(commands);
@@ -527,7 +563,7 @@ export function generatePanosHa(input: ProjectInput, settings: PanosHaInput, res
     // VM HA verifies vNIC mapping through its paired captures instead of the standalone confirmation.
     if (vm && key === "defaults" && requiresVerification) return;
     if (!requiresVerification) networkDesignValid = false;
-    platformIssue("interfaces", key, message, line);
+    platformIssue("interfaces", key, message, line, "error", Boolean(requiresVerification));
   },
     (key, name, address, line) => {
       if (links.some((link) => overlaps(link, address))) {

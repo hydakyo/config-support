@@ -18,9 +18,15 @@ import { checkAssistantVniPlan, localNexusVniPlan, readAssistantVniRequest, requ
 import { compileRoutingPlan, requestedRoutingProtocol, routingFeatureLabels, routingLanguageHold } from './assistantRoutingPlanner.ts';
 import { routingAdapterIssue } from './assistantRoutingIntent.ts';
 import { sameDeviceTarget } from './deviceIdentity.ts';
-import { readAssistantPlan, readAssistantTrafficPlan, containsConfigurationText, looksLikeConfiguration } from './assistantPlanValidation.ts';
+import { readAssistantPlan, readAssistantTrafficPlan, containsConfigurationText, looksLikeConfiguration, looksLikePanosConsole, looksLikeSanConsole } from './assistantPlanValidation.ts';
 import { ipsecPairExample, ipsecPairSensitive, isIpsecPairFollowup, readIpsecPairTurn, requestedIpsecPair } from './assistantIpsecPairIntent.ts';
 import { compileIpsecPair } from './assistantIpsecPair.ts';
+import { isSanZoningFollowup, readSanChatTurn, requestedSanZoning, sanScopeIssue, sanZoningExample } from './assistantSanIntent.ts';
+import { compileSanChat, sanChatDesignFromWorkspace, sanChatHostnames } from './assistantSanWorkflow.ts';
+import { isPanosHaChatFollowup, panosHaChatExample, panosHaChatScopeIssue, readPanosHaChat, requestedPanosHa } from './assistantPanosHaIntent.ts';
+import { compilePanosHaChat, panosHaChatFromWorkspace, panosHaChatHostnames } from './assistantPanosHaWorkflow.ts';
+import { emptySwitchPair, isSwitchPairFollowup, readSwitchPairChat, requestedSwitchPair, switchPairExamples, switchPairScopeIssue } from './assistantSwitchPairIntent.ts';
+import { compileSwitchPairChat, switchPairFromWorkspace } from './assistantSwitchPairWorkflow.ts';
 import { checkAssistantDesignFacts, checkAssistantNetworkIntent, checkCompiledVlanCoverage, checkFortiRowAssignments } from './assistantDesignFacts.ts';
 import { buildAssistantContext, applyAssistantWorkspacePatch, applyAssistantSwitchBatchPatch, assistantHasBlockingErrors } from './assistantPatch.ts';
 import { encodeAssistantTurn } from './assistantTurn.ts';
@@ -46,6 +52,13 @@ export type AssistantTurnResult = {
 };
 type RequestPlan = (messages: AssistantMessage[], context: ReturnType<typeof buildAssistantContext>) => Promise<AssistantPlan>;
 type RequestAmendment = (messages: AssistantMessage[], context: { topologyContext: { amendment: true; retryEvidence?: true } }) => Promise<AssistantPlan>;
+
+function literalPlan(plan: AssistantPlan, kind: NonNullable<AssistantPlan['topologyPlan']>['kind']) {
+  const topology = plan.topologyPlan;
+  if (!topology || topology.kind !== kind || topology.links || topology.edits || topology.egress ||
+      plan.routingPlan || plan.switchBatchPatch || Object.keys(plan.workspacePatch).length) return;
+  return topology;
+}
 
 async function hostedProposal(messages: readonly Pick<AssistantMessage, 'role' | 'content'>[], context: unknown): Promise<unknown> {
   const response = await fetchAssistantApi('/api/assistant/turn', {
@@ -137,7 +150,9 @@ function normalizeNetworkPatch(input: AssistantWorkspacePatch, portNames: readon
 
 export async function runAssistantDesignTurn(input: DesignTurn, requestPlan: RequestPlan = hostedPlan): Promise<AssistantTurnResult> {
   const { text, localOnly } = input;
-  const networkHosts = input.progress.networkChat?.draft.nodes.map(({ hostname }) => hostname) ?? input.progress.ipsecPair?.draft.hosts;
+  const networkHosts = input.progress.networkChat?.draft.nodes.map(({ hostname }) => hostname) ?? input.progress.ipsecPair?.draft.hosts ??
+    (input.progress.sanChat ? sanChatHostnames(input.progress.sanChat.design) : input.progress.panosHaChat
+      ? panosHaChatHostnames(input.progress.panosHaChat.design) : Object.values(input.progress.switchPairChat?.design.names ?? {}));
   const boundary = assistantJobBoundary(input.turns, input.progress.deviceIdentified ? input.workspace.project.device : undefined, input.target, networkHosts);
   const separateJob = boundary !== undefined;
   const workspace: WorkspaceDraft = separateJob ? {
@@ -170,10 +185,124 @@ export async function runAssistantDesignTurn(input: DesignTurn, requestPlan: Req
   const scopedMessages = assistantMessagesForTurns(input.requestMessages, requestedTurns);
   const steps: AssistantToolStep[] = ['identify_device', 'get_capabilities'];
   const result: AssistantTurnResult = { workspace: input.workspace, batch: input.batch, target: input.target, message: '', steps,
-    progress: { ...input.progress, networkChat: undefined, ipsecPair: undefined,
+    progress: { ...input.progress, networkChat: undefined, ipsecPair: undefined, sanChat: undefined, panosHaChat: undefined, switchPairChat: undefined,
       pendingFrom: boundary ? assistantMessagesForTurns(input.requestMessages, scopedTurns)[0]?.id ?? input.hold : input.hold,
       localBaselinePending: localOnly } };
   const stop = (message: string) => ({ ...result, message });
+  const startsPair = !requestedNetworkChat(text) && !capabilityQuestion(text) ? requestedSwitchPair(text) : undefined;
+  const priorPair = !startsPair && progress.switchPairChat &&
+    (isSwitchPairFollowup(text) || (narrowing < 0 && progress.pendingFrom)) ? progress.switchPairChat : undefined;
+  const pairKind = startsPair ?? priorPair?.design.kind;
+  if (pairKind) {
+    steps.push('plan_intent');
+    const existing = priorPair && progress.deviceIdentified && !progress.pendingFrom ? switchPairFromWorkspace(workspace) : undefined;
+    const checkpoint = existing ? { design: existing } : priorPair;
+    result.progress.switchPairChat = checkpoint ?? { design: emptySwitchPair(pairKind) };
+    const scopeIssue = switchPairScopeIssue(text);
+    if (scopeIssue) return stop(scopeIssue);
+    if (looksLikeSanConsole(text)) return stop('Nhắn “Kiểm tra cặp switch” để đọc console tại chỗ. Ô chat nhận thông số thiết kế.');
+    try {
+      let design = readSwitchPairChat(text, pairKind, checkpoint);
+      if (!design && !localOnly && !input.offline) {
+        const user = input.requestMessages.at(-1);
+        if (user?.role === 'user' && user.content === text) {
+          const context = { ...buildAssistantContext(workspace, emptySwitchBatch(), 'device', text, { hasDeviceTarget: false }), switchPair: pairKind };
+          const plan = await requestPlan([user], context);
+          const proposal = literalPlan(plan, 'switch-pair');
+          if (!proposal) return stop('Phản hồi chưa tách đúng dữ kiện của hai switch. Dùng mẫu để tiếp tục.');
+          if (proposal.evidence.length) design = readSwitchPairChat(text, pairKind, checkpoint, proposal.evidence);
+          else if (plan.clarifications.length) return stop(plan.clarifications.join('\n'));
+        }
+      }
+      if (!design) return stop('Tách riêng model, hai node, các đường nối và VLAN như mẫu.\n' + switchPairExamples[pairKind]);
+      steps.push('validate_design');
+      const compiled = compileSwitchPairChat(design, workspace);
+      result.progress.switchPairChat = { design, slot: compiled.slot };
+      if (!compiled.workspace) return stop(compiled.message);
+      steps.push('generate_configuration');
+      return { ...result, workspace: compiled.workspace, batch, target: 'device', message: compiled.message,
+        progress: { ...result.progress, deviceIdentified: true, localDesign: true, delivery: undefined,
+          pendingFrom: undefined, localBaselinePending: false } };
+    } catch (error) {
+      return stop(error instanceof Error ? error.message : 'Chưa hoàn tất thiết kế hai switch.');
+    }
+  }
+  const startsPanos = requestedPanosHa(text) && !requestedNetworkChat(text) && !capabilityQuestion(text);
+  const existingPanos = !separateJob && progress.deviceIdentified ? panosHaChatFromWorkspace(workspace) : undefined;
+  const panosFollowup = !startsPanos && (isPanosHaChatFollowup(text) || (narrowing < 0 && progress.pendingFrom && progress.panosHaChat));
+  if (startsPanos || (panosFollowup && (existingPanos || progress.panosHaChat))) {
+    steps.push('plan_intent');
+    const checkpoint = !startsPanos ? existingPanos && !progress.pendingFrom ? { design: existingPanos } : progress.panosHaChat : undefined;
+    result.progress.panosHaChat = checkpoint ?? { design: { nodes: {}, links: {}, baseline: {}, rows: [] } };
+    const scopeIssue = panosHaChatScopeIssue(text);
+    if (scopeIssue) return stop(scopeIssue);
+    if (looksLikePanosConsole(text)) return stop('Nhắn “Kiểm tra HA Palo Alto” để đọc console tại chỗ. Ô soạn thiết kế nhận model, địa chỉ và cổng HA.');
+    try {
+      let design = readPanosHaChat(text, checkpoint);
+      if (!design && !localOnly && !input.offline) {
+        const user = input.requestMessages.at(-1);
+        if (user?.role === 'user' && user.content === text) {
+          const context = { ...buildAssistantContext(workspace, emptySwitchBatch(), 'device', text, { hasDeviceTarget: false }), panosHa: true };
+          const plan = await requestPlan([user], context);
+          const proposal = literalPlan(plan, 'panos-ha');
+          if (!proposal) return stop('Phản hồi chưa tách đúng dữ kiện Palo Alto HA. Dùng mẫu để tiếp tục.');
+          if (proposal.evidence.length) design = readPanosHaChat(text, checkpoint, proposal.evidence);
+          else if (plan.clarifications.length) return stop(plan.clarifications.join('\n'));
+        }
+      }
+      if (!design) return stop('Tách riêng model và firmware, hai node và từng đường HA như mẫu.\n' + panosHaChatExample);
+      steps.push('validate_design');
+      const compiled = compilePanosHaChat(design, workspace);
+      result.progress.panosHaChat = { design, slot: compiled.slot };
+      if (!compiled.workspace) return stop(compiled.message);
+      steps.push('generate_configuration');
+      return { ...result, workspace: compiled.workspace, batch, target: 'device', message: compiled.message,
+        progress: { ...result.progress, deviceIdentified: true, localDesign: true, delivery: undefined,
+          pendingFrom: undefined, localBaselinePending: false } };
+    } catch (error) {
+      return stop(error instanceof Error ? error.message : 'Chưa hoàn tất thiết kế Palo Alto HA.');
+    }
+  }
+  const startsSan = requestedSanZoning(text) && !capabilityQuestion(text);
+  const priorSan = !startsSan && progress.sanChat &&
+    (isSanZoningFollowup(text) || (narrowing < 0 && progress.pendingFrom)) ? progress.sanChat : undefined;
+  if (startsSan || priorSan) {
+    steps.push('plan_intent');
+    const previousWorkspace = priorSan && progress.deviceIdentified ? workspace : undefined;
+    const checkpoint = priorSan && previousWorkspace && !progress.pendingFrom
+      ? { design: sanChatDesignFromWorkspace(previousWorkspace) } : priorSan;
+    result.progress.sanChat = checkpoint ?? { design: { fabrics: {}, aliases: [], zones: [] } };
+    const scopeIssue = sanScopeIssue(text);
+    if (scopeIssue) return stop(scopeIssue);
+    if (looksLikeSanConsole(text)) {
+      return stop('Nhập thông số thiết kế SAN trong ô chat. Dùng “Kiểm tra zoning fabric A” để dán kết quả console tại chỗ.');
+    }
+    try {
+      let design = readSanChatTurn(text, checkpoint);
+      if (!design && !localOnly && !input.offline) {
+        const user = input.requestMessages.at(-1);
+        if (user?.role === 'user' && user.content === text) {
+          const context = { ...buildAssistantContext(workspace, emptySwitchBatch(), 'device', text, { hasDeviceTarget: false }), sanZoning: true };
+          const plan = await requestPlan([user], context);
+          const proposal = literalPlan(plan, 'san-zoning');
+          if (!proposal) return stop('Phản hồi chưa tách đúng dữ kiện SAN. Dùng mẫu theo từng fabric để tiếp tục.');
+          if (proposal.evidence.length) design = readSanChatTurn(text, checkpoint, proposal.evidence);
+          else if (plan.clarifications.length) return stop(plan.clarifications.join('\n'));
+        }
+      }
+      if (!design) return stop('Tách riêng model và firmware, mỗi fabric, từng alias và mỗi nhóm zone như mẫu.\n' + sanZoningExample);
+      steps.push('validate_design');
+      const compiled = compileSanChat(design, previousWorkspace);
+      result.progress.sanChat = { design, slot: compiled.slot };
+      if (!compiled.workspace) return stop(compiled.message);
+      steps.push('generate_configuration');
+      return { ...result, workspace: compiled.workspace, batch, target: 'device', message: compiled.message,
+        progress: { ...result.progress, deviceIdentified: true, localDesign: true, delivery: undefined,
+          pendingFrom: undefined, localBaselinePending: false } };
+    } catch (error) {
+      return stop(error instanceof Error ? error.message : 'Chưa hoàn tất thiết kế SAN.');
+    }
+  }
   const startsIpsec = requestedIpsecPair(text);
   const ipsec = !startsIpsec && progress.ipsecPair &&
     (isIpsecPairFollowup(text) || (narrowing < 0 && progress.pendingFrom)) ? progress.ipsecPair : undefined;

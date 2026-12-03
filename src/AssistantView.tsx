@@ -6,7 +6,7 @@ import { readAssistantAttachment, type AssistantAttachment } from './assistantAt
 import { AssistantDiagramPreview, prepareAssistantDiagram, readDiagramWithDeepSeek, type DiagramDraft } from './AssistantDiagramPreview';
 import { diagramTopologyRequest } from './assistantDiagram';
 import { requestedNetworkChat } from './assistantNetworkChat';
-import { looksLikeConfiguration } from './assistantPlanValidation';
+import { looksLikeConfiguration, looksLikePanosConsole, looksLikeSanConsole } from './assistantPlanValidation';
 import { runLocalWorkOrder, runLocalConversationTurn, deliverTopologyAmendment, holdTopologyAmendment, changeExample,
   type LocalWorkResult } from './assistantWorkOrder';
 import { assistantNetworkExample, assistantNetworkHaExample, networkHaConsoleRead } from './assistantNetwork';
@@ -18,6 +18,16 @@ import type { NetworkRepairPackage } from './assistantNetworkRepair';
 import { assistantBranchExample, assistantNetworkHaLacpExample, readNetworkIntent } from './assistantNetworkInput';
 import { fortiSdwanExample, fortiVpnExample } from './assistantFortiWan';
 import { ipsecPairExample, ipsecPairSensitive, isIpsecPairFollowup, requestedIpsecPair } from './assistantIpsecPairIntent';
+import { isSanZoningFollowup, requestedSanZoning, sanZoningExample, type SanSide } from './assistantSanIntent';
+import { requestedSanReview, reviewSanChat } from './assistantSanReview';
+import { sanChatHostnames } from './assistantSanWorkflow';
+import { isPanosHaChatFollowup, panosHaChatExample, requestedPanosHa } from './assistantPanosHaIntent';
+import { requestedPanosHaReview, reviewPanosHaChat } from './assistantPanosHaReview';
+import { panosHaChatHostnames } from './assistantPanosHaWorkflow';
+import { isSwitchPairFollowup, requestedSwitchPair, switchPairExamples, switchPairName } from './assistantSwitchPairIntent';
+import { requestedSwitchPairReview, reviewSwitchPairChat } from './assistantSwitchPairReview';
+import { isSwitchPairDeployment, switchPairSetupFiles } from './assistantSwitchPairWorkflow';
+import { isSanDevice, sanFabricFilePrefix, sanFabricSides, sanFileName, type SanCommandSet } from './platforms/san';
 import { routingExamples } from './assistantRoutingIntent';
 import { requestedRoutingProtocol } from './assistantRoutingPlanner';
 import { fortiServiceExample } from './assistantFortiServices';
@@ -44,6 +54,9 @@ import './assistant.css';
 
 type Target = 'device' | 'switch-batch';
 type TopologyObservation = NonNullable<ReturnType<typeof networkHaConsoleRead>>;
+type ReadOnlyCli = { title: string; commands: readonly string[]; detail: string };
+type LocalReviewResult = { message: string; workspace?: WorkspaceDraft; error?: string };
+type LocalReviewCapture = ReadOnlyCli & { maxLength: number; read: (text: string) => LocalReviewResult | { capture: LocalReviewCapture } };
 type ConversationState = {
   id: string; messages: AssistantMessage[]; workspace: WorkspaceDraft;
   batch: SwitchBatchWorkspace; target: Target; progress: AssistantProgress;
@@ -84,6 +97,9 @@ function deliveryOrder(delivery?: LocalWorkResult) {
 
 function topologyHostnames(progress?: AssistantProgress) {
   if (progress?.ipsecPair?.draft.hosts) return progress.ipsecPair.draft.hosts;
+  if (progress?.sanChat) return sanChatHostnames(progress.sanChat.design);
+  if (progress?.panosHaChat) return panosHaChatHostnames(progress.panosHaChat.design);
+  if (progress?.switchPairChat) return Object.values(progress.switchPairChat.design.names).filter((host): host is string => Boolean(host));
   if (progress?.networkChat && progress.networkChat.anchor === progress.pendingFrom) return progress.networkChat.draft.nodes.map(node => node.hostname);
   const source = progress?.delivery?.topology;
   if (!source) return [];
@@ -153,7 +169,8 @@ export default function AssistantView({ fromEditor, workspace, setWorkspace, bat
   const [fileProblem, setFileProblem] = useState(false);
   const attachmentPicker = useRef<HTMLInputElement>(null);
   const diagramPicker = useRef<HTMLInputElement>(null);
-  const busy = pending || changingSession || readingFiles;
+  const [savingReadback, setSavingReadback] = useState(false);
+  const busy = pending || changingSession || readingFiles || savingReadback;
   const [storageReady, setStorageReady] = useState(false);
   const [storageError, setStorageError] = useState('');
   const [requestError, setRequestError] = useState('');
@@ -161,6 +178,8 @@ export default function AssistantView({ fromEditor, workspace, setWorkspace, bat
   const [repair, setRepair] = useState<NetworkRepairPackage>();
   const [selectedBatchId, setSelectedBatchId] = useState('');
   const [review, setReview] = useState<{ revision: number; issue?: Issue }>();
+  const [localReadOnly, setLocalReadOnly] = useState<ReadOnlyCli>();
+  const [sanPreviewSide, setSanPreviewSide] = useState<SanSide | ''>('');
   const [observation, setObservation] = useState<AssistantObservation | TopologyObservation | NetworkVerification | IpsecVerification>();
   const topologyObservation = observation && 'host' in observation ? observation : undefined;
   const verificationObservation = observation && 'verify' in observation ? observation : undefined;
@@ -168,7 +187,10 @@ export default function AssistantView({ fromEditor, workspace, setWorkspace, bat
     detail: 'Chạy cả nhóm lệnh trên đúng console rồi dán kết quả gồm prompt đầu và prompt cuối.' }
     : topologyObservation ? { title: `Lệnh đọc FGCP · ${topologyObservation.host}`, commands: topologyObservation.commands,
       detail: topologyObservation.phase === 'primary' ? 'Chạy cả nhóm lệnh từ console Primary khi cụm đã in-sync.'
-        : 'Chạy cả nhóm lệnh trên console riêng của node trước khi ghép cụm.' } : undefined;
+        : 'Chạy cả nhóm lệnh trên console riêng của node trước khi ghép cụm.' }
+    : observation && 'read' in observation && observation.commands
+      ? { title: observation.label, commands: observation.commands, detail: observation.detail }
+      : localReadOnly;
   const [consoleInput, setConsoleInput] = useState('');
   const [consoleStatus, setConsoleStatus] = useState('');
   const [exportState, setExportState] = useState('');
@@ -234,12 +256,12 @@ export default function AssistantView({ fromEditor, workspace, setWorkspace, bat
   }, []);
 
   useEffect(() => {
-    if (!storageReady || !activeId || pending) return;
+    if (!storageReady || !activeId || pending || savingReadback) return;
     const timer = setTimeout(() => { void persist(activeId, messages, workspace, batch, target, progress); }, 450);
     return () => clearTimeout(timer);
-  }, [activeId, batch, messages, persist, pending, storageReady, target, progress, workspace]);
+  }, [activeId, batch, messages, persist, pending, savingReadback, storageReady, target, progress, workspace]);
 
-  useEffect(() => { setSelectedFile(''); }, [target, selectedBatchId]);
+  useEffect(() => { setSelectedFile(''); setSanPreviewSide(''); }, [target, selectedBatchId, activeId]);
 
   useEffect(() => {
     const element = messageList.current;
@@ -248,6 +270,10 @@ export default function AssistantView({ fromEditor, workspace, setWorkspace, bat
 
   const evaluation = useMemo(() => evaluateWorkspace(workspace), [workspace]);
   const singleConfigs = useMemo(() => configsFor(evaluation.result), [evaluation.result]);
+  const isSanDesign = target === 'device' && isSanDevice(evaluation.result.device);
+  const isPanosHa = target === 'device' && workspace.project.deployment?.kind === 'panos-ha';
+  const switchPair = target === 'device' && isSwitchPairDeployment(workspace.project.deployment) ? workspace.project.deployment : undefined;
+  const sanSides = isSanDesign ? sanFabricSides(workspace.project.platform) : [];
   const singleBlocked = assistantHasBlockingErrors(evaluation.result.issues);
   const batchActive = batch.devices.find(({ id }) => id === selectedBatchId) ?? batch.devices.find(({ selected }) => selected) ?? batch.devices[0];
   const batchTemplate = batchActive && batch.templates.find(({ id }) => id === batchActive.templateId);
@@ -427,12 +453,19 @@ export default function AssistantView({ fromEditor, workspace, setWorkspace, bat
     return true;
   }
 
-  async function recordReadOnly(label: string, summary: string, nextProgress = progress) {
+  async function recordReadOnly(label: string, summary: string, nextProgress = progress, nextWorkspace = workspace) {
     const nextMessages: AssistantMessage[] = [...messages,
       { id: localId(), role: 'user', content: label, localOnly: true, readOnly: true, createdAt: Date.now() },
       { id: localId(), role: 'assistant', content: summary, localOnly: true, readOnly: true, createdAt: Date.now() }];
-    setMessages(nextMessages); setProgress(nextProgress);
-    if (activeId) await persist(activeId, nextMessages, workspace, batch, target, nextProgress);
+    await saveReadback(nextWorkspace, nextMessages, nextProgress);
+  }
+
+  async function saveReadback(nextWorkspace: WorkspaceDraft, nextMessages = messages, nextProgress = progress) {
+    setSavingReadback(true);
+    try {
+      if (activeId) await persist(activeId, nextMessages, nextWorkspace, batch, target, nextProgress);
+      setMessages(nextMessages); setProgress(nextProgress); setWorkspace(nextWorkspace);
+    } finally { setSavingReadback(false); }
   }
 
   function exportDelivery() {
@@ -451,11 +484,13 @@ export default function AssistantView({ fromEditor, workspace, setWorkspace, bat
   function closeReview() {
     setReview(undefined);
     setRepair(undefined);
+    setLocalReadOnly(undefined);
     cancelObservation();
   }
 
   function openReview(issue?: Issue) {
     cancelObservation();
+    setLocalReadOnly(undefined);
     setReview(current => ({ issue, revision: (current?.revision ?? 0) + 1 }));
   }
 
@@ -466,6 +501,61 @@ export default function AssistantView({ fromEditor, workspace, setWorkspace, bat
     setConsoleInput('');
     setConsoleStatus('');
     requestAnimationFrame(() => inputRef.current?.focus());
+  }
+
+  async function presentLocalReview(raw: string, result: LocalReviewResult | { cli: ReadOnlyCli } | { capture: LocalReviewCapture }) {
+    if ('cli' in result) setLocalReadOnly(result.cli);
+    else if ('capture' in result) {
+      function observationFor({ title, commands, detail, maxLength, read }: LocalReviewCapture): AssistantObservation {
+        return { label: title, commands, detail, maxLength, async read(transcript) {
+          const checked = read(transcript);
+          if ('capture' in checked) return { next: observationFor(checked.capture) };
+          if (checked.error) {
+            if (checked.workspace) await saveReadback(checked.workspace);
+            return checked.error;
+          }
+          await recordReadOnly(raw, checked.message, progress, checked.workspace ?? workspace);
+          return undefined;
+        } };
+      }
+      startObservation(observationFor(result.capture));
+    } else await recordReadOnly(raw, result.message, progress, result.workspace ?? workspace);
+  }
+
+  async function answerSanReview(raw: string) {
+    const command = requestedSanReview(raw);
+    if (!command || (!progress.sanChat && !isSanDesign)) return false;
+    setInput(''); setRequestError(''); closeReview();
+    if (!showDesign || !isSanDesign) {
+      setRequestError('Hoàn tất thông số của thiết kế SAN đang soạn để đối chiếu theo fabric.');
+      return true;
+    }
+    await presentLocalReview(raw, reviewSanChat(workspace, command));
+    return true;
+  }
+
+  async function answerPanosHaReview(raw: string) {
+    const order = requestedPanosHaReview(raw);
+    if (!order || (!isPanosHa && !progress.panosHaChat)) return false;
+    setInput(''); setRequestError(''); closeReview();
+    if (!isPanosHa || !showDesign) {
+      setRequestError('Hoàn tất thiết kế cặp Palo Alto trước khi đọc hoặc xác nhận trạng thái.');
+      return true;
+    }
+    await presentLocalReview(raw, reviewPanosHaChat(workspace, order));
+    return true;
+  }
+
+  async function answerSwitchPairReview(raw: string) {
+    const command = requestedSwitchPairReview(raw);
+    if (!command || (!switchPair && !progress.switchPairChat)) return false;
+    setInput(''); setRequestError(''); closeReview();
+    if (!switchPair || !showDesign) {
+      setRequestError('Hoàn tất thiết kế cặp switch trước khi đối chiếu trạng thái.');
+      return true;
+    }
+    await presentLocalReview(raw, reviewSwitchPairChat(workspace, command));
+    return true;
   }
 
   function confirmTopologyReview() {
@@ -632,6 +722,31 @@ export default function AssistantView({ fromEditor, workspace, setWorkspace, bat
 
   function showRequestedPreview(raw: string) {
     const command = normalizeRequest(raw).replace(/[.!?]+$/, '').trim();
+    const pairFile = (switchPair || progress.switchPairChat) && /^(?:xem|mo|show) (cli|setup|baseline|mang) (?:cua )?(?:peer|node) ([ab])$/.exec(command);
+    if (pairFile) {
+      const index = pairFile[2] === 'a' ? 0 : 1;
+      const actual = showDesign && switchPair && (() => {
+        const setup = singleConfigs.find(({ file }) => file === switchPairSetupFiles[switchPair.kind][index]);
+        const baseline = singleConfigs.filter(({ file }) => file.endsWith('-baseline.cli'))[index];
+        const network = singleConfigs.filter(({ file }) => file.endsWith('-network.cli'))[index];
+        return pairFile[1] === 'setup' ? setup : pairFile[1] === 'mang' ? network : pairFile[1] === 'baseline' ? baseline : setup ?? baseline;
+      })();
+      if (actual) { closeReview(); setSelectedFile(actual.file); setInput(''); setRequestError(''); }
+      else setRequestError(`Khối này chưa sẵn sàng cho node ${pairFile[2].toUpperCase()}. Kiểm tra thiết kế và trạng thái cặp.`);
+      return true;
+    }
+    const sanFile = (progress.sanChat || isSanDesign) && /^(?:xem|mo|show) (cli|baseline|zoning|kich hoat|commit|cong fc|mo cong) (?:cua )?fabric ([ab])$/.exec(command);
+    if (sanFile) {
+      const side = sanFile[2].toUpperCase() as SanSide;
+      const stages: Record<string, keyof SanCommandSet> = {
+        baseline: 'baseline', zoning: 'zoning', 'kich hoat': 'activate', commit: 'commit', 'cong fc': 'ports', 'mo cong': 'enable',
+      };
+      const file = sanFile[1] === 'cli' ? '' : sanFileName(side, stages[sanFile[1]]);
+      if (showDesign && sanSides.some(item => item === side) && (!file || singleConfigs.some(item => item.file === file))) {
+        closeReview(); setSanPreviewSide(side); setSelectedFile(file); setInput(''); setRequestError('');
+      } else setRequestError(`Khối này chưa sẵn sàng cho Fabric ${side}. Kiểm tra thiết kế và các điều kiện của fabric.`);
+      return true;
+    }
     const vpnFile = progress.ipsecPair && /^(?:xem|mo|show) (cli|vpn|phase ?1|interfaces|rollback) (?:cua )?([a-z0-9-]+)$/.exec(command);
     if (vpnFile) {
       const parts: Record<string, string> = {
@@ -733,6 +848,10 @@ export default function AssistantView({ fromEditor, workspace, setWorkspace, bat
       openReview(activeIssues.find(({ path }) => path === 'deployment.haObservation'));
     } else if (/^(?:xuat|tai) (?:goi )?(?:zip|cau hinh)$/.test(command)) {
       closeReview();
+      if ((progress.sanChat || progress.panosHaChat || progress.switchPairChat) && progress.pendingFrom) {
+        setRequestError('Hoàn tất thông số còn thiếu trong hội thoại để tải ZIP của thiết kế mới.');
+        return true;
+      }
       if (target === 'switch-batch') void exportBatch();
       else if (!singleBlocked && evaluation.result.files.length) exportSingle();
       else openReview();
@@ -746,6 +865,7 @@ export default function AssistantView({ fromEditor, workspace, setWorkspace, bat
         return true;
       }
       closeReview();
+      setSanPreviewSide('');
       setSelectedFile(requestedFile?.file ?? '');
     } else return false;
     setInput('');
@@ -813,8 +933,9 @@ export default function AssistantView({ fromEditor, workspace, setWorkspace, bat
         else await readVerification(observation, consoleInput);
         return;
       }
-      const error = observation.read(consoleInput);
-      if (error) { setConsoleStatus(error); return; }
+      const checked = await observation.read(consoleInput);
+      if (typeof checked === 'string') { setConsoleStatus(checked); return; }
+      if (checked) { startObservation(checked.next); return; }
       cancelObservation();
       setConsoleStatus('Đã đối chiếu kết quả console trên máy.');
       return;
@@ -835,17 +956,38 @@ export default function AssistantView({ fromEditor, workspace, setWorkspace, bat
       return;
     }
     if (await answerIpsecCheck(raw)) return;
+    if (await answerSanReview(raw)) return;
+    if (await answerPanosHaReview(raw)) return;
+    if (await answerSwitchPairReview(raw)) return;
     if (await answerRepair(raw)) return;
     if (await answerTraffic(raw)) return;
     if (await resumeConversation(raw)) return;
     if (showRequestedPreview(raw)) return;
+    if ((requestedSwitchPair(raw) || progress.switchPairChat || switchPair) && looksLikeSanConsole(raw)) {
+      setRequestError('Nhắn “Kiểm tra cặp switch” để đọc console tại chỗ.');
+      return;
+    }
+    if ((requestedPanosHa(raw) || progress.panosHaChat || isPanosHa) && looksLikePanosConsole(raw)) {
+      setRequestError('Nhắn “Kiểm tra HA Palo Alto” để đọc console tại chỗ.');
+      return;
+    }
+    if ((requestedSanZoning(raw) || (progress.sanChat && (progress.pendingFrom || isSanZoningFollowup(raw)))) && looksLikeSanConsole(raw)) {
+      setRequestError('Gửi thông số thiết kế SAN hoặc nhắn “Kiểm tra zoning fabric A” để dán kết quả console tại chỗ.');
+      return;
+    }
     closeReview();
     const job = await conversationForOrder(raw);
     if (!job) return;
     const pendingTopology = !attachments.length && job.progress.networkChat && job.progress.networkChat.anchor === job.progress.pendingFrom;
     const vpnTurn = !attachments.length && (requestedIpsecPair(raw) ||
       Boolean(job.progress.ipsecPair && (job.progress.pendingFrom || isIpsecPairFollowup(raw))));
-    const work = pendingTopology || fromDiagram || vpnTurn ? undefined : runLocalConversationTurn(raw, attachments, job.workspace,
+    const sanTurn = !attachments.length && (requestedSanZoning(raw) ||
+      Boolean(job.progress.sanChat && (job.progress.pendingFrom || isSanZoningFollowup(raw))));
+    const panosTurn = !attachments.length && (requestedPanosHa(raw) ||
+      Boolean((job.progress.panosHaChat || job.workspace.project.deployment?.kind === 'panos-ha') && (job.progress.pendingFrom || isPanosHaChatFollowup(raw))));
+    const switchPairTurn = !attachments.length && (requestedSwitchPair(raw) ||
+      Boolean(job.progress.switchPairChat && (job.progress.pendingFrom || isSwitchPairFollowup(raw))));
+    const work = pendingTopology || fromDiagram || vpnTurn || sanTurn || panosTurn || switchPairTurn ? undefined : runLocalConversationTurn(raw, attachments, job.workspace,
       job.target === 'device' && job.progress.deviceIdentified, job.progress.delivery);
     if (work?.topology && work.topologyNeedsInterpretation && location.protocol !== 'file:' && requestedTopologyAmendment(raw)) {
       setPending(true); setRequestError('');
@@ -920,6 +1062,7 @@ export default function AssistantView({ fromEditor, workspace, setWorkspace, bat
   }
 
   function exportSingle() {
+    if (busy) return;
     const files = evaluation.result.files;
     const entries = Object.fromEntries(files.map(file => [file.name, strToU8(file.text)]));
     if (progress.trace?.length) entries['08-Assistant-intent.json']=traceEntry();
@@ -948,8 +1091,18 @@ export default function AssistantView({ fromEditor, workspace, setWorkspace, bat
     ({ file: name, title: title ?? name, cli: text, detail, exportable: true })) : delivery && !pending ? [
     ...(delivery.previewFiles ?? []).map(({ name, title, text, detail, steps }) => ({ file: name, title: title ?? name, cli: text, detail, steps, exportable: false })),
     ...delivery.files.map(({ name, title, text, detail }) => ({ file: name, title: title ?? name, cli: text, detail, exportable: true })),
-  ] : !showDesign ? [] : target === 'device' ? singleConfigs : batchPreviewFiles;
+  ] : !showDesign ? [] : target === 'device' ? isSanDesign && sanPreviewSide && sanSides.some(side => side === sanPreviewSide)
+    ? singleConfigs.filter(({ file }) => file.startsWith(sanFabricFilePrefix(sanPreviewSide))) : singleConfigs : batchPreviewFiles;
   const previewBlocked = showDesign && (target === 'device' ? singleBlocked : batchBlocked);
+  const panosPreviewTitle = isPanosHa && showDesign ? (consolePreview ? 'Đối chiếu Palo Alto HA' : 'Palo Alto HA') : undefined;
+  const switchPairPreviewTitle = switchPair && showDesign ? switchPairName[switchPair.kind] : undefined;
+  const sanPreviewTitle = isSanDesign && showDesign
+    ? consolePreview ? 'Đối chiếu SAN'
+      : !showReview && sanPreviewSide === 'B' && workspace.project.platform?.sanHostnameB
+        ? `Fabric B · ${workspace.project.platform.sanHostnameB}`
+        : (!showReview && sanPreviewSide === 'A') || sanSides.length === 1
+          ? `Fabric A · ${workspace.project.device.hostname}` : 'Fabric A và B'
+    : undefined;
 
   return <>
     <header className="topbar assistant-topbar">
@@ -999,7 +1152,8 @@ export default function AssistantView({ fromEditor, workspace, setWorkspace, bat
                   ['FortiGate HA qua LACP',assistantNetworkHaLacpExample],
                   ['OSPF trên SVI',routingExamples.ospf], ['eBGP IPv4',routingExamples.bgp],
                   ['SD-WAN chính/dự phòng',routingExamples.sdwan], ['SD-WAN theo luồng',fortiSdwanExample],
-                  ['VPN IKEv2 hai đầu',ipsecPairExample], ['VPN IKEv2 một đầu',fortiVpnExample],
+                  ['VPN IKEv2 hai đầu',ipsecPairExample], ['VPN IKEv2 một đầu',fortiVpnExample], ['Zoning SAN',sanZoningExample], ['Palo Alto HA',panosHaChatExample],
+                  ...Object.entries(switchPairExamples).map(([kind, example]) => [switchPairName[kind as keyof typeof switchPairName], example]),
                   ['Lưu baseline dự án','Lưu baseline BANK@1 [project]\nDự án BANK\nFG-201G FortiOS 7.6.7 hostname FW-HQ\nTimeout 10 phút\nKhóa idleMinutes'],
                   ['Dùng baseline đã lưu','Thiết bị mới FG-201G FortiOS 7.6.7 hostname FW-DR\nDự án BANK\nDùng baseline dự án']
                 ] as const).map(([label,example])=><button key={label} type="button" onClick={()=>{setInput(example);inputRef.current?.focus();}}>{label}</button>)}
@@ -1066,7 +1220,7 @@ export default function AssistantView({ fromEditor, workspace, setWorkspace, bat
               <span>{observation ? 'Kết quả console được đọc trên trình duyệt.'
                 : diagram?.reading ? 'Assistant kiểm tra dữ kiện và sinh CLI trên trình duyệt.'
                 : diagram ? 'Ảnh PNG hoặc JPEG.'
-                : location.protocol === 'file:' ? 'Xử lý trên trình duyệt. Dùng bản trực tuyến cho thiết kế tự do, HA và switch hàng loạt.'
+                : location.protocol === 'file:' ? 'Xử lý trên trình duyệt. Bản trực tuyến có DeepSeek để hiểu yêu cầu viết tự do.'
                 : 'Baseline cơ bản xử lý trên máy. Chat trực tuyến gửi mô tả và thông số thiết kế, gồm hostname và IP, đến DeepSeek. Chỉ nhập dữ liệu được phép chia sẻ.'}</span>
               <button type="submit" className="button primary" disabled={busy || !storageReady ||
                 (observation ? !consoleInput.trim() : fileProblem || (diagram ? Boolean(diagram.reading && !diagram.text?.trim()) : !input.trim() && !attachments.length))}>
@@ -1080,7 +1234,7 @@ export default function AssistantView({ fromEditor, workspace, setWorkspace, bat
         <aside className="preview assistant-preview" aria-label="Xem trước CLI">
           <div className="preview-header">
             <span className="terminal-mark" aria-hidden="true">›_</span>
-            <div><h2>{delivery?.title ?? (!showDesign ? 'Xem trước CLI' : target === 'device' ? workspace.project.device.hostname || evaluation.result.device?.product || 'Xem trước CLI' : batchActive?.hostname || 'Chọn switch')}</h2>
+            <div><h2>{delivery?.title ?? sanPreviewTitle ?? panosPreviewTitle ?? switchPairPreviewTitle ?? (!showDesign ? 'Xem trước CLI' : target === 'device' ? workspace.project.device.hostname || evaluation.result.device?.product || 'Xem trước CLI' : batchActive?.hostname || 'Chọn switch')}</h2>
               <p>{delivery ? 'Xử lý cục bộ · '+delivery.files.length+' tệp đầu ra' : !showDesign ? 'Bản cấu hình theo yêu cầu của bạn' : target === 'device' ? `${evaluation.result.device?.os ?? workspace.project.device.vendor} ${workspace.project.device.version} · ${issueCount} lỗi · ${pendingCount} mục rà soát`
                 : `${batchTemplate?.name ?? 'Chưa có mẫu'} · ${batch.devices.length} thiết bị trong đợt`}</p></div>
             <span className="preview-count">{consolePreview ? 'Lệnh chỉ đọc' : `${previewFiles.length} ${delivery ? 'tệp' : 'khối CLI'}`}</span>
@@ -1125,7 +1279,15 @@ export default function AssistantView({ fromEditor, workspace, setWorkspace, bat
                   disabled={busy} onClick={() => void answerIpsecCheck('Kiểm tra VPN')}>Kiểm tra VPN</button>}
             </div>}
             {showDesign && target === 'device' && !previewBlocked && evaluation.result.files.length > 0 &&
-              <div className="assistant-review-download"><button className="button secondary" type="button" onClick={exportSingle}>Tải gói review ZIP</button></div>}
+              <div className="assistant-review-download"><button className="button secondary" type="button" disabled={busy} onClick={exportSingle}>Tải gói review ZIP</button></div>}
+            {showDesign && isSanDesign && sanSides.length > 1 && <div className="assistant-batch-strip">
+              <label htmlFor="assistant-san-fabric">Fabric xem trước</label>
+              <select id="assistant-san-fabric" value={sanPreviewSide}
+                onChange={event => { setSanPreviewSide(event.target.value as SanSide | ''); setSelectedFile(''); }}>
+                <option value="">Cả hai fabric</option>
+                {sanSides.map(side => <option key={side} value={side}>Fabric {side}</option>)}
+              </select>
+            </div>}
             {showDesign && target === 'switch-batch' && <div className="assistant-batch-strip">
               <label htmlFor="assistant-batch-device">Thiết bị xem trước</label>
               <select id="assistant-batch-device" value={batchActive?.id ?? ''} onChange={(event) => setSelectedBatchId(event.target.value)}>
@@ -1148,7 +1310,8 @@ export default function AssistantView({ fromEditor, workspace, setWorkspace, bat
               <p>{progress.pendingFrom ? 'Xem phản hồi trong cuộc trò chuyện để tiếp tục.' : target === 'device' ? 'CLI sẽ cập nhật ngay khi bộ sinh có đủ thông tin theo catalog.' : 'Assistant tạo mẫu trên giao diện, kiểm tra từng dòng và xuất cả gói ZIP.'}</p>
             </div> : <CliPreview configs={previewFiles} file={selectedFile} selectFile={setSelectedFile} showExportStatus={true} copyDisabled={previewBlocked} />}
             {showDesign && target === 'device' && !previewBlocked && assistantHasReviewGates(evaluation.result.issues) &&
-              <p className="assistant-preview-footnote">Preview CLI vẫn sao chép được. Hoàn tất các mục rà soát trong checklist trước khi xuất tệp dùng chung.</p>}
+              <p className="assistant-preview-footnote">{isSanDesign ? 'ZIP chứa các bước đã đủ điều kiện của từng fabric. Xem checklist trước khi nạp CLI.'
+                : 'Preview CLI vẫn sao chép được. Hoàn tất các mục rà soát trong checklist trước khi xuất tệp dùng chung.'}</p>}
             {showDesign && target === 'switch-batch' && !previewBlocked && (batchPending || assistantHasReviewGates(batchIssues)) &&
               <p className="assistant-preview-footnote">Preview CLI vẫn sao chép được. Xác nhận trạng thái từng switch trước khi xuất ZIP.</p>}
             </>}

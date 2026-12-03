@@ -10,6 +10,10 @@ import { branchVerificationTranscript } from '../tests/fixtures/fortiBranchVerif
 import { catalystBranchTopology, catalystBranchTranscript } from '../tests/fixtures/catalystBranchVerification.ts';
 import { ipsecPairExample } from '../src/assistantIpsecPairIntent.ts';
 import { ipsecTranscript } from '../tests/fixtures/fortiIpsecVerification.ts';
+import { enhancedMdsChat, fosChatEvidence, fosChatRequest, mdsChatActive, mdsChatLicenses } from '../tests/fixtures/sanChat.ts';
+import { panosHaChatStatus, panosHaEvidence, panosVmChatExample, vmHaChatCapture } from '../tests/fixtures/panosHaChat.ts';
+import { mlagChatStatus, vpcChatStatus, vsxChatStatus } from '../tests/fixtures/switchPairChat.ts';
+import { switchPairExamples } from '../src/assistantSwitchPairIntent.ts';
 
 let browser, server, url;
 
@@ -108,6 +112,224 @@ async function session(t, planner) {
 
 const cliFiles = files => Object.entries(files).filter(([name]) => name.endsWith('.cli'));
 const changeCli = files => cliFiles(files).map(([, content]) => content).join('\n');
+
+const switchPairs = [
+  { id: 'C25', kind: 'nexus-vpc', label: 'vPC', host: 'NX-B', file: 'vpc-peer-b', member: /Ethernet1\/53/, data: /hsrp 20\s+priority \d+\s+ip 10\.20\.0\.1/,
+    status: vpcChatStatus, result: /vPC Primary NX-A/, rejected: vpcChatStatus.replace('Po100', 'Po99') },
+  { id: 'C26', kind: 'aruba-vsx', label: 'VSX', host: 'CX-B', file: 'vsx-secondary', member: /interface 1\/1\/51/, data: /active-gateway ip 10\.20\.0\.1 mac 02:00:00:00:20:01/,
+    status: vsxChatStatus, result: /Hai peer VSX In-Sync/, rejected: vsxChatStatus.replace('Keepalive-Established', 'Keepalive-Failed') },
+  { id: 'C27', kind: 'arista-mlag', label: 'MLAG', host: 'EOS-B', file: 'mlag-peer-b', member: /interface Ethernet49\/1/, data: /mlag 10/,
+    status: mlagChatStatus, result: /Hai peer MLAG Active, Connected/, rejected: mlagChatStatus.replace('Ethernet49/1', 'Ethernet51/1') },
+];
+
+for (const pair of switchPairs) {
+  test(`${pair.id} | ${pair.label} | Preview both peers and gate ZIP on the paired console readback`, async t => {
+    const example = switchPairExamples[pair.kind];
+    const evidence = example.split(/\.(?=\s|$)/).map(value => value.trim()).filter(Boolean);
+    const hosted = pair.kind === 'aruba-vsx';
+    const app = await session(t, hosted ? { message: 'Đã trích dữ kiện.', assumptions: [], clarifications: [], workspacePatch: {},
+      topologyPlan: { kind: 'switch-pair', evidence } } : undefined);
+    const { page } = app;
+    const command = async text => {
+      await page.getByLabel('Mô tả thiết kế mạng').fill(text);
+      await page.getByRole('button', { name: 'Tạo / cập nhật CLI', exact: true }).click();
+    };
+    const read = async text => {
+      await command('Kiểm tra cặp switch');
+      await page.getByLabel('Dán kết quả console').fill(text);
+      await page.getByRole('button', { name: 'Đọc kết quả', exact: true }).click();
+    };
+    const message = pair.kind === 'nexus-vpc'
+      ? example.replace('Ethernet1/51-52 hai đầu', 'A Ethernet1/51-52') : hosted ? `Tôi muốn ${evidence.join(' và ')}.` : example;
+    if (pair.kind === 'nexus-vpc') {
+      assert.match(await app.send(message), /Peer-link dùng cổng nào trên node B/);
+      assert.match(await app.send('Ethernet1/53-54'), /CLI hai node đã có/);
+    } else assert.match(await app.send(message), /CLI hai node đã có/);
+    const setup = `02-${pair.file}-setup.cli`;
+    const baseline = `04-${pair.file}-baseline.cli`;
+    const network = `06-${pair.file}-network.cli`;
+    await command('Xem CLI node B');
+    const node = page.locator(`[data-cli-file="${setup}"]`);
+    const nodeCli = await node.locator('pre').innerText();
+    const nameCommand = pair.kind === 'nexus-vpc' ? 'switchname' : 'hostname';
+    assert.match(nodeCli, new RegExp(`^${nameCommand} ${pair.host}$`, 'im'));
+    assert.match(nodeCli, pair.member);
+    assert.equal(await node.getByRole('button', { name: 'Sao chép CLI' }).isEnabled(), true);
+    assert.equal(cliFiles(await app.currentZip()).length, 0);
+    assert.match(await app.send('Xem đấu nối cặp switch'), new RegExp(pair.host));
+    assert.match(await app.send('Xác nhận chuẩn bị cặp switch'), /Setup.*đã sẵn sàng/);
+    const prepared = await app.currentZip();
+    assert.ok(prepared[setup]);
+    assert.equal(prepared[network], undefined);
+
+    await read(pair.status);
+    await page.locator('.assistant-message--assistant').filter({ hasText: pair.result }).waitFor();
+    assert.equal((await app.currentZip())[network], undefined);
+    assert.match(await app.send('Xác nhận đã đối chiếu cặp switch'), /Baseline và các tệp mạng/);
+    const finished = await app.currentZip();
+    assert.ok(finished[baseline]);
+    assert.match(finished[network], pair.data);
+
+    await read(pair.rejected);
+    await page.getByRole('alert').waitFor();
+    await page.reload();
+    await page.locator(`[data-cli-file="${network}"] pre`).waitFor();
+    assert.equal((await app.currentZip())[network], undefined);
+    assert.equal(app.calls(), hosted ? 1 : 0);
+  });
+}
+
+test('C23 | Palo Alto HA | Ground a hosted pair order, preview both nodes and release shared CLI for the observed Active', async t => {
+  const evidence = panosHaEvidence.map(clause => clause.replace(' IP 198.51.100.5/30', ''));
+  const app = await session(t, { message: 'Đã trích dữ kiện HA.', assumptions: [], clarifications: [], workspacePatch: {},
+    topologyPlan: { kind: 'panos-ha', evidence } });
+  const { page } = app;
+  const command = async input => {
+    await page.getByLabel('Mô tả thiết kế mạng').fill(input);
+    await page.getByRole('button', { name: 'Tạo / cập nhật CLI', exact: true }).click();
+  };
+  const read = async text => {
+    await page.getByLabel('Dán kết quả console').fill(text);
+    await page.getByRole('button', { name: 'Đọc kết quả', exact: true }).click();
+  };
+  assert.match(await app.send('Tôi muốn ' + evidence.join(' và ') + '.'), /HA1 Backup cần IPv4 host/);
+  assert.match(await app.send('198.51.100.5/30'), /CLI đã có trong khung xem trước/);
+  const nodeB = page.locator('[data-cli-file="02-panos-ha-node-b.cli"]');
+  assert.match(await nodeB.locator('pre').innerText(), /hostname PA-B[\s\S]*peer-ip-backup 198\.51\.100\.5/);
+  assert.equal(await nodeB.getByRole('button', { name: 'Sao chép CLI' }).isEnabled(), true);
+  assert.equal((await app.currentZip())['02-panos-ha-node-b.cli'], undefined);
+  await command(panosHaChatStatus('a'));
+  await page.getByRole('alert').filter({ hasText: 'Nhắn “Kiểm tra HA Palo Alto”' }).waitFor();
+  assert.match(await app.send('Xem đấu nối Palo Alto'), /HA1 Backup.*ethernet1\/7.*198\.51\.100\.5\/30/);
+  assert.match(await app.send('Xác nhận chuẩn bị HA Palo Alto'), /Hai candidate.*đã sẵn sàng/);
+  assert.ok((await app.currentZip())['02-panos-ha-node-b.cli']);
+  await command('Kiểm tra HA Palo Alto');
+  assert.match(await page.locator('[data-cli-file="console-readonly.txt"] pre').innerText(), /show high-availability all/);
+  const pair = `${panosHaChatStatus('a')}\n\n${panosHaChatStatus('b')}`;
+  await read(pair);
+  await page.getByText(/Active đang là PA-B/).waitFor();
+  assert.match(await app.send('Xác nhận Active PA-A'), /Bản đọc xác định Active là PA-B/);
+  assert.match(await app.send('Xác nhận Active PA-B'), /Baseline theo vai trò/);
+  let zip = await app.currentZip();
+  assert.match(zip['03-panos-ha-active-baseline.cli'], /hostname PA-B/);
+  assert.equal(zip['06-panos-ha-active-network.cli'], undefined);
+  await app.send('Xác nhận cổng dữ liệu PA-B đã sẵn sàng');
+  zip = await app.currentZip();
+  assert.match(zip['06-panos-ha-active-network.cli'], /10\.20\.0\.1/);
+  assert.match(zip['review-checklist.md'], /PA-B/);
+  await command('Kiểm tra HA Palo Alto');
+  await read(pair.replace('Running Configuration: synchronized', 'Running Configuration: not synchronized'));
+  await page.getByRole('alert').filter({ hasText: 'Configuration Synchronization' }).waitFor();
+  await page.getByRole('button', { name: 'Hủy dán console', exact: true }).click();
+  assert.equal((await app.currentZip())['03-panos-ha-active-baseline.cli'], undefined);
+  assert.equal(app.calls(), 1);
+});
+
+test('C24 | PAN-OS VM HA | Read vNIC and joined evidence one console at a time in chat', async t => {
+  const app = await session(t);
+  const { page } = app;
+  const section = page.locator('[data-cli-file="console-readonly.txt"]');
+  const command = async input => {
+    await page.getByLabel('Mô tả thiết kế mạng').fill(input);
+    await page.getByRole('button', { name: 'Tạo / cập nhật CLI', exact: true }).click();
+  };
+  const read = async text => {
+    await page.getByLabel('Dán kết quả console').fill(text);
+    await page.getByRole('button', { name: 'Đọc kết quả', exact: true }).click();
+  };
+  assert.match(await app.send(panosVmChatExample), /CLI đã có trong khung xem trước/);
+  assert.match(await app.send('Xác nhận chuẩn bị HA Palo Alto'), /ánh xạ vNIC/);
+  await command('Kiểm tra vNIC HA');
+  await section.getByRole('heading', { name: /Node A · VM-A/ }).waitFor();
+  await read(vmHaChatCapture('a'));
+  await section.getByRole('heading', { name: /Node B · VM-B/ }).waitFor();
+  assert.equal(await page.getByLabel('Dán kết quả console').inputValue(), '');
+  await read(vmHaChatCapture('a'));
+  await page.getByRole('alert').filter({ hasText: 'Serial' }).waitFor();
+  await read(vmHaChatCapture('b'));
+  await page.getByText(/Đã đọc hai VM cùng profile/).waitFor();
+  await app.send('Xác nhận chuẩn bị HA Palo Alto');
+  assert.match((await app.currentZip())['01-panos-ha-node-a.cli'], /ha1-backup port ethernet1\/5/);
+  await command('Kiểm tra HA Palo Alto');
+  assert.match(await section.locator('pre').innerText(), /show high-availability all/);
+  await read(vmHaChatCapture('a', true));
+  await section.getByRole('heading', { name: /Node B · VM-B/ }).waitFor();
+  await read(vmHaChatCapture('b', true));
+  await page.getByText(/Active đang là VM-B/).waitFor();
+  await app.send('Xác nhận Active VM-B');
+  assert.match((await app.currentZip())['03-panos-ha-active-baseline.cli'], /hostname VM-B/);
+  assert.doesNotMatch(await page.locator('.assistant-message').allTextContents().then(messages => messages.join('\n')), /00790000000000|Running Configuration/);
+  assert.equal(app.calls(), 0);
+});
+
+test('C21 | SAN MDS | Resume a missing VSAN and release each fabric by its own console evidence', async t => {
+  const app = await session(t);
+  const { page } = app;
+  const command = async input => {
+    await page.getByLabel('Mô tả thiết kế mạng').fill(input);
+    await page.getByRole('button', { name: 'Tạo / cập nhật CLI', exact: true }).click();
+  };
+  const paste = async output => {
+    await page.getByLabel('Dán kết quả console').fill(output);
+    await page.getByRole('button', { name: 'Đọc kết quả', exact: true }).click();
+  };
+  assert.match(await app.send(enhancedMdsChat.replace(' VSAN 20', '')), /Fabric B dùng VSAN/);
+  const id = await page.locator('#assistant-session').inputValue();
+  await page.waitForFunction(() => document.querySelector('#assistant-session option:checked')?.textContent?.includes('zoning SAN'));
+  await page.reload();
+  await page.waitForFunction(expected => document.querySelector('#assistant-session')?.value === expected, id);
+  assert.match(await app.send('20'), /CLI đã có trong khung xem trước/);
+  await command('Xem zoning fabric B');
+  const fabricB = page.locator('[data-cli-file="san-b-03-zoning.cli"]');
+  assert.match(await fabricB.locator('pre').innerText(), /10:00:00:00:00:00:00:02/);
+  assert.doesNotMatch(await fabricB.locator('pre').innerText(), /50:00:00:00:00:00:00:11/);
+  assert.equal(await fabricB.getByRole('button', { name: 'Sao chép CLI' }).isEnabled(), true);
+  assert.equal(await page.getByLabel('Fabric xem trước').inputValue(), 'B');
+  await page.getByRole('heading', { name: 'Fabric B · MDS-B', exact: true }).waitFor();
+  let zip = await app.currentZip();
+  assert.ok(zip['00-preflight-readonly.txt']);
+  assert.ok(zip['review-checklist.md']);
+  assert.doesNotMatch(Object.keys(zip).join(' '), /04-activate|05-enable/);
+
+  await command('Kiểm tra fabric A');
+  assert.match(await page.locator('[data-cli-file="console-readonly.txt"] pre').innerText(), /show inventory/);
+  assert.match(await app.send('Xác nhận fabric A đã cô lập'), /MDS-A đang cô lập/);
+  zip = await app.currentZip();
+  assert.ok(zip['san-a-04b-zone-commit.cli']);
+  assert.equal(zip['san-b-04-activate.cli'], undefined);
+  assert.match(await app.send('Xác nhận fabric A đã đối chiếu cổng FC'), /Cần kết quả zoning/);
+
+  await command('Kiểm tra zoning fabric A');
+  assert.match(await page.locator('[data-cli-file="console-readonly.txt"] pre').innerText(), /show zoneset active vsan 10/);
+  await paste(mdsChatActive('MDS-B'));
+  await page.getByRole('alert').filter({ hasText: 'hostname MDS-A' }).waitFor();
+  await paste(mdsChatActive());
+  await page.getByText(/Zoning active, WWPN và default deny khớp/).last().waitFor();
+  await command('Kiểm tra giấy phép fabric A');
+  await paste(mdsChatLicenses());
+  await page.getByText(/Đã đối chiếu giấy phép cho 4 cổng/).waitFor();
+  assert.match(await app.send('Xác nhận fabric A đã đối chiếu cổng FC'), /Khối mở cổng FC đã sẵn sàng/);
+  zip = await app.currentZip();
+  assert.match(zip['san-a-05-enable-ports.cli'], /no shutdown/);
+  assert.equal(zip['san-b-05-enable-ports.cli'], undefined);
+  assert.doesNotMatch(await page.locator('.assistant-message').allTextContents().then(messages => messages.join('\n')), /16777216|Full DB Copy size/);
+  assert.equal(app.calls(), 0);
+});
+
+test('C22 | SAN Fabric OS | DeepSeek excerpts drive zoning without mixing the two fabrics', async t => {
+  const app = await session(t, { message: 'Đã trích dữ kiện SAN.', assumptions: [], clarifications: [],
+    workspacePatch: {}, topologyPlan: { kind: 'san-zoning', evidence: fosChatEvidence } });
+  assert.match(await app.send(fosChatRequest), /Brocade G610.*Fabric A.*SAN-A.*Fabric B.*SAN-B/);
+  const commands = side => app.page.locator(`[data-cli-file="san-${side}-03-zoning.cli"] pre`).innerText();
+  assert.match(await commands('a'), /alicreate "HBA01",\s*"10:00:00:00:00:00:00:01"/);
+  assert.match(await commands('b'), /cfgcreate "PROD_B"/);
+  assert.doesNotMatch(await commands('b'), /10:00:00:00:00:00:00:01/);
+  assert.match(await app.send('Xác nhận fabric B đã cô lập'), /SAN-B đang cô lập/);
+  const zip = await app.currentZip();
+  assert.match(zip['san-b-04-activate.cli'], /cfgenable "PROD_B"/);
+  assert.equal(zip['san-a-04-activate.cli'], undefined);
+  assert.equal(app.calls(), 1);
+});
 
 test('C20 | VPN postcheck | Both console captures report route and policy drift against the current design', async t => {
   const app = await session(t);

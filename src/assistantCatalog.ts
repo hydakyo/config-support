@@ -37,6 +37,15 @@ for (const entry of devices) {
     if (entry.fortios) alias(exact, 'FGT' + model.slice(3), model);
   }
   if (/^N9K-/u.test(model)) alias(exact, model.slice(4), model);
+  if (/^DS-C\d/u.test(model)) {
+    const mds = product.split(' · ')[0];
+    alias(exact, mds, model);
+    alias(exact, 'Cisco ' + mds, model);
+  }
+  if (entry.vendor === 'dell' && product.startsWith('Connectrix ')) {
+    alias(exact, 'Dell ' + product, model);
+    alias(exact, 'Dell ' + model, model);
+  }
   if (/^PA-/u.test(model)) alias(exact, 'Palo Alto ' + model.slice(3), model);
 
   const family = model.split('-')[0];

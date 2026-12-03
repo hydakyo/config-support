@@ -3,6 +3,9 @@ import type { AssistantMessage } from './assistantContract.ts';
 import { fortiLinkRoleText, isFortiLinkRequest, normalizeRequest, requestedScope } from './assistantIntent.ts';
 import { requestedNetworkChat } from './assistantNetworkChat.ts';
 import { requestedIpsecPair } from './assistantIpsecPairIntent.ts';
+import { requestedSanZoning } from './assistantSanIntent.ts';
+import { requestedPanosHa } from './assistantPanosHaIntent.ts';
+import { requestedSwitchPair } from './assistantSwitchPairIntent.ts';
 import type { DeviceInput } from './model.ts';
 import { validHostname } from './validator.ts';
 
@@ -52,7 +55,7 @@ export function assistantJobBoundary(turns: readonly string[], current?: DeviceI
   const known = new Set(networkHosts.map(hostname => hostname.toLowerCase()));
   let boundary: number | undefined;
   for (const [index, turn] of turns.entries()) {
-    if (requestedNetworkChat(turn) || requestedIpsecPair(turn)) {
+    if (requestedNetworkChat(turn) || requestedIpsecPair(turn) || requestedSanZoning(turn) || requestedPanosHa(turn) || requestedSwitchPair(turn)) {
       if (index || previous.hostname || previous.scope === 'switch-batch') boundary = index;
       previous = { hostname: undefined, model: undefined, scope: 'device' };
       previousNetwork = true;

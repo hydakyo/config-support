@@ -6,6 +6,9 @@ import type { TrafficQuery, TrafficQuestion } from './assistantTrafficQuery.ts';
 import type { NetworkPostcheckSnapshot } from './assistantNetworkVerification.ts';
 import type { IpsecPairCheckpoint } from './assistantIpsecPairIntent.ts';
 import type { IpsecVerificationEvidence } from './assistantIpsecVerification.ts';
+import type { SanChatCheckpoint } from './assistantSanIntent.ts';
+import type { PanosHaChatCheckpoint } from './assistantPanosHaIntent.ts';
+import type { SwitchPairCheckpoint } from './assistantSwitchPairIntent.ts';
 
 export interface AssistantProgress {
   deviceIdentified: boolean;
@@ -16,6 +19,9 @@ export interface AssistantProgress {
   networkChat?: NetworkChatCheckpoint;
   ipsecPair?: IpsecPairCheckpoint;
   ipsecVerification?: IpsecVerificationEvidence;
+  sanChat?: SanChatCheckpoint;
+  panosHaChat?: PanosHaChatCheckpoint;
+  switchPairChat?: SwitchPairCheckpoint;
   localBaselinePending?: boolean;
   trafficQuestion?: TrafficQuestion;
   trafficQuery?: TrafficQuery;

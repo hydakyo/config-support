@@ -11,6 +11,14 @@ export function looksLikeConfiguration(text: string, minimumCommandLines = 3) {
   return text.split(/\r?\n/).filter((line) => commandLine.test(line)).length >= minimumCommandLines;
 }
 
+export function looksLikeSanConsole(text: string) {
+  return looksLikeConfiguration(text, 1) || /^\s*[\w.-]+(?:#|:(?:(?:FID|AD)\d+:)?[\w.-]+[>#])/im.test(text);
+}
+
+export function looksLikePanosConsole(text: string) {
+  return looksLikeConfiguration(text, 1) || /^\s*(?:[\w.-]+@[\w.-]+(?:\([\w-]+\))?[>#]|(?:Local|Peer) Information:)/im.test(text);
+}
+
 // Check free-text fields in drafts as well as the chat, including multiline adapter values.
 export function containsConfigurationText(value: unknown): boolean {
   const pending: unknown[] = [value];

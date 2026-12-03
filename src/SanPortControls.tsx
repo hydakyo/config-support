@@ -1,12 +1,12 @@
 import { useId, useState } from 'react';
 import type { DeviceCatalogEntry, Port } from './model';
-import { isMds9132t, isMds9132tExpansionPort, isMdsMultiservice } from './platforms/sanMds';
+import { isMds9132t, isMdsMultiservice } from './platforms/sanMds';
 import { compactPortRange, portNameMap, resolvePortSelection } from './portRange';
 import ReadonlyCommands from './ReadonlyCommands';
 import {
-  invalidateMds9132tExpansion, mdsBoundLicenseCommands, mdsLicenseChassisConflictMessage, readMds9132tExpansion, readMdsMultiserviceLicense, readSanPortLicense,
-  sanPortLicenseCommand, sanPortLicenseStates, sanPortLicenseTargetKey, type SanPortLicenseObservation,
+  invalidateMds9132tExpansion, mdsLicenseChassisConflictMessage, sanPortLicenseStates, type SanPortLicenseObservation,
 } from './sanPortLicense';
+import { sanLicenseReview } from './sanReview';
 
 const licenseLabels = {
   assigned: 'Đã cấp phép cho cổng',
@@ -100,9 +100,8 @@ function SanPortLicenseCheck({ device, selected, hostname, summaryId, observatio
   const id = useId();
   const [raw, setRaw] = useState('');
   const [error, setError] = useState<string>();
-  const expansion = isMds9132t(device) && selected.some(isMds9132tExpansionPort);
   const multiservice = isMdsMultiservice(device);
-  const commands = expansion || multiservice ? mdsBoundLicenseCommands : [sanPortLicenseCommand(device.os)];
+  const licenseReview = sanLicenseReview(device, hostname, selected);
   const states = !multiservice || observation?.verifiedMdsMultiservice ? sanPortLicenseStates(observation, device, hostname) : undefined;
   const issue = error ?? (chassisConflict ? mdsLicenseChassisConflictMessage : undefined);
   const statuses = new Map<keyof typeof licenseLabels, string[]>();
@@ -119,13 +118,9 @@ function SanPortLicenseCheck({ device, selected, hostname, summaryId, observatio
       setError(undefined);
       return;
     }
-    const checked = expansion ? readMds9132tExpansion(value, device, hostname)
-      : multiservice ? readMdsMultiserviceLicense(value, device, hostname) : readSanPortLicense(value, device.os, hostname);
-    const names = portNameMap(device.ports, false);
-    const unexpected = 'states' in checked ? [...checked.states.keys()].find((name) => names.get(name) !== name) : undefined;
-    if ('error' in checked || unexpected !== undefined) {
-      setError('error' in checked ? checked.error
-        : `Bảng giấy phép có cổng ${unexpected} ngoài danh mục ${device.model}. Đối chiếu lại console.`);
+    const checked = licenseReview.read(value);
+    if ('error' in checked) {
+      setError(checked.error);
       if (isMds9132t(device) && observation && states) save(invalidateMds9132tExpansion(observation));
       else if (multiservice && states && observation) {
         // Retain chassis identity to detect a physical replacement on the next valid read.
@@ -134,21 +129,21 @@ function SanPortLicenseCheck({ device, selected, hostname, summaryId, observatio
       else resetReview();
       return;
     }
-    save({ ...checked, targetKey: sanPortLicenseTargetKey(device, hostname) });
+    save(checked.observation);
     setError(undefined);
     setRaw('');
   }
 
   return <details className="catalog san-port-tool">
     <summary id={summaryId}>Đối chiếu giấy phép cổng</summary>
-    <ReadonlyCommands commands={commands} />
+    <ReadonlyCommands commands={licenseReview.commands} />
     <div className="switch-form">
       <div className="field">
         <label htmlFor={id}>Kết quả lệnh giấy phép FC</label>
         <textarea id={id} className="cli-editor" rows={4} spellCheck={false} autoComplete="off" value={raw}
           aria-invalid={Boolean(error) || undefined} aria-describedby={issue ? `${id}-hint ${id}-issue` : `${id}-hint`}
           onChange={(event) => read(event.target.value)} />
-        <p id={`${id}-hint`} className="field-hint">{expansion
+        <p id={`${id}-hint`} className="field-hint">{licenseReview.expansion
           ? 'Dán đủ ba lệnh theo thứ tự từ cùng console sau khi đặt hostname. Có thể che serial. Wizard đối chiếu PID, firmware và bảng giấy phép 32 cổng.'
           : multiservice
             ? `Dán đủ ba lệnh theo thứ tự và giữ dấu nhắc cuối. Wizard tự đối chiếu hostname, PID, firmware và giấy phép của ${device.ports.length} cổng FC. Giữ serial chassis để phát hiện dán nhầm switch giữa hai fabric.`
